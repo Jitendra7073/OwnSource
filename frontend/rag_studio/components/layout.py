@@ -1,0 +1,527 @@
+"""Cognivo-inspired mobile-first app shell with warm orange brand, chat list, 3-dots menu, and Profile dropdown."""
+
+from __future__ import annotations
+
+import reflex as rx
+
+from rag_studio.components.ui import brand_mark, theme_menu
+from rag_studio.state import AppState, ChatThread
+
+
+def _nav_item(label: str, icon_name: str, href: str, active: bool = False) -> rx.Component:
+    return rx.link(
+        rx.hstack(
+            rx.icon(
+                icon_name,
+                size=16,
+                color=rx.color("orange", 11) if active else rx.color("gray", 11),
+            ),
+            rx.text(
+                label,
+                size="2",
+                weight="medium" if active else "regular",
+                color=rx.color("gray", 12) if active else rx.color("gray", 11),
+            ),
+            width="100%",
+            padding_x="10px",
+            padding_y="7px",
+            border_radius="9px",
+            align="center",
+            spacing="2",
+            background=rx.color("orange", 3) if active else "transparent",
+            _hover={"background": rx.color("orange", 2) if active else rx.color("gray", 3)},
+            transition="background 0.12s ease",
+        ),
+        href=href,
+        underline="none",
+        width="100%",
+        on_click=AppState.close_mobile_nav,
+    )
+
+
+def _thread_row(thread: ChatThread) -> rx.Component:
+    is_active = AppState.active_thread_id == thread.id
+    return rx.hstack(
+        rx.hstack(
+            rx.cond(
+                thread.is_pinned,
+                rx.icon("pin", size=12, color=rx.color("orange", 10), flex_shrink="0"),
+            ),
+            rx.tooltip(
+                rx.text(
+                    thread.title,
+                    size="2",
+                    weight=rx.cond(is_active, "medium", "regular"),
+                    color=rx.cond(is_active, rx.color("gray", 12), rx.color("gray", 11)),
+                    class_name="rag-thread-title",
+                ),
+                content=thread.title,
+            ),
+            spacing="2",
+            align="center",
+            flex="1",
+            min_width="0",
+            overflow="hidden",
+            cursor="pointer",
+            on_click=AppState.open_thread_and_navigate(thread.id),
+        ),
+        rx.dropdown_menu.root(
+            rx.dropdown_menu.trigger(
+                rx.icon_button(
+                    rx.icon("ellipsis", size=14),
+                    size="1",
+                    variant="ghost",
+                    color_scheme="gray",
+                    aria_label="Chat options",
+                )
+            ),
+            rx.dropdown_menu.content(
+                rx.dropdown_menu.item(
+                    rx.hstack(
+                        rx.cond(thread.is_pinned, rx.icon("pin-off", size=13), rx.icon("pin", size=13)),
+                        rx.cond(thread.is_pinned, rx.text("Unpin chat"), rx.text("Pin chat")),
+                        spacing="2",
+                        align="center",
+                    ),
+                    on_click=AppState.toggle_pin_thread(thread),
+                ),
+                rx.dropdown_menu.item(
+                    rx.hstack(rx.icon("pencil", size=13), rx.text("Rename"), spacing="2", align="center"),
+                    on_click=AppState.prompt_rename_thread(thread),
+                ),
+                rx.dropdown_menu.item(
+                    rx.hstack(rx.icon("copy", size=13), rx.text("Copy as Markdown"), spacing="2", align="center"),
+                    on_click=AppState.copy_thread_markdown(thread.id),
+                ),
+                rx.dropdown_menu.item(
+                    rx.hstack(rx.icon("files", size=13), rx.text("Duplicate"), spacing="2", align="center"),
+                    on_click=AppState.duplicate_thread(thread.id),
+                ),
+                rx.dropdown_menu.separator(),
+                rx.dropdown_menu.item(
+                    rx.hstack(rx.icon("trash-2", size=13), rx.text("Delete"), spacing="2", align="center"),
+                    color_scheme="red",
+                    on_click=AppState.prompt_delete_thread(thread),
+                ),
+                side="right",
+                align="start",
+                width="192px",
+            ),
+        ),
+        width="100%",
+        padding_x="9px",
+        padding_y="6px",
+        border_radius="8px",
+        align="center",
+        spacing="1",
+        background=rx.cond(is_active, rx.color("gray", 3), "transparent"),
+        _hover={"background": rx.color("gray", 3)},
+        transition="background 0.12s ease",
+    )
+
+
+def _rename_chat_dialog() -> rx.Component:
+    return rx.dialog.root(
+        rx.dialog.content(
+            rx.vstack(
+                rx.dialog.title("Rename chat", margin="0"),
+                rx.input(
+                    value=AppState.rename_chat_title,
+                    on_change=AppState.set_rename_chat_title,
+                    placeholder="Enter a chat title",
+                    max_length=120,
+                    size="3",
+                    width="100%",
+                ),
+                rx.hstack(
+                    rx.button("Cancel", variant="soft", color_scheme="gray", on_click=AppState.close_rename_chat(False)),
+                    rx.button(
+                        "Save",
+                        color_scheme="orange",
+                        disabled=AppState.rename_chat_title.strip() == "",
+                        on_click=AppState.confirm_rename_thread,
+                    ),
+                    spacing="2",
+                    justify="end",
+                    width="100%",
+                ),
+                spacing="3",
+                width="100%",
+            ),
+            max_width="420px",
+        ),
+        open=AppState.rename_chat_open,
+        on_open_change=AppState.close_rename_chat,
+    )
+
+
+def _delete_chat_dialog() -> rx.Component:
+    return rx.alert_dialog.root(
+        rx.alert_dialog.content(
+            rx.alert_dialog.title("Delete chat?"),
+            rx.alert_dialog.description(
+                rx.text(
+                    f"This will permanently delete '{AppState.delete_chat_title}' and all of its messages from Supabase. "
+                    "Your documents and embeddings stay untouched."
+                )
+            ),
+            rx.flex(
+                rx.alert_dialog.cancel(
+                    rx.button("Cancel", variant="soft", color_scheme="gray", on_click=AppState.close_delete_chat(False))
+                ),
+                rx.alert_dialog.action(
+                    rx.button("Delete chat", color_scheme="red", on_click=AppState.confirm_delete_thread)
+                ),
+                spacing="3",
+                margin_top="16px",
+                justify="end",
+            ),
+        ),
+        open=AppState.delete_chat_open,
+        on_open_change=AppState.close_delete_chat,
+    )
+
+
+def _profile_card_menu() -> rx.Component:
+    return rx.dropdown_menu.root(
+        rx.dropdown_menu.trigger(
+            rx.box(
+                rx.hstack(
+                    rx.avatar(
+                        src=AppState.user_avatar,
+                        fallback=AppState.user_initials,
+                        size="2",
+                        radius="full",
+                        color_scheme="orange",
+                    ),
+                    rx.vstack(
+                        rx.text(
+                            rx.cond(AppState.is_authenticated, AppState.user_name, "Account"),
+                            size="2",
+                            weight="bold",
+                            color=rx.color("gray", 12),
+                            max_width="136px",
+                            truncate=True,
+                        ),
+                        rx.text(
+                            rx.cond(AppState.is_authenticated, AppState.user_email, "Sign in"),
+                            size="1",
+                            color=rx.color("gray", 10),
+                            max_width="136px",
+                            truncate=True,
+                        ),
+                        spacing="0",
+                        align="start",
+                    ),
+                    rx.spacer(),
+                    rx.icon("chevrons-up-down", size=14, color=rx.color("gray", 9)),
+                    width="100%",
+                    align="center",
+                    spacing="2",
+                ),
+                padding="9px 10px",
+                border_radius="12px",
+                background=rx.color("gray", 1),
+                border=f"1px solid {rx.color('gray', 5)}",
+                width="100%",
+                cursor="pointer",
+                _hover={"background": rx.color("gray", 3)},
+                transition="background 0.12s ease",
+            )
+        ),
+        rx.dropdown_menu.content(
+            rx.text("KNOWLEDGE & DOCUMENTS", size="1", weight="bold", color=rx.color("gray", 9), padding_x="10px", padding_y="4px"),
+            rx.dropdown_menu.item(
+                rx.link(
+                    rx.hstack(rx.icon("folder-open", size=14), rx.text("Manage documents"), spacing="2", align="center"),
+                    href="/documents",
+                    underline="none",
+                    color=rx.color("gray", 12),
+                    width="100%",
+                )
+            ),
+            rx.dropdown_menu.item(
+                rx.link(
+                    rx.hstack(rx.icon("upload", size=14), rx.text("Upload file"), spacing="2", align="center"),
+                    href="/documents/upload",
+                    underline="none",
+                    color=rx.color("gray", 12),
+                    width="100%",
+                )
+            ),
+            rx.dropdown_menu.item(
+                rx.link(
+                    rx.hstack(rx.icon("video", size=14), rx.text("YouTube import"), spacing="2", align="center"),
+                    href="/documents/youtube",
+                    underline="none",
+                    color=rx.color("gray", 12),
+                    width="100%",
+                )
+            ),
+            rx.dropdown_menu.separator(),
+            rx.text("WORKSPACE", size="1", weight="bold", color=rx.color("gray", 9), padding_x="10px", padding_y="4px"),
+            rx.dropdown_menu.item(
+                rx.link(
+                    rx.hstack(rx.icon("settings", size=14), rx.text("Settings & Account"), spacing="2", align="center"),
+                    href="/settings",
+                    underline="none",
+                    color=rx.color("gray", 12),
+                    width="100%",
+                )
+            ),
+            rx.dropdown_menu.separator(),
+            rx.cond(
+                AppState.is_authenticated,
+                rx.dropdown_menu.item(
+                    rx.hstack(rx.icon("log-out", size=14), rx.text("Sign out"), spacing="2", align="center"),
+                    color_scheme="red",
+                    on_click=AppState.sign_out,
+                ),
+                rx.dropdown_menu.item(
+                    rx.link(
+                        rx.hstack(rx.icon("log-in", size=14), rx.text("Sign in"), spacing="2", align="center"),
+                        href="/login",
+                        underline="none",
+                        width="100%",
+                    )
+                ),
+            ),
+            side="top",
+            align="start",
+            width="236px",
+        ),
+    )
+
+
+def _sidebar_content(active_nav: str) -> rx.Component:
+    return rx.vstack(
+        # Brand header matching Cognivo top-left
+        rx.hstack(
+            rx.link(
+                rx.hstack(
+                    brand_mark(28),
+                    rx.text("RAG Studio", size="4", weight="bold", letter_spacing="-0.03em", color=rx.color("gray", 12)),
+                    spacing="2",
+                    align="center",
+                ),
+                href="/chat",
+                underline="none",
+            ),
+            rx.spacer(),
+            width="100%",
+            align="center",
+            padding_x="6px",
+            padding_y="4px",
+        ),
+        # Signature vibrant orange "+ New Chat" button with shortcut chip
+        rx.button(
+            rx.hstack(
+                rx.icon("plus", size=15),
+                rx.text("New Chat", size="2", weight="medium"),
+                rx.spacer(),
+                rx.box(
+                    rx.text("⌘N", size="1", weight="medium", color="white"),
+                    padding_x="6px",
+                    padding_y="1px",
+                    border_radius="5px",
+                    background="rgba(255,255,255,0.22)",
+                ),
+                width="100%",
+                align="center",
+            ),
+            size="3",
+            width="100%",
+            radius="large",
+            class_name="rag-new-chat-btn",
+            cursor="pointer",
+            on_click=AppState.start_new_chat_and_navigate,
+        ),
+        # Clean compact links (exclusive active matching, no Explore Chat)
+        rx.vstack(
+            _nav_item("Knowledge Base", "git-branch", "/documents", active=active_nav == "documents"),
+            _nav_item("Upload File", "upload", "/documents/upload", active=active_nav == "upload"),
+            spacing="1",
+            width="100%",
+        ),
+        rx.separator(margin_y="1"),
+        # Quick chat search + scrollable grouped history list (with 3-dots menu!)
+        rx.input(
+            rx.input.slot(rx.icon("search", size=14, color=rx.color("gray", 9))),
+            placeholder="Search chats…",
+            value=AppState.chat_search,
+            on_change=AppState.set_chat_search,
+            size="2",
+            variant="surface",
+            width="100%",
+            class_name="rag-sidebar-search",
+        ),
+        rx.box(
+            rx.vstack(
+                rx.cond(
+                    AppState.pinned_threads.length() > 0,
+                    rx.vstack(
+                        rx.text("PINNED", size="1", weight="bold", color=rx.color("gray", 9), padding_x="8px", padding_top="4px"),
+                        rx.foreach(AppState.pinned_threads, _thread_row),
+                        spacing="1",
+                        width="100%",
+                    ),
+                ),
+                rx.cond(
+                    AppState.unpinned_threads.length() > 0,
+                    rx.vstack(
+                        rx.text("RECENT", size="1", weight="bold", color=rx.color("gray", 9), padding_x="8px", padding_top="8px"),
+                        rx.foreach(AppState.unpinned_threads, _thread_row),
+                        spacing="1",
+                        width="100%",
+                    ),
+                ),
+                rx.cond(
+                    (AppState.pinned_threads.length() == 0) & (AppState.unpinned_threads.length() == 0),
+                    rx.text(
+                        rx.cond(AppState.chat_search != "", "No matching chats", "Your conversations will appear here."),
+                        size="1",
+                        color=rx.color("gray", 9),
+                        padding_x="8px",
+                        padding_y="12px",
+                    ),
+                ),
+                spacing="1",
+                width="100%",
+            ),
+            flex="1",
+            min_height="0",
+            width="100%",
+            overflow_y="auto",
+            class_name="rag-scroll",
+        ),
+        # Footer Profile menu card (Settings lives inside the profile dropdown)
+        rx.box(
+            _profile_card_menu(),
+            width="100%",
+            padding_top="4px",
+        ),
+        height="100%",
+        width="100%",
+        padding="14px",
+        spacing="3",
+        align="start",
+    )
+
+
+def app_shell(content: rx.Component, *, active_nav: str = "chat", full_bleed: bool = False) -> rx.Component:
+    """Responsive mobile-first app shell matching the Cognivo framed card aesthetic."""
+    mobile_header = rx.hstack(
+        rx.drawer.root(
+            rx.drawer.trigger(
+                rx.icon_button(
+                    rx.icon("menu", size=19),
+                    variant="ghost",
+                    color_scheme="gray",
+                    aria_label="Open menu",
+                    cursor="pointer",
+                )
+            ),
+            rx.drawer.overlay(z_index="40"),
+            rx.drawer.portal(
+                rx.drawer.content(
+                    _sidebar_content(active_nav),
+                    left="0",
+                    top="0",
+                    height="100vh",
+                    width="276px",
+                    background=rx.color("gray", 2),
+                    border_right=f"1px solid {rx.color('gray', 5)}",
+                    padding="0",
+                    z_index="50",
+                )
+            ),
+            open=AppState.mobile_nav_open,
+            direction="left",
+            on_open_change=AppState.set_mobile_nav_open,
+        ),
+        rx.link(
+            rx.hstack(
+                brand_mark(22),
+                rx.text("RAG Studio", size="3", weight="bold", color=rx.color("gray", 12)),
+                spacing="2",
+                align="center",
+            ),
+            href="/chat",
+            underline="none",
+        ),
+        rx.spacer(),
+        rx.hstack(
+            theme_menu(),
+            rx.icon_button(
+                rx.icon("plus", size=17),
+                variant="soft",
+                color_scheme="orange",
+                size="2",
+                radius="full",
+                on_click=AppState.start_new_chat_and_navigate,
+                aria_label="New chat",
+            ),
+            spacing="2",
+            align="center",
+        ),
+        width="100%",
+        padding_x="14px",
+        padding_y="10px",
+        border_bottom=f"1px solid {rx.color('gray', 5)}",
+        background=rx.color("gray", 1),
+        align="center",
+        display=["flex", "flex", "none"],
+    )
+
+    body_padding = "0" if full_bleed else ["16px", "20px", "28px"]
+
+    return rx.box(
+        rx.hstack(
+            # Desktop warm off-white resizable sidebar
+            rx.box(
+                _sidebar_content(active_nav),
+                class_name="rag-sidebar-resizable",
+                background=rx.color("gray", 2),
+                border_right=f"1px solid {rx.color('gray', 5)}",
+                display=["none", "none", "flex"],
+            ),
+            # Main crisp white canvas
+            rx.vstack(
+                mobile_header,
+                rx.fragment()
+                if full_bleed
+                else rx.hstack(
+                    rx.spacer(),
+                    theme_menu(),
+                    width="100%",
+                    max_width="1120px",
+                    margin_x="auto",
+                    padding_x=["16px", "20px", "28px"],
+                    padding_top="14px",
+                    display=["none", "none", "flex"],
+                ),
+                rx.box(
+                    content,
+                    width="100%",
+                    max_width="100%" if full_bleed else "1120px",
+                    margin_x="auto",
+                    padding=body_padding,
+                    flex="1",
+                    min_height="0",
+                ),
+                width="100%",
+                min_width="0",
+                min_height="100vh",
+                spacing="0",
+                background=rx.color("gray", 1),
+            ),
+            width="100%",
+            spacing="0",
+            align="stretch",
+        ),
+        _rename_chat_dialog(),
+        _delete_chat_dialog(),
+        width="100%",
+        min_height="100vh",
+        background=rx.color("gray", 2),
+    )

@@ -1,0 +1,13 @@
+.git/
+.env
+.env.*
+*.pem
+*.key
+venv*/
+runtime/
+tests/
+docs/
+compose.yaml
+requirements-dev.txt
+**/__pycache__/
+.pytest_cache/

@@ -1,0 +1,128 @@
+"""Environment-based configuration; never load ML models at import time.
+
+Non-secret operational settings live in `.env.backend` and sensitive credentials
+live in `.env.secrets` (both gitignored). Real process environment variables always
+take precedence over file values.
+"""
+
+from dataclasses import dataclass
+from functools import lru_cache
+import os
+from pathlib import Path
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_env_file(path: Path) -> None:
+    """Minimal dependency-free dotenv loader that never overrides existing env vars."""
+    if not path.is_file():
+        return
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if key.startswith("export "):
+            key = key[7:].strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+def load_env_files() -> None:
+    """Load separated non-secret and secret env files without overriding env vars."""
+    _load_env_file(_PROJECT_ROOT / ".env.secrets")
+    _load_env_file(_PROJECT_ROOT / ".env.backend")
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_csv(name: str, default: str) -> tuple[str, ...]:
+    raw = os.getenv(name, default)
+    return tuple(item.strip().lower() for item in raw.split(",") if item.strip())
+
+
+@dataclass(frozen=True)
+class Settings:
+    database_url: str
+    redis_url: str
+    supabase_url: str
+    supabase_anon_key: str
+    supabase_jwt_secret: str
+    oauth_enabled_providers: tuple[str, ...]
+    frontend_base_url: str
+    storage_dir: Path
+    storage_backend: str
+    max_upload_bytes: int
+    db_pool_min_size: int
+    db_pool_max_size: int
+    retrieve_concurrency: int
+    answer_concurrency: int
+    max_retrieval_distance: float
+    chat_history_turns: int
+    trust_proxy_headers: bool
+    rate_limit_enabled: bool
+    rate_limit_backend: str
+    rate_limit_default_capacity: int
+    rate_limit_default_refill_per_sec: float
+    rate_limit_expensive_capacity: int
+    rate_limit_expensive_refill_per_sec: float
+    rate_limit_auth_capacity: int
+    rate_limit_auth_refill_per_sec: float
+    rate_limit_health_capacity: int
+    rate_limit_health_refill_per_sec: float
+    rate_limit_max_buckets: int
+    rate_limit_bucket_ttl_sec: int
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        return cls(
+            database_url=os.getenv("DATABASE_URL", ""),
+            redis_url=os.getenv("REDIS_URL", "redis://localhost:6379/0"),
+            supabase_url=os.getenv("SUPABASE_URL", "").rstrip("/"),
+            supabase_anon_key=os.getenv("SUPABASE_ANON_KEY", "").strip(),
+            supabase_jwt_secret=os.getenv("SUPABASE_JWT_SECRET", "").strip(),
+            oauth_enabled_providers=_env_csv("OAUTH_ENABLED_PROVIDERS", "google,github"),
+            frontend_base_url=os.getenv("FRONTEND_BASE_URL", "http://localhost:3000").rstrip("/"),
+            storage_dir=Path(os.getenv("RAG_STORAGE_DIR", "runtime/uploads")).resolve(),
+            storage_backend=os.getenv("STORAGE_BACKEND", "cloudinary"),
+            max_upload_bytes=int(os.getenv("MAX_UPLOAD_BYTES", "104857600")),
+            db_pool_min_size=int(os.getenv("DB_POOL_MIN_SIZE", "1")),
+            db_pool_max_size=int(os.getenv("DB_POOL_MAX_SIZE", "6")),
+            retrieve_concurrency=int(os.getenv("RETRIEVE_CONCURRENCY", "4")),
+            answer_concurrency=int(os.getenv("ANSWER_CONCURRENCY", "2")),
+            max_retrieval_distance=float(os.getenv("MAX_RETRIEVAL_DISTANCE", "0.85")),
+            chat_history_turns=int(os.getenv("CHAT_HISTORY_TURNS", "8")),
+            trust_proxy_headers=_env_bool("TRUST_PROXY_HEADERS", False),
+            rate_limit_enabled=_env_bool("RATE_LIMIT_ENABLED", True),
+            rate_limit_backend=os.getenv("RATE_LIMIT_BACKEND", "memory").strip().lower(),
+            rate_limit_default_capacity=int(os.getenv("RATE_LIMIT_DEFAULT_CAPACITY", "60")),
+            rate_limit_default_refill_per_sec=float(os.getenv("RATE_LIMIT_DEFAULT_REFILL_PER_SEC", "1.0")),
+            rate_limit_expensive_capacity=int(os.getenv("RATE_LIMIT_EXPENSIVE_CAPACITY", "15")),
+            rate_limit_expensive_refill_per_sec=float(os.getenv("RATE_LIMIT_EXPENSIVE_REFILL_PER_SEC", "0.25")),
+            rate_limit_auth_capacity=int(os.getenv("RATE_LIMIT_AUTH_CAPACITY", "12")),
+            rate_limit_auth_refill_per_sec=float(os.getenv("RATE_LIMIT_AUTH_REFILL_PER_SEC", "0.2")),
+            rate_limit_health_capacity=int(os.getenv("RATE_LIMIT_HEALTH_CAPACITY", "120")),
+            rate_limit_health_refill_per_sec=float(os.getenv("RATE_LIMIT_HEALTH_REFILL_PER_SEC", "2.0")),
+            rate_limit_max_buckets=int(os.getenv("RATE_LIMIT_MAX_BUCKETS", "10000")),
+            rate_limit_bucket_ttl_sec=int(os.getenv("RATE_LIMIT_BUCKET_TTL_SEC", "600")),
+        )
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return process-cached settings (call `clear_settings_cache()` in tests)."""
+    load_env_files()
+    return Settings.from_env()
+
+
+def clear_settings_cache() -> None:
+    get_settings.cache_clear()

@@ -1,0 +1,292 @@
+"""Thread-safe Token Bucket rate limiter (in-memory + optional Redis Lua).
+
+Protects every HTTP request against burst abuse, accidental client loops, and bot
+floods while capping bucket memory so spoofed-IP attacks cannot exhaust RAM.
+"""
+
+from collections import OrderedDict
+from dataclasses import dataclass
+import math
+from threading import Lock
+import time
+from typing import Callable, Protocol
+
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+
+from core.config import Settings, get_settings
+from core.security import client_identifier
+
+_REDIS_TOKEN_BUCKET_LUA = """
+local key = KEYS[1]
+local capacity = tonumber(ARGV[1])
+local refill_rate = tonumber(ARGV[2])
+local now = tonumber(ARGV[3])
+local cost = tonumber(ARGV[4])
+local ttl = tonumber(ARGV[5])
+
+local data = redis.call('HMGET', key, 'tokens', 'last_refill')
+local tokens = tonumber(data[1])
+local last_refill = tonumber(data[2])
+
+if tokens == nil or last_refill == nil then
+    tokens = capacity
+    last_refill = now
+else
+    local elapsed = math.max(0, now - last_refill)
+    tokens = math.min(capacity, tokens + elapsed * refill_rate)
+    last_refill = now
+end
+
+local allowed = 0
+local retry_after = 0
+if tokens >= cost then
+    tokens = tokens - cost
+    allowed = 1
+else
+    local needed = cost - tokens
+    retry_after = math.ceil(needed / refill_rate)
+end
+
+redis.call('HSET', key, 'tokens', tokens, 'last_refill', last_refill)
+redis.call('EXPIRE', key, ttl)
+
+local reset_after = math.ceil((capacity - tokens) / refill_rate)
+return {allowed, math.floor(tokens), retry_after, reset_after}
+"""
+
+
+@dataclass(frozen=True)
+class RateLimitRule:
+    name: str
+    capacity: int
+    refill_per_sec: float
+    cost: float = 1.0
+
+
+@dataclass(frozen=True)
+class RateLimitResult:
+    allowed: bool
+    limit: int
+    remaining: int
+    retry_after: int
+    reset_after: int
+
+
+class RateLimiterBackend(Protocol):
+    def consume(self, key: str, rule: RateLimitRule) -> RateLimitResult:
+        ...
+
+
+class InMemoryTokenBucket:
+    """Bounded LRU Token Bucket store safe across FastAPI sync worker threads."""
+
+    def __init__(
+        self,
+        *,
+        max_buckets: int = 10_000,
+        bucket_ttl_sec: int = 600,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if max_buckets < 1:
+            raise ValueError("max_buckets must be >= 1")
+        if bucket_ttl_sec < 1:
+            raise ValueError("bucket_ttl_sec must be >= 1")
+        self._max_buckets = max_buckets
+        self._bucket_ttl_sec = bucket_ttl_sec
+        self._clock = clock
+        self._lock = Lock()
+        self._buckets: OrderedDict[str, tuple[float, float]] = OrderedDict()
+
+    def _evict_if_needed(self, now: float) -> None:
+        cutoff = now - self._bucket_ttl_sec
+        while self._buckets:
+            oldest_key, (_, oldest_ts) = next(iter(self._buckets.items()))
+            if oldest_ts <= cutoff or len(self._buckets) > self._max_buckets:
+                self._buckets.popitem(last=False)
+            else:
+                break
+
+    def consume(self, key: str, rule: RateLimitRule) -> RateLimitResult:
+        if rule.capacity <= 0 or rule.refill_per_sec <= 0:
+            raise ValueError("Token bucket capacity and refill_per_sec must be positive")
+        now = self._clock()
+        with self._lock:
+            entry = self._buckets.get(key)
+            if entry is None:
+                tokens = float(rule.capacity)
+            else:
+                tokens, last_refill = entry
+                elapsed = max(0.0, now - last_refill)
+                tokens = min(float(rule.capacity), tokens + elapsed * rule.refill_per_sec)
+
+            if tokens >= rule.cost:
+                tokens -= rule.cost
+                allowed = True
+                retry_after = 0
+            else:
+                allowed = False
+                retry_after = max(1, math.ceil((rule.cost - tokens) / rule.refill_per_sec))
+
+            self._buckets[key] = (tokens, now)
+            self._buckets.move_to_end(key)
+            self._evict_if_needed(now)
+
+            reset_after = math.ceil((rule.capacity - tokens) / rule.refill_per_sec)
+            return RateLimitResult(
+                allowed=allowed,
+                limit=rule.capacity,
+                remaining=max(0, int(tokens)),
+                retry_after=retry_after,
+                reset_after=max(0, reset_after),
+            )
+
+    def reset(self) -> None:
+        with self._lock:
+            self._buckets.clear()
+
+    @property
+    def size(self) -> int:
+        with self._lock:
+            return len(self._buckets)
+
+
+class RedisTokenBucket:
+    """Atomic distributed Token Bucket using Redis Lua with in-memory fallback."""
+
+    def __init__(
+        self,
+        redis_url: str,
+        *,
+        fallback: InMemoryTokenBucket,
+        key_prefix: str = "rag:rl",
+    ) -> None:
+        from redis import Redis
+
+        self._client = Redis.from_url(
+            redis_url,
+            socket_connect_timeout=1.0,
+            socket_timeout=1.0,
+            decode_responses=True,
+        )
+        self._script = self._client.register_script(_REDIS_TOKEN_BUCKET_LUA)
+        self._fallback = fallback
+        self._key_prefix = key_prefix
+
+    def consume(self, key: str, rule: RateLimitRule) -> RateLimitResult:
+        ttl = max(60, math.ceil(rule.capacity / rule.refill_per_sec) * 2)
+        try:
+            allowed, remaining, retry_after, reset_after = self._script(
+                keys=[f"{self._key_prefix}:{key}"],
+                args=[rule.capacity, rule.refill_per_sec, time.time(), rule.cost, ttl],
+            )
+            return RateLimitResult(
+                allowed=bool(int(allowed)),
+                limit=rule.capacity,
+                remaining=max(0, int(remaining)),
+                retry_after=max(0, int(retry_after)),
+                reset_after=max(0, int(reset_after)),
+            )
+        except Exception:
+            # Keep rate limiting active locally if Redis briefly hiccups.
+            return self._fallback.consume(key, rule)
+
+    def close(self) -> None:
+        try:
+            self._client.close()
+        except Exception:
+            pass
+
+
+_EXPENSIVE_PATHS = frozenset({
+    "/v1/documents",
+    "/v1/documents/youtube",
+    "/v1/retrieve",
+    "/v1/answers",
+})
+
+
+def select_rule(method: str, path: str, settings: Settings) -> RateLimitRule:
+    """Assign a token bucket tier based on endpoint cost and abuse risk."""
+    if path.startswith("/health/"):
+        return RateLimitRule(
+            name="health",
+            capacity=settings.rate_limit_health_capacity,
+            refill_per_sec=settings.rate_limit_health_refill_per_sec,
+        )
+    if path.startswith("/v1/auth/") and path != "/v1/auth/config" and path != "/v1/auth/me":
+        # Strict brute-force / credential-stuffing protection on login, signup, refresh, OAuth.
+        return RateLimitRule(
+            name="auth",
+            capacity=settings.rate_limit_auth_capacity,
+            refill_per_sec=settings.rate_limit_auth_refill_per_sec,
+        )
+    if method == "POST" and (path in _EXPENSIVE_PATHS or path.endswith("/retry")):
+        return RateLimitRule(
+            name="expensive",
+            capacity=settings.rate_limit_expensive_capacity,
+            refill_per_sec=settings.rate_limit_expensive_refill_per_sec,
+        )
+    return RateLimitRule(
+        name="default",
+        capacity=settings.rate_limit_default_capacity,
+        refill_per_sec=settings.rate_limit_default_refill_per_sec,
+    )
+
+
+def build_limiter(settings: Settings) -> RateLimiterBackend:
+    local = InMemoryTokenBucket(
+        max_buckets=settings.rate_limit_max_buckets,
+        bucket_ttl_sec=settings.rate_limit_bucket_ttl_sec,
+    )
+    if settings.rate_limit_backend == "redis":
+        return RedisTokenBucket(settings.redis_url, fallback=local)
+    return local
+
+
+class TokenBucketRateLimitMiddleware(BaseHTTPMiddleware):
+    """Enforce a token bucket on EVERY incoming request before route execution."""
+
+    def __init__(self, app, limiter: RateLimiterBackend | None = None) -> None:
+        super().__init__(app)
+        self._limiter = limiter
+
+    def _get_limiter(self, settings: Settings) -> RateLimiterBackend:
+        if self._limiter is None:
+            self._limiter = build_limiter(settings)
+        return self._limiter
+
+    async def dispatch(self, request: Request, call_next) -> Response:
+        settings = get_settings()
+        if not settings.rate_limit_enabled:
+            return await call_next(request)
+
+        rule = select_rule(request.method, request.url.path, settings)
+        client_host = request.client.host if request.client else None
+        identity = client_identifier(
+            client_host,
+            request.headers,
+            trust_proxy_headers=settings.trust_proxy_headers,
+        )
+        bucket_key = f"{rule.name}:{identity}"
+        result = self._get_limiter(settings).consume(bucket_key, rule)
+
+        rate_headers = {
+            "X-RateLimit-Limit": str(result.limit),
+            "X-RateLimit-Remaining": str(result.remaining),
+            "X-RateLimit-Reset": str(result.reset_after),
+            "X-RateLimit-Policy": f"{rule.capacity};w={max(1, round(rule.capacity / rule.refill_per_sec))}",
+        }
+        if not result.allowed:
+            rate_headers["Retry-After"] = str(result.retry_after)
+            return JSONResponse(
+                status_code=429,
+                content={"detail": "Rate limit exceeded; retry shortly"},
+                headers=rate_headers,
+            )
+
+        response = await call_next(request)
+        for header, value in rate_headers.items():
+            response.headers[header] = value
+        return response

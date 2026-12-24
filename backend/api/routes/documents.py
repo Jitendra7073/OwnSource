@@ -1,0 +1,226 @@
+"""Owner-isolated document ingestion, preview, transcript, retrieval toggle, trash, and purge endpoints."""
+
+import json
+import logging
+from pathlib import Path
+from typing import Annotated
+from urllib.parse import urlencode
+from urllib.request import urlopen
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse
+from pydantic import ValidationError
+
+from api.dependencies import CurrentUser, protected
+from api.schemas import IngestionOptions, JobAccepted, RetrievalToggleRequest, YouTubeRequest
+from core.config import get_settings
+from db import repository
+from services.storage import UploadTooLarge, delete_original, generate_signed_preview_url, stage_upload
+
+logger = logging.getLogger(__name__)
+router = APIRouter(prefix="/v1/documents", tags=["documents"], dependencies=protected)
+
+
+def _fetch_youtube_title(video_id: str) -> str:
+    """Resolve the real YouTube title via public oEmbed (no API key), falling back safely."""
+    fallback = f"YouTube {video_id}"
+    try:
+        query = urlencode({"url": f"https://www.youtube.com/watch?v={video_id}", "format": "json"})
+        with urlopen(f"https://www.youtube.com/oembed?{query}", timeout=4) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        title = str(data.get("title") or "").strip()
+        return title[:200] if title else fallback
+    except Exception:
+        logger.warning("Could not fetch oEmbed title for YouTube video %s; using fallback", video_id)
+        return fallback
+
+
+@router.post("", status_code=202, response_model=JobAccepted)
+def upload_document(
+    user: CurrentUser,
+    file: Annotated[UploadFile, File()],
+    process_images: Annotated[bool, Form()] = False,
+    chunk_size: Annotated[int, Form(ge=200, le=2000)] = 1000,
+    chunk_overlap: Annotated[int, Form(ge=0, le=500)] = 200,
+):
+    from rag_pipeline.DataLoading import IMAGE_FORMATS, SUPPORTED_FORMATS
+
+    name = Path((file.filename or "").replace("\\", "/")).name
+    suffix = Path(name).suffix.lower()
+    if suffix not in SUPPORTED_FORMATS:
+        raise HTTPException(415, "Unsupported file extension")
+    if suffix in IMAGE_FORMATS and not process_images:
+        raise HTTPException(422, "Standalone images require process_images=true")
+    try:
+        options = IngestionOptions(
+            process_images=process_images,
+            chunk_size=chunk_size,
+            chunk_overlap=chunk_overlap,
+        )
+    except ValidationError:
+        raise HTTPException(422, "chunk_overlap must be smaller than chunk_size") from None
+
+    document_id = uuid4()
+    try:
+        path = stage_upload(file.file, name, document_id)
+        return repository.register_document(
+            user.user_id, name, "file", str(path), options.model_dump(), document_id
+        )
+    except UploadTooLarge as exc:
+        raise HTTPException(413, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except Exception:
+        logger.exception("Could not register document %s", document_id)
+        raise HTTPException(503, "Could not register upload; check service health") from None
+    finally:
+        file.file.close()
+
+
+@router.post("/youtube", status_code=202, response_model=JobAccepted)
+def youtube_document(user: CurrentUser, body: YouTubeRequest):
+    title = _fetch_youtube_title(body.video_id)
+    return repository.register_document(
+        user.user_id,
+        title,
+        "youtube",
+        body.video_id,
+        body.model_dump(exclude={"video_id"}),
+    )
+
+
+@router.get("")
+def list_documents(
+    user: CurrentUser,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    include_deleted: Annotated[bool, Query()] = False,
+    only_deleted: Annotated[bool, Query()] = False,
+):
+    return repository.list_documents(
+        user.user_id,
+        limit=limit,
+        offset=offset,
+        include_deleted=include_deleted,
+        only_deleted=only_deleted,
+    )
+
+
+@router.get("/{document_id}")
+def get_document(user: CurrentUser, document_id: UUID):
+    document = repository.document_status(user.user_id, document_id)
+    if not document:
+        raise HTTPException(404, "Document not found")
+    return document
+
+
+@router.get("/{document_id}/preview-url")
+def get_document_preview_url(user: CurrentUser, document_id: UUID):
+    document = repository.document_status(user.user_id, document_id)
+    if not document:
+        raise HTTPException(404, "Document not found")
+    if document["source_type"] == "youtube":
+        video_id = document["source_ref"]
+        return {
+            "kind": "youtube",
+            "video_id": video_id,
+            "embed_url": f"https://www.youtube-nocookie.com/embed/{video_id}",
+            "url": f"https://www.youtube.com/watch?v={video_id}",
+            "name": document["name"],
+            "cloud_public_id": None,
+        }
+    public_id = document.get("cloud_public_id")
+    if public_id and get_settings().storage_backend == "cloudinary":
+        try:
+            signed = generate_signed_preview_url(public_id, expires_in_sec=900)
+        except Exception:
+            logger.exception("Could not sign Cloudinary preview URL for %s", document_id)
+            raise HTTPException(502, "Could not generate Cloudinary preview URL") from None
+        return {
+            "kind": "cloudinary",
+            "url": signed["url"],
+            "expires_at": signed["expires_at"],
+            "cloud_public_id": public_id,
+            "name": document["name"],
+        }
+    local_path = Path(document["source_ref"])
+    if local_path.is_file():
+        return {
+            "kind": "local",
+            "url": f"/v1/documents/{document_id}/file",
+            "name": document["name"],
+            "cloud_public_id": public_id,
+        }
+    raise HTTPException(404, "No stored original file available for preview yet")
+
+
+@router.get("/{document_id}/transcript")
+def get_document_transcript(user: CurrentUser, document_id: UUID):
+    document = repository.document_status(user.user_id, document_id)
+    if not document:
+        raise HTTPException(404, "Document not found")
+    rows = repository.get_document_chunks(user.user_id, document_id)
+    return {
+        "document_id": document_id,
+        "source_type": document["source_type"],
+        "state": document["state"],
+        "chunk_count": len(rows),
+        "transcript": "\n\n".join(row["content"] for row in rows),
+        "chunks": rows,
+    }
+
+
+@router.get("/{document_id}/file")
+def stream_local_document_file(user: CurrentUser, document_id: UUID):
+    document = repository.document_status(user.user_id, document_id)
+    if not document or document["source_type"] != "file":
+        raise HTTPException(404, "Document file not found")
+    path = Path(document["source_ref"])
+    if not path.is_file():
+        raise HTTPException(404, "Local staged file not found")
+    return FileResponse(path, filename=document["name"])
+
+
+@router.patch("/{document_id}/retrieval")
+def toggle_retrieval(user: CurrentUser, document_id: UUID, body: RetrievalToggleRequest):
+    updated = repository.set_document_retrieval(user.user_id, document_id, body.retrieval_enabled)
+    if not updated:
+        raise HTTPException(404, "Active document not found (restore from trash first)")
+    return updated
+
+
+@router.delete("/{document_id}")
+def soft_delete_document(user: CurrentUser, document_id: UUID):
+    deleted = repository.soft_delete_document(user.user_id, document_id)
+    if not deleted:
+        raise HTTPException(404, "Active document not found")
+    return {"status": "trashed", **deleted}
+
+
+@router.post("/{document_id}/restore")
+def restore_document(user: CurrentUser, document_id: UUID):
+    restored = repository.restore_document(user.user_id, document_id)
+    if not restored:
+        raise HTTPException(404, "Trashed document not found")
+    return restored
+
+
+@router.delete("/{document_id}/permanent")
+def purge_document(user: CurrentUser, document_id: UUID, force: Annotated[bool, Query()] = False):
+    result, status = repository.permanently_delete_document(
+        user.user_id, document_id, require_trashed=not force
+    )
+    if status == "not_found":
+        raise HTTPException(404, "Document not found")
+    if status == "not_trashed":
+        raise HTTPException(409, "Move the document to trash first, or pass ?force=true")
+    storage_cleanup = {"cloud_deleted": False, "local_deleted": False}
+    if result["source_type"] == "file":
+        storage_cleanup = delete_original(result.get("cloud_public_id"), result.get("source_ref"))
+    return {
+        "status": "deleted",
+        "document_id": document_id,
+        "deleted_chunks": result["deleted_chunks"],
+        **storage_cleanup,
+    }

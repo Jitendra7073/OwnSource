@@ -1,0 +1,16 @@
+# Environment files & secrets (never commit real values)
+.env
+.env.*
+!.env.backend.example
+!.env.secrets.example
+*.pem
+*.key
+
+# Python & caches
+venv*/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local runtime uploads
+runtime/

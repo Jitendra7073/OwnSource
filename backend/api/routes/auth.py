@@ -1,0 +1,235 @@
+"""Supabase Auth endpoints: Email/Password, rotating Refresh, Logout, and Google/GitHub OAuth PKCE."""
+
+import base64
+import hashlib
+import secrets
+from typing import Literal
+from urllib.parse import urlencode
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+import httpx
+
+from api.dependencies import CurrentUser, raw_bearer_token
+from api.schemas import (
+    AuthLoginRequest,
+    AuthOAuthExchangeRequest,
+    AuthRefreshRequest,
+    AuthSignupRequest,
+)
+from core.config import get_settings
+
+router = APIRouter(prefix="/v1/auth", tags=["auth"])
+
+# Supabase Auth provider slugs.
+_PROVIDER_MAP: dict[str, tuple[str, str]] = {
+    "google": ("google", "openid email profile"),
+    "github": ("github", "read:user user:email"),
+}
+
+
+def _require_supabase() -> tuple[str, str]:
+    settings = get_settings()
+    if not settings.supabase_url or not settings.supabase_anon_key:
+        raise HTTPException(
+            503,
+            "Supabase Auth is not configured (set SUPABASE_URL and SUPABASE_ANON_KEY in backend/.env.secrets)",
+        )
+    return settings.supabase_url, settings.supabase_anon_key
+
+
+def _format_session_response(payload: dict) -> dict:
+    user = payload.get("user") or {}
+    user_meta = user.get("user_metadata") or {}
+    app_meta = user.get("app_metadata") or {}
+    return {
+        "access_token": payload.get("access_token", ""),
+        "refresh_token": payload.get("refresh_token", ""),
+        "expires_in": payload.get("expires_in", 3600),
+        "expires_at": payload.get("expires_at", 0),
+        "token_type": payload.get("token_type", "bearer"),
+        "user": {
+            "id": user.get("id", ""),
+            "email": user.get("email", ""),
+            "display_name": (
+                user_meta.get("full_name")
+                or user_meta.get("name")
+                or user_meta.get("user_name")
+                or str(user.get("email", "")).split("@", 1)[0]
+                or "User"
+            ),
+            "avatar_url": user_meta.get("avatar_url") or user_meta.get("picture") or "",
+            "provider": app_meta.get("provider") or "email",
+            "email_confirmed": bool(user.get("email_confirmed_at") or user.get("confirmed_at")),
+        },
+    }
+
+
+def _supabase_error(response: httpx.Response) -> str:
+    try:
+        body = response.json()
+        if isinstance(body, dict):
+            return str(
+                body.get("msg")
+                or body.get("error_description")
+                or body.get("message")
+                or body.get("error")
+                or f"Authentication request failed (HTTP {response.status_code})"
+            )
+    except Exception:
+        pass
+    return f"Authentication request failed (HTTP {response.status_code})"
+
+
+def _proxy_post(path: str, json_body: dict, *, bearer: str | None = None) -> httpx.Response:
+    supabase_url, anon_key = _require_supabase()
+    headers = {
+        "apikey": anon_key,
+        "Content-Type": "application/json",
+    }
+    if bearer:
+        headers["Authorization"] = f"Bearer {bearer}"
+    try:
+        with httpx.Client(timeout=20.0) as client:
+            return client.post(f"{supabase_url}{path}", headers=headers, json=json_body)
+    except httpx.TimeoutException:
+        raise HTTPException(504, "Supabase Auth timed out") from None
+    except httpx.ConnectError:
+        raise HTTPException(503, "Cannot reach Supabase Auth service") from None
+
+
+@router.get("/config")
+def auth_config():
+    """Public auth configuration telling the frontend which providers are active."""
+    settings = get_settings()
+    enabled = [p for p in settings.oauth_enabled_providers if p in _PROVIDER_MAP]
+    return {
+        "configured": bool(settings.supabase_url and settings.supabase_anon_key),
+        "supabase_url": settings.supabase_url,
+        "oauth_providers": enabled,
+        "frontend_callback_url": f"{settings.frontend_base_url}/auth/callback",
+    }
+
+
+@router.get("/me")
+def get_me(user: CurrentUser):
+    return {
+        "id": str(user.user_id),
+        "email": user.email,
+        "display_name": user.display_name,
+        "avatar_url": user.avatar_url,
+        "provider": user.provider,
+        "session_id": user.session_id,
+        "expires_at": user.expires_at,
+    }
+
+
+@router.post("/signup", status_code=201)
+def signup(body: AuthSignupRequest):
+    settings = get_settings()
+    resp = _proxy_post(
+        "/auth/v1/signup",
+        {
+            "email": body.email,
+            "password": body.password,
+            "data": {"full_name": body.display_name or body.email.split("@", 1)[0]},
+            "gotrue_meta_security": {},
+        },
+    )
+    if resp.status_code >= 400:
+        raise HTTPException(resp.status_code if resp.status_code < 500 else 502, _supabase_error(resp))
+    data = resp.json() if resp.content else {}
+    # If Supabase requires email confirmation, access_token will be empty until confirmed.
+    if data.get("access_token"):
+        return {"email_confirmation_required": False, **_format_session_response(data)}
+    user = data.get("user") or data
+    return {
+        "email_confirmation_required": True,
+        "message": f"Verification email sent to {body.email}. Confirm your email, then sign in.",
+        "redirect_hint": f"{settings.frontend_base_url}/login",
+        "user": {
+            "id": user.get("id", ""),
+            "email": user.get("email", body.email),
+        },
+    }
+
+
+@router.post("/login")
+def login(body: AuthLoginRequest):
+    resp = _proxy_post(
+        "/auth/v1/token?grant_type=password",
+        {"email": body.email, "password": body.password},
+    )
+    if resp.status_code >= 400:
+        status = 401 if resp.status_code in {400, 401} else resp.status_code
+        raise HTTPException(status if status < 500 else 502, _supabase_error(resp))
+    return _format_session_response(resp.json())
+
+
+@router.post("/refresh")
+def refresh_session(body: AuthRefreshRequest):
+    resp = _proxy_post(
+        "/auth/v1/token?grant_type=refresh_token",
+        {"refresh_token": body.refresh_token},
+    )
+    if resp.status_code >= 400:
+        raise HTTPException(401, "Session expired; please sign in again")
+    return _format_session_response(resp.json())
+
+
+@router.post("/logout")
+def logout(token: str = Depends(raw_bearer_token)):
+    resp = _proxy_post("/auth/v1/logout?scope=local", {}, bearer=token)
+    if resp.status_code >= 500:
+        raise HTTPException(502, "Could not revoke session at Supabase Auth")
+    return {"status": "signed_out"}
+
+
+@router.get("/oauth/{provider}/url")
+def oauth_authorize_url(
+    provider: Literal["google", "github"],
+    redirect_to: str | None = Query(default=None),
+):
+    """Build a PKCE S256 Supabase OAuth authorization URL for Google or GitHub."""
+    supabase_url, _ = _require_supabase()
+    settings = get_settings()
+    if provider not in settings.oauth_enabled_providers:
+        raise HTTPException(404, f"OAuth provider '{provider}' is not enabled")
+
+    supabase_provider, scopes = _PROVIDER_MAP[provider]
+    callback = redirect_to or f"{settings.frontend_base_url}/auth/callback"
+    # Allow redirects only back to configured frontend origin (prevents open redirects).
+    if not callback.startswith(settings.frontend_base_url):
+        raise HTTPException(400, "Invalid redirect_to origin")
+
+    code_verifier = secrets.token_urlsafe(64)[:96]
+    challenge_digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
+    code_challenge = base64.urlsafe_b64encode(challenge_digest).rstrip(b"=").decode("ascii")
+
+    query = urlencode({
+        "provider": supabase_provider,
+        "redirect_to": callback,
+        "scopes": scopes,
+        "code_challenge": code_challenge,
+        "code_challenge_method": "s256",
+    })
+    return {
+        "provider": provider,
+        "authorize_url": f"{supabase_url}/auth/v1/authorize?{query}",
+        "code_verifier": code_verifier,
+        "redirect_to": callback,
+    }
+
+
+@router.post("/oauth/{provider}/exchange")
+def oauth_exchange_code(
+    provider: Literal["google", "github"],
+    body: AuthOAuthExchangeRequest,
+):
+    """Exchange a Supabase OAuth PKCE authorization code for a fresh rotating session."""
+    resp = _proxy_post(
+        "/auth/v1/token?grant_type=pkce",
+        {"auth_code": body.auth_code, "code_verifier": body.code_verifier},
+    )
+    if resp.status_code >= 400:
+        raise HTTPException(401, _supabase_error(resp))
+    return _format_session_response(resp.json())

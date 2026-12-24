@@ -1,0 +1,63 @@
+x-app: &app
+  build:
+    context: .
+    dockerfile: Dockerfile
+  env_file:
+    - path: .env.backend
+      required: true
+    - path: .env.secrets
+      required: true
+  environment:
+    PYTHONPATH: /app
+    REDIS_URL: redis://redis:6379/0
+    RAG_STORAGE_DIR: /storage
+  volumes:
+    - uploads:/storage
+    - models:/models
+  restart: unless-stopped
+
+services:
+  redis:
+    image: redis:7-alpine
+    command: [redis-server, --appendonly, "yes"]
+    volumes:
+      - redis:/data
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 5s
+      retries: 10
+    restart: unless-stopped
+  migrate:
+    <<: *app
+    command: [python, -m, db.migrate]
+    restart: "no"
+  api:
+    <<: *app
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+  dispatcher:
+    <<: *app
+    command: [python, -m, workers.dispatcher]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+  worker:
+    <<: *app
+    command: [celery, -A, workers.celery_app:celery_app, worker, --loglevel=INFO, --concurrency=1]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+volumes:
+  redis:
+  uploads:
+  models:

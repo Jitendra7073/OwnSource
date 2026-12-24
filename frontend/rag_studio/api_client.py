@@ -1,0 +1,441 @@
+"""Async HTTP client wrapping every endpoint exposed by the Supabase-secured RAG backend.
+
+Uses Bearer JWT authentication (no shared API key) and captures `X-RateLimit-*` /
+`Retry-After` headers on every response.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+import ssl
+from typing import Any
+from weakref import WeakKeyDictionary
+
+import httpx
+
+TEXT_FORMATS = [".txt", ".log", ".json", ".jsonl", ".yaml", ".yml", ".xml"]
+IMAGE_FORMATS = [".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"]
+DOCUMENT_FORMATS = [
+    ".pdf", ".docx", ".pptx", ".xlsx", ".html", ".htm", ".xhtml",
+    ".md", ".markdown", ".csv", ".adoc", ".asciidoc", ".epub",
+    ".odt", ".ods", ".odp", ".eml", ".msg", ".vtt",
+]
+SUPPORTED_FORMATS = sorted(set(TEXT_FORMATS + IMAGE_FORMATS + DOCUMENT_FORMATS))
+
+
+@dataclass
+class RateLimitSnapshot:
+    limit: str = "—"
+    remaining: str = "—"
+    reset: str = "—"
+    policy: str = "—"
+    retry_after: str = ""
+
+
+@dataclass
+class ApiResult:
+    ok: bool
+    status_code: int
+    data: Any = None
+    error: str = ""
+    rate_limit: RateLimitSnapshot = field(default_factory=RateLimitSnapshot)
+
+
+def _extract_rate_limit(headers: httpx.Headers) -> RateLimitSnapshot:
+    return RateLimitSnapshot(
+        limit=headers.get("x-ratelimit-limit", "—"),
+        remaining=headers.get("x-ratelimit-remaining", "—"),
+        reset=headers.get("x-ratelimit-reset", "—"),
+        policy=headers.get("x-ratelimit-policy", "—"),
+        retry_after=headers.get("retry-after", ""),
+    )
+
+
+def _friendly_error(response: httpx.Response) -> str:
+    detail = ""
+    try:
+        body = response.json()
+        if isinstance(body, dict):
+            raw = body.get("detail", "")
+            if isinstance(raw, list):
+                detail = "; ".join(str(item.get("msg", item)) for item in raw)
+            else:
+                detail = str(raw)
+    except Exception:
+        detail = (response.text or "").strip()[:240]
+
+    code = response.status_code
+    if code == 401:
+        return detail or "Session expired or invalid. Please sign in again."
+    if code == 404:
+        return detail or "Requested record was not found."
+    if code == 409:
+        return detail or "Action blocked by current document or job state."
+    if code == 413:
+        return detail or "Uploaded file exceeds backend MAX_UPLOAD_BYTES."
+    if code == 415:
+        return detail or "Unsupported file extension."
+    if code == 422:
+        return detail or "Invalid request parameters."
+    if code == 429:
+        retry = response.headers.get("retry-after", "")
+        suffix = f" Retry after {retry}s." if retry else ""
+        return f"{detail or 'Rate limit or query capacity exceeded.'}{suffix}"
+    if code == 502:
+        return detail or "Model provider failed; retry or inspect backend quota."
+    if code == 503:
+        return detail or "Backend database, queue, or Supabase Auth unavailable."
+    return detail or f"Request failed with HTTP {code}."
+
+
+_SSL_CONTEXT: ssl.SSLContext | None = None
+_LOOP_CLIENTS: WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = WeakKeyDictionary()
+
+
+def _create_ssl_context() -> ssl.SSLContext:
+    import certifi
+
+    return ssl.create_default_context(cafile=certifi.where())
+
+
+async def _get_shared_client() -> httpx.AsyncClient:
+    """Reuse one pooled AsyncClient per event loop with SSL certs loaded off-loop."""
+    global _SSL_CONTEXT
+    loop = asyncio.get_running_loop()
+    client = _LOOP_CLIENTS.get(loop)
+    if client is not None and not client.is_closed:
+        return client
+    if _SSL_CONTEXT is None:
+        _SSL_CONTEXT = await asyncio.to_thread(_create_ssl_context)
+    client = httpx.AsyncClient(
+        verify=_SSL_CONTEXT,
+        limits=httpx.Limits(max_keepalive_connections=20, max_connections=50),
+    )
+    _LOOP_CLIENTS[loop] = client
+    return client
+
+
+class RagBackendClient:
+    def __init__(self, base_url: str, access_token: str = "", *, timeout: float = 120.0) -> None:
+        self.base_url = (base_url or "http://127.0.0.1:8000").rstrip("/")
+        self.access_token = (access_token or "").strip()
+        self.timeout = timeout
+
+    def _headers(self, *, auth: bool = True) -> dict[str, str]:
+        if auth and self.access_token:
+            return {"Authorization": f"Bearer {self.access_token}"}
+        return {}
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        auth: bool = True,
+        timeout: float | None = None,
+        **kwargs: Any,
+    ) -> ApiResult:
+        url = f"{self.base_url}{path}"
+        headers = {**self._headers(auth=auth), **kwargs.pop("headers", {})}
+        try:
+            client = await _get_shared_client()
+            response = await client.request(
+                method,
+                url,
+                headers=headers,
+                timeout=timeout or self.timeout,
+                **kwargs,
+            )
+        except httpx.ConnectError:
+            return ApiResult(
+                ok=False,
+                status_code=0,
+                error=f"Cannot reach backend at {self.base_url}. Is the server running?",
+            )
+        except httpx.TimeoutException:
+            return ApiResult(ok=False, status_code=0, error="Request timed out waiting for the backend.")
+        except Exception as exc:
+            return ApiResult(ok=False, status_code=0, error=f"Network error: {exc}")
+
+        rate = _extract_rate_limit(response.headers)
+        if 200 <= response.status_code < 300:
+            try:
+                payload = response.json()
+            except Exception:
+                payload = response.text
+            return ApiResult(ok=True, status_code=response.status_code, data=payload, rate_limit=rate)
+        return ApiResult(
+            ok=False,
+            status_code=response.status_code,
+            error=_friendly_error(response),
+            rate_limit=rate,
+        )
+
+    # ------------------------------------------------------------------
+    # Health
+    # ------------------------------------------------------------------
+    async def health_live(self) -> ApiResult:
+        return await self._request("GET", "/health/live", auth=False, timeout=10.0)
+
+    async def health_ready(self) -> ApiResult:
+        return await self._request("GET", "/health/ready", auth=True, timeout=12.0)
+
+    # ------------------------------------------------------------------
+    # Supabase Auth & OAuth PKCE
+    # ------------------------------------------------------------------
+    async def auth_config(self) -> ApiResult:
+        return await self._request("GET", "/v1/auth/config", auth=False, timeout=10.0)
+
+    async def auth_me(self) -> ApiResult:
+        return await self._request("GET", "/v1/auth/me", auth=True, timeout=12.0)
+
+    async def auth_signup(self, *, email: str, password: str, display_name: str) -> ApiResult:
+        return await self._request(
+            "POST",
+            "/v1/auth/signup",
+            auth=False,
+            json={"email": email, "password": password, "display_name": display_name},
+            timeout=25.0,
+        )
+
+    async def auth_login(self, *, email: str, password: str) -> ApiResult:
+        return await self._request(
+            "POST",
+            "/v1/auth/login",
+            auth=False,
+            json={"email": email, "password": password},
+            timeout=25.0,
+        )
+
+    async def auth_refresh(self, refresh_token: str) -> ApiResult:
+        return await self._request(
+            "POST",
+            "/v1/auth/refresh",
+            auth=False,
+            json={"refresh_token": refresh_token},
+            timeout=20.0,
+        )
+
+    async def auth_logout(self) -> ApiResult:
+        return await self._request("POST", "/v1/auth/logout", auth=True, timeout=15.0)
+
+    async def oauth_authorize_url(self, provider: str) -> ApiResult:
+        return await self._request("GET", f"/v1/auth/oauth/{provider}/url", auth=False, timeout=15.0)
+
+    async def oauth_exchange(self, provider: str, *, auth_code: str, code_verifier: str) -> ApiResult:
+        return await self._request(
+            "POST",
+            f"/v1/auth/oauth/{provider}/exchange",
+            auth=False,
+            json={"auth_code": auth_code, "code_verifier": code_verifier},
+            timeout=25.0,
+        )
+
+    # ------------------------------------------------------------------
+    # Documents, Preview, Transcript, Trash, Retrieval Toggle
+    # ------------------------------------------------------------------
+    async def list_documents(
+        self,
+        *,
+        limit: int = 20,
+        offset: int = 0,
+        include_deleted: bool = False,
+        only_deleted: bool = False,
+    ) -> ApiResult:
+        return await self._request(
+            "GET",
+            "/v1/documents",
+            params={
+                "limit": limit,
+                "offset": offset,
+                "include_deleted": str(include_deleted).lower(),
+                "only_deleted": str(only_deleted).lower(),
+            },
+            timeout=20.0,
+        )
+
+    async def get_document(self, document_id: str) -> ApiResult:
+        return await self._request("GET", f"/v1/documents/{document_id}", timeout=15.0)
+
+    async def get_document_preview_url(self, document_id: str) -> ApiResult:
+        return await self._request("GET", f"/v1/documents/{document_id}/preview-url", timeout=15.0)
+
+    async def get_document_transcript(self, document_id: str) -> ApiResult:
+        return await self._request("GET", f"/v1/documents/{document_id}/transcript", timeout=20.0)
+
+    async def set_document_retrieval(self, document_id: str, enabled: bool) -> ApiResult:
+        return await self._request(
+            "PATCH",
+            f"/v1/documents/{document_id}/retrieval",
+            json={"retrieval_enabled": enabled},
+            timeout=15.0,
+        )
+
+    async def soft_delete_document(self, document_id: str) -> ApiResult:
+        return await self._request("DELETE", f"/v1/documents/{document_id}", timeout=15.0)
+
+    async def restore_document(self, document_id: str) -> ApiResult:
+        return await self._request("POST", f"/v1/documents/{document_id}/restore", timeout=15.0)
+
+    async def purge_document(self, document_id: str, *, force: bool = False) -> ApiResult:
+        return await self._request(
+            "DELETE",
+            f"/v1/documents/{document_id}/permanent",
+            params={"force": str(force).lower()},
+            timeout=30.0,
+        )
+
+    async def upload_document(
+        self,
+        *,
+        filename: str,
+        content: bytes,
+        content_type: str,
+        process_images: bool,
+        chunk_size: int,
+        chunk_overlap: int,
+    ) -> ApiResult:
+        return await self._request(
+            "POST",
+            "/v1/documents",
+            files={"file": (filename, content, content_type or "application/octet-stream")},
+            data={
+                "process_images": str(process_images).lower(),
+                "chunk_size": str(chunk_size),
+                "chunk_overlap": str(chunk_overlap),
+            },
+            timeout=180.0,
+        )
+
+    async def ingest_youtube(
+        self,
+        *,
+        video_id: str,
+        process_images: bool,
+        chunk_size: int,
+        chunk_overlap: int,
+    ) -> ApiResult:
+        return await self._request(
+            "POST",
+            "/v1/documents/youtube",
+            json={
+                "video_id": video_id,
+                "process_images": process_images,
+                "chunk_size": chunk_size,
+                "chunk_overlap": chunk_overlap,
+            },
+            timeout=30.0,
+        )
+
+    async def get_job(self, job_id: str) -> ApiResult:
+        return await self._request("GET", f"/v1/jobs/{job_id}", timeout=15.0)
+
+    async def retry_job(self, job_id: str) -> ApiResult:
+        return await self._request("POST", f"/v1/jobs/{job_id}/retry", timeout=20.0)
+
+    async def retrieve(
+        self, *, question: str, document_ids: list[str], k: int, thread_id: str | None = None
+    ) -> ApiResult:
+        payload: dict[str, Any] = {"question": question, "document_ids": document_ids, "k": k}
+        if thread_id:
+            payload["thread_id"] = thread_id
+        return await self._request("POST", "/v1/retrieve", json=payload, timeout=60.0)
+
+    async def ask(
+        self, *, question: str, document_ids: list[str], k: int, thread_id: str | None = None
+    ) -> ApiResult:
+        payload: dict[str, Any] = {"question": question, "document_ids": document_ids, "k": k}
+        if thread_id:
+            payload["thread_id"] = thread_id
+        return await self._request("POST", "/v1/answers", json=payload, timeout=130.0)
+
+    # ------------------------------------------------------------------
+    # DB-persisted Chat History (list, create, update/pin, duplicate, delete)
+    # ------------------------------------------------------------------
+    async def list_chat_threads(self, *, limit: int = 100) -> ApiResult:
+        return await self._request("GET", "/v1/chats", params={"limit": limit}, timeout=15.0)
+
+    async def create_chat_thread(self, title: str = "New chat") -> ApiResult:
+        return await self._request("POST", "/v1/chats", json={"title": title}, timeout=15.0)
+
+    async def get_chat_thread(self, thread_id: str) -> ApiResult:
+        return await self._request("GET", f"/v1/chats/{thread_id}", timeout=20.0)
+
+    async def update_chat_thread(
+        self, thread_id: str, *, title: str | None = None, is_pinned: bool | None = None
+    ) -> ApiResult:
+        payload: dict[str, Any] = {}
+        if title is not None:
+            payload["title"] = title
+        if is_pinned is not None:
+            payload["is_pinned"] = is_pinned
+        return await self._request("PATCH", f"/v1/chats/{thread_id}", json=payload, timeout=15.0)
+
+    async def duplicate_chat_thread(self, thread_id: str) -> ApiResult:
+        return await self._request("POST", f"/v1/chats/{thread_id}/duplicate", timeout=20.0)
+
+    async def delete_chat_thread(self, thread_id: str) -> ApiResult:
+        return await self._request("DELETE", f"/v1/chats/{thread_id}", timeout=15.0)
+
+    async def append_chat_message(
+        self,
+        thread_id: str,
+        *,
+        role: str,
+        content: str,
+        mode: str = "answers",
+        error: str = "",
+        sources: list[dict] | None = None,
+        auto_title: str | None = None,
+    ) -> ApiResult:
+        payload: dict[str, Any] = {
+            "role": role,
+            "content": content,
+            "mode": mode,
+            "error": error,
+            "sources": sources or [],
+        }
+        if auto_title:
+            payload["auto_title"] = auto_title
+        return await self._request("POST", f"/v1/chats/{thread_id}/messages", json=payload, timeout=20.0)
+
+    async def update_chat_message(
+        self,
+        thread_id: str,
+        message_id: str,
+        *,
+        content: str | None = None,
+        feedback: str | None = None,
+        error: str | None = None,
+        sources: list[dict] | None = None,
+    ) -> ApiResult:
+        payload: dict[str, Any] = {}
+        if content is not None:
+            payload["content"] = content
+        if feedback is not None:
+            payload["feedback"] = feedback
+        if error is not None:
+            payload["error"] = error
+        if sources is not None:
+            payload["sources"] = sources
+        return await self._request(
+            "PATCH",
+            f"/v1/chats/{thread_id}/messages/{message_id}",
+            json=payload,
+            timeout=15.0,
+        )
+
+    async def rewind_chat_thread(
+        self,
+        thread_id: str,
+        *,
+        from_ordinal: int,
+        include_ordinal: bool = False,
+    ) -> ApiResult:
+        return await self._request(
+            "POST",
+            f"/v1/chats/{thread_id}/rewind",
+            json={"from_ordinal": from_ordinal, "include_ordinal": include_ordinal},
+            timeout=15.0,
+        )
