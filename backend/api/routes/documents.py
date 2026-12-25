@@ -8,18 +8,21 @@ from urllib.parse import urlencode
 from urllib.request import urlopen
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
+from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import ValidationError
 
-from api.dependencies import CurrentUser, protected
+from api.dependencies import CurrentUser, bearer_scheme, protected
 from api.schemas import IngestionOptions, JobAccepted, RetrievalToggleRequest, YouTubeRequest
+from core.auth import verify_supabase_token
 from core.config import get_settings
+from core.security import sign_preview_token, verify_preview_token
 from db import repository
 from services.storage import UploadTooLarge, delete_original, generate_signed_preview_url, stage_upload
 
 logger = logging.getLogger(__name__)
-router = APIRouter(prefix="/v1/documents", tags=["documents"], dependencies=protected)
+router = APIRouter(prefix="/v1/documents", tags=["documents"])
 
 
 def _fetch_youtube_title(video_id: str) -> str:
@@ -36,7 +39,7 @@ def _fetch_youtube_title(video_id: str) -> str:
         return fallback
 
 
-@router.post("", status_code=202, response_model=JobAccepted)
+@router.post("", status_code=202, response_model=JobAccepted, dependencies=protected)
 def upload_document(
     user: CurrentUser,
     file: Annotated[UploadFile, File()],
@@ -62,6 +65,7 @@ def upload_document(
         raise HTTPException(422, "chunk_overlap must be smaller than chunk_size") from None
 
     document_id = uuid4()
+    path: Path | None = None
     try:
         path = stage_upload(file.file, name, document_id)
         return repository.register_document(
@@ -70,15 +74,19 @@ def upload_document(
     except UploadTooLarge as exc:
         raise HTTPException(413, str(exc)) from exc
     except ValueError as exc:
+        if path is not None:
+            path.unlink(missing_ok=True)
         raise HTTPException(422, str(exc)) from exc
     except Exception:
+        if path is not None:
+            path.unlink(missing_ok=True)
         logger.exception("Could not register document %s", document_id)
         raise HTTPException(503, "Could not register upload; check service health") from None
     finally:
         file.file.close()
 
 
-@router.post("/youtube", status_code=202, response_model=JobAccepted)
+@router.post("/youtube", status_code=202, response_model=JobAccepted, dependencies=protected)
 def youtube_document(user: CurrentUser, body: YouTubeRequest):
     title = _fetch_youtube_title(body.video_id)
     return repository.register_document(
@@ -90,7 +98,7 @@ def youtube_document(user: CurrentUser, body: YouTubeRequest):
     )
 
 
-@router.get("")
+@router.get("", dependencies=protected)
 def list_documents(
     user: CurrentUser,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
@@ -107,7 +115,12 @@ def list_documents(
     )
 
 
-@router.get("/{document_id}")
+@router.get("/summary", dependencies=protected)
+def get_document_summary(user: CurrentUser):
+    return repository.get_document_counts(user.user_id)
+
+
+@router.get("/{document_id}", dependencies=protected)
 def get_document(user: CurrentUser, document_id: UUID):
     document = repository.document_status(user.user_id, document_id)
     if not document:
@@ -115,7 +128,7 @@ def get_document(user: CurrentUser, document_id: UUID):
     return document
 
 
-@router.get("/{document_id}/preview-url")
+@router.get("/{document_id}/preview-url", dependencies=protected)
 def get_document_preview_url(user: CurrentUser, document_id: UUID):
     document = repository.document_status(user.user_id, document_id)
     if not document:
@@ -146,16 +159,20 @@ def get_document_preview_url(user: CurrentUser, document_id: UUID):
         }
     local_path = Path(document["source_ref"])
     if local_path.is_file():
+        sig, exp = sign_preview_token(
+            document_id, user.user_id, get_settings().widget_hmac_secret, ttl_sec=300
+        )
         return {
             "kind": "local",
-            "url": f"/v1/documents/{document_id}/file",
+            "url": f"/v1/documents/{document_id}/file?uid={user.user_id}&exp={exp}&sig={sig}",
+            "expires_at": exp,
             "name": document["name"],
             "cloud_public_id": public_id,
         }
     raise HTTPException(404, "No stored original file available for preview yet")
 
 
-@router.get("/{document_id}/transcript")
+@router.get("/{document_id}/transcript", dependencies=protected)
 def get_document_transcript(user: CurrentUser, document_id: UUID):
     document = repository.document_status(user.user_id, document_id)
     if not document:
@@ -172,17 +189,43 @@ def get_document_transcript(user: CurrentUser, document_id: UUID):
 
 
 @router.get("/{document_id}/file")
-def stream_local_document_file(user: CurrentUser, document_id: UUID):
-    document = repository.document_status(user.user_id, document_id)
+def stream_local_document_file(
+    document_id: UUID,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)] = None,
+    uid: Annotated[UUID | None, Query()] = None,
+    exp: Annotated[int | None, Query()] = None,
+    sig: Annotated[str | None, Query()] = None,
+):
+    """Stream local staged original via either Bearer JWT or short-lived HMAC preview signature."""
+    from rag_pipeline.DataLoading import IMAGE_FORMATS
+
+    if credentials and credentials.scheme.lower() == "bearer":
+        owner_id = verify_supabase_token(credentials.credentials).user_id
+    elif uid is not None and exp is not None and sig:
+        if not verify_preview_token(document_id, uid, exp, sig, get_settings().widget_hmac_secret):
+            raise HTTPException(403, "Invalid or expired preview signature")
+        owner_id = uid
+    else:
+        raise HTTPException(401, "Missing Bearer access token or valid preview signature")
+
+    document = repository.document_status(owner_id, document_id)
     if not document or document["source_type"] != "file":
         raise HTTPException(404, "Document file not found")
-    path = Path(document["source_ref"])
-    if not path.is_file():
+    storage_root = get_settings().storage_dir.resolve()
+    path = Path(document["source_ref"]).resolve()
+    if not path.is_relative_to(storage_root) or not path.is_file():
         raise HTTPException(404, "Local staged file not found")
-    return FileResponse(path, filename=document["name"])
+    safe_inline = path.suffix.lower() in ({".pdf"} | IMAGE_FORMATS)
+    disposition = "inline" if safe_inline else "attachment"
+    return FileResponse(
+        path,
+        filename=document["name"],
+        content_disposition_type=disposition,
+        headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=120"},
+    )
 
 
-@router.patch("/{document_id}/retrieval")
+@router.patch("/{document_id}/retrieval", dependencies=protected)
 def toggle_retrieval(user: CurrentUser, document_id: UUID, body: RetrievalToggleRequest):
     updated = repository.set_document_retrieval(user.user_id, document_id, body.retrieval_enabled)
     if not updated:
@@ -190,7 +233,7 @@ def toggle_retrieval(user: CurrentUser, document_id: UUID, body: RetrievalToggle
     return updated
 
 
-@router.delete("/{document_id}")
+@router.delete("/{document_id}", dependencies=protected)
 def soft_delete_document(user: CurrentUser, document_id: UUID):
     deleted = repository.soft_delete_document(user.user_id, document_id)
     if not deleted:
@@ -198,7 +241,7 @@ def soft_delete_document(user: CurrentUser, document_id: UUID):
     return {"status": "trashed", **deleted}
 
 
-@router.post("/{document_id}/restore")
+@router.post("/{document_id}/restore", dependencies=protected)
 def restore_document(user: CurrentUser, document_id: UUID):
     restored = repository.restore_document(user.user_id, document_id)
     if not restored:
@@ -206,7 +249,7 @@ def restore_document(user: CurrentUser, document_id: UUID):
     return restored
 
 
-@router.delete("/{document_id}/permanent")
+@router.delete("/{document_id}/permanent", dependencies=protected)
 def purge_document(user: CurrentUser, document_id: UUID, force: Annotated[bool, Query()] = False):
     result, status = repository.permanently_delete_document(
         user.user_id, document_id, require_trashed=not force

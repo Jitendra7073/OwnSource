@@ -1,4 +1,8 @@
-# RAG backend
+# RAG backend (Legacy v1 Notes)
+
+> **Notice:** `API.md`, `ARCHITECTURE.md`, `DATA_LOADING.md`, `OPERATIONS.md`, and this file reflect the **original v1 single-user (`X-API-Key`) architecture** and flat module layout. For the current multi-tenant Supabase Auth + Embeddable Widgets architecture, routes, and operations, see **[`../README.md`](../README.md)** and **[`./WIDGETS.md`](./WIDGETS.md)**.
+
+---
 
 Python 3.12 FastAPI gateway, Celery workers, Redis delivery queue, PostgreSQL
 with pgvector, and Cloudinary original-document storage. This is a local,

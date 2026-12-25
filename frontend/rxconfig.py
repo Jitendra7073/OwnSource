@@ -3,6 +3,7 @@ from reflex.plugins.sitemap import SitemapPlugin
 
 config = rx.Config(
     app_name="rag_studio",
+    env_file=".env",
     frontend_port=3000,
     backend_port=8001,
     plugins=[

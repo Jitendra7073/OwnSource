@@ -1,24 +1,26 @@
 # API, auth, queue, DB, and storage
 fastapi>=0.115,<1
 uvicorn[standard]>=0.30,<1
-python-multipart>=0.0.18
+python-multipart>=0.0.18,<1
 psycopg[binary,pool]>=3.2,<4
 celery[redis]>=5.4,<6
+redis>=5.0,<6
 cloudinary>=1.41,<2
 httpx>=0.27,<1
 PyJWT[crypto]>=2.9,<3
 
 # RAG pipeline (document parsing, OCR, embeddings, Gemini LLM)
-youtube-transcript-api
-langchain-core
-langchain-text-splitters
-langchain-huggingface
-langchain-google-genai
-sentence-transformers
-docling
-rapidocr
-onnxruntime
-transformers>=4.49
+# Bounds calibrated against verified Python 3.12 local environment; pin exact hashes via pip-compile in release builds.
+youtube-transcript-api>=1.2,<2
+langchain-core>=1.9,<2
+langchain-text-splitters>=1.2,<2
+langchain-huggingface>=1.3,<2
+langchain-google-genai>=4.6,<5
+sentence-transformers>=6.3,<7
+docling>=2.159,<3
+rapidocr>=3.10,<4
+onnxruntime>=1.32,<2
+transformers>=5.27,<6
 # torch/torchvision are installed as CPU-only wheels in Dockerfile to avoid ~2+ GB CUDA downloads.
 # For non-Docker local installs: pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-Pillow
+Pillow>=12,<14

@@ -12,9 +12,11 @@ from core.config import get_settings
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
-# Separate pools so slow Gemini LLM calls cannot starve fast vector retrieval.
+# Separate pools so slow Gemini LLM calls cannot starve fast vector retrieval
+# and public widget traffic cannot starve authenticated Studio users.
 _retrieve_slots: BoundedSemaphore | None = None
 _answer_slots: BoundedSemaphore | None = None
+_widget_answer_slots: BoundedSemaphore | None = None
 
 
 def _get_retrieve_slots() -> BoundedSemaphore:
@@ -29,6 +31,13 @@ def _get_answer_slots() -> BoundedSemaphore:
     if _answer_slots is None:
         _answer_slots = BoundedSemaphore(max(1, get_settings().answer_concurrency))
     return _answer_slots
+
+
+def _get_widget_answer_slots() -> BoundedSemaphore:
+    global _widget_answer_slots
+    if _widget_answer_slots is None:
+        _widget_answer_slots = BoundedSemaphore(max(1, get_settings().widget_answer_concurrency))
+    return _widget_answer_slots
 
 
 def current_user(
@@ -53,7 +62,12 @@ protected = [Depends(current_user)]
 
 @contextmanager
 def acquire_slot(kind: str):
-    semaphore = _get_retrieve_slots() if kind == "retrieve" else _get_answer_slots()
+    if kind == "retrieve":
+        semaphore = _get_retrieve_slots()
+    elif kind == "widget_answer":
+        semaphore = _get_widget_answer_slots()
+    else:
+        semaphore = _get_answer_slots()
     if not semaphore.acquire(blocking=False):
         raise HTTPException(
             429,
@@ -64,3 +78,9 @@ def acquire_slot(kind: str):
         yield
     finally:
         semaphore.release()
+
+
+def try_acquire_widget_slot() -> BoundedSemaphore | None:
+    """Acquire a widget LLM slot without raising inside a streaming generator."""
+    sem = _get_widget_answer_slots()
+    return sem if sem.acquire(blocking=False) else None

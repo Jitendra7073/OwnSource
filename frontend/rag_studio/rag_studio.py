@@ -14,7 +14,9 @@ from rag_studio.pages.job_detail import job_detail_page
 from rag_studio.pages.login import login_page
 from rag_studio.pages.settings import settings_page
 from rag_studio.pages.signup import signup_page
+from rag_studio.pages.widgets import widget_detail_page, widget_new_page, widgets_list_page
 from rag_studio.state import AppState
+from rag_studio.widget_state import WidgetState
 
 app = rx.App(
     stylesheets=["/custom.css"],
@@ -43,6 +45,11 @@ app.add_page(document_upload_page, route="/documents/upload", title="Upload Docu
 app.add_page(document_youtube_page, route="/documents/youtube", title="YouTube Import · RAG Studio", on_load=AppState.on_youtube_page_load)
 app.add_page(job_detail_page, route="/documents/jobs/[job_id]", title="Job Status · RAG Studio", on_load=AppState.load_job_detail)
 app.add_page(document_detail_page, route="/documents/[document_id]", title="Document Details · RAG Studio", on_load=AppState.load_document_detail)
+
+# Protected Embeddable Widget Studio — static /widgets/new MUST precede dynamic [widget_id].
+app.add_page(widgets_list_page, route="/widgets", title="Embed Widgets · RAG Studio", on_load=WidgetState.on_widgets_list_load)
+app.add_page(widget_new_page, route="/widgets/new", title="New Widget · RAG Studio", on_load=WidgetState.on_widget_new_load)
+app.add_page(widget_detail_page, route="/widgets/[widget_id]", title="Manage Widget · RAG Studio", on_load=WidgetState.on_widget_detail_load)
 
 # Protected Settings console
 app.add_page(settings_page, route="/settings", title="Settings · RAG Studio", on_load=AppState.on_settings_load)

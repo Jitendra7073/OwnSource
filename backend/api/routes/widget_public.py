@@ -1,0 +1,650 @@
+"""Public embeddable widget assets, dynamic-CSP iframe shells, and visitor RAG runtime APIs.
+
+Security invariants:
+- Never exposes `owner_id`, `document_ids`, `system_instructions`, API keys, or DB secrets.
+- Uses CSP `frame-ancestors` on iframe HTML responses for authoritative browser enforcement.
+- Validates `parent_origin` strictly against normalized `widget_origins` (deny-by-default).
+- Re-checks widget status, enabled flag, revocation, session expiry, AND origin allowlist
+  (plus `allow_localhost_dev`) live on every session call.
+- Applies multi-tier rate limits: IP, session, widget (`rate_limit_rpm`), and owner tenant.
+- Never holds a DB connection or semaphore leak across SSE streaming.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import html
+import json
+import logging
+from pathlib import Path
+from typing import Iterator
+
+from fastapi import APIRouter, Header, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
+from pydantic import BaseModel, Field, model_validator
+
+from api.dependencies import acquire_slot, try_acquire_widget_slot
+from core.config import get_settings
+from core.rate_limiter import RateLimitRule, get_shared_limiter
+from core.security import client_identifier
+from core.widget_config import to_public_widget_config
+from core.widget_security import (
+    build_frame_ancestors_csp,
+    build_widget_iframe_csp,
+    hash_client_ip,
+    is_origin_allowed,
+    is_valid_public_widget_id,
+    normalize_exact_origin,
+)
+from db import widget_repository
+from services.rag_service import iter_rag_answer_chunks, run_rag_answer, sanitize_public_sources
+from services.widget_cache import _MISS, widget_cache
+
+logger = logging.getLogger(__name__)
+
+STATIC_WIDGET_DIR = Path(__file__).resolve().parents[2] / "static" / "widget"
+
+router = APIRouter(tags=["widget-public"])
+
+
+# ---------------------------------------------------------------------------
+# Request schemas
+# ---------------------------------------------------------------------------
+
+class VisitorSessionCreateRequest(BaseModel):
+    parent_origin: str = Field(min_length=4, max_length=255)
+
+
+class VisitorMessageRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=4000)
+    stream: bool = False
+
+    @model_validator(mode="after")
+    def strip_message(self):
+        self.message = self.message.strip()
+        if not self.message:
+            raise ValueError("Message cannot be blank")
+        return self
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _load_static_file(filename: str) -> tuple[bytes, str]:
+    path = STATIC_WIDGET_DIR / filename
+    if not path.is_file():
+        raise HTTPException(404, "Widget asset not found")
+    content = path.read_bytes()
+    etag = f'"{hashlib.sha256(content).hexdigest()[:16]}"'
+    return content, etag
+
+
+def _get_cached_public_widget(public_id: str) -> dict | None:
+    if not is_valid_public_widget_id(public_id):
+        return None
+    cached = widget_cache.lookup(public_id)
+    if cached is not _MISS:
+        return cached
+    row = widget_repository.get_public_widget_record(public_id)
+    if row is not None:
+        settings = get_settings()
+        widget_cache.set(public_id, row, ttl_sec=settings.widget_config_cache_ttl_sec)
+    else:
+        widget_cache.set_missing(public_id, ttl_sec=10)
+    return row
+
+
+def _is_widget_live(record: dict | None) -> bool:
+    return bool(
+        record
+        and record.get("status") == "published"
+        and record.get("is_enabled")
+        and record.get("revoked_at") is None
+        and record.get("published_config") is not None
+    )
+
+
+def _enforce_widget_rate_limits(
+    request: Request,
+    *,
+    widget_id: str,
+    owner_id: str,
+    session_id: str = "",
+    widget_rpm: int = 30,
+    expensive: bool = True,
+) -> None:
+    settings = get_settings()
+    if not settings.rate_limit_enabled:
+        return
+    limiter = get_shared_limiter(settings)
+    ip_key = client_identifier(
+        request.client.host if request.client else None,
+        request.headers,
+        trust_proxy_headers=settings.trust_proxy_headers,
+    )
+    rpm = max(1, min(300, int(widget_rpm or 30)))
+    checks: list[tuple[str, RateLimitRule]] = []
+    if expensive:
+        checks.append((
+            f"wgt:msg:w:{widget_id}",
+            RateLimitRule("widget_rpm", capacity=max(5, rpm), refill_per_sec=rpm / 60.0),
+        ))
+        checks.append((
+            f"wgt:msg:o:{owner_id}",
+            RateLimitRule("owner_rpm", capacity=max(20, rpm * 3), refill_per_sec=max(1.0, (rpm * 3) / 60.0)),
+        ))
+        if session_id:
+            checks.append((
+                f"wgt:msg:s:{session_id}",
+                RateLimitRule("session_msg", capacity=8, refill_per_sec=12.0 / 60.0),
+            ))
+        checks.append((
+            f"wgt:msg:ip:{ip_key}",
+            RateLimitRule("ip_msg", capacity=12, refill_per_sec=20.0 / 60.0),
+        ))
+    else:
+        checks.append((
+            f"wgt:sess:w:{widget_id}",
+            RateLimitRule("widget_sess", capacity=max(20, rpm * 2), refill_per_sec=max(0.5, rpm / 30.0)),
+        ))
+
+    for key, rule in checks:
+        res = limiter.consume(key, rule)
+        if not res.allowed:
+            raise HTTPException(
+                429,
+                "Too many messages; please wait a moment before trying again.",
+                headers={"Retry-After": str(max(1, res.retry_after))},
+            )
+
+
+def _format_public_history(rows: list[dict]) -> list[dict]:
+    items: list[dict] = []
+    for r in rows or []:
+        sources = r.get("sources") or []
+        if not isinstance(sources, list):
+            sources = []
+        items.append({
+            "id": str(r["id"]),
+            "ordinal": int(r["ordinal"]),
+            "role": r["role"],
+            "content": r.get("content") or "",
+            "error": r.get("error") or "",
+            "sources": sources,
+            "created_at": r["created_at"].isoformat() if hasattr(r.get("created_at"), "isoformat") else r.get("created_at"),
+        })
+    return items
+
+
+def _require_valid_session(token: str | None) -> dict:
+    bundle, reason = widget_repository.resolve_valid_session(token or "")
+    if bundle is not None:
+        return bundle
+    if reason in {"missing_token", "invalid_session", "session_expired", "session_revoked"}:
+        raise HTTPException(401, f"Visitor session invalid ({reason}). Please refresh the chat.")
+    if reason == "origin_revoked":
+        raise HTTPException(403, "This website is no longer authorized to use this widget.")
+    raise HTTPException(403, "This widget is currently unavailable.")
+
+
+def _safe_json_attr(payload: dict) -> str:
+    """Escape JSON safely for embedding inside an HTML data attribute."""
+    return html.escape(json.dumps(payload, separators=(",", ":")), quote=True)
+
+
+def _render_frame_html(*, mode: str, bootstrap_payload: dict, widget_base: str) -> str:
+    title = html.escape(
+        str(
+            (bootstrap_payload.get("config") or {})
+            .get("appearance", {})
+            .get("display_name", "Chat Assistant")
+        )
+    )
+    data_attr = _safe_json_attr(bootstrap_payload)
+    # Zero inline scripts — CSP `script-src 'self'` strictly enforced!
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>{title}</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Roboto:wght@400;500;700&display=swap" />
+  <link rel="stylesheet" href="{widget_base}/widget/v1/widget.css" />
+</head>
+<body data-rag-mode="{html.escape(mode, quote=True)}" data-rag-bootstrap="{data_attr}">
+  <div id="rag-widget-root"></div>
+  <script src="{widget_base}/widget/v1/widget.js" defer></script>
+</body>
+</html>
+"""
+
+
+def _render_unavailable_html(message: str) -> str:
+    safe_msg = html.escape(message)
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Widget Unavailable</title>
+  <style>
+    body {{ margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh; background: transparent; color: #52525b; }}
+    .msg {{ background: #ffffff; border: 1px solid #e4e4e7; border-radius: 12px; padding: 14px 18px; font-size: 13px; box-shadow: 0 8px 24px rgba(0,0,0,0.08); text-align: center; max-width: 280px; }}
+  </style>
+</head>
+<body>
+  <div class="msg" role="status">{safe_msg}</div>
+</body>
+</html>
+"""
+
+
+# ---------------------------------------------------------------------------
+# Public Static Assets (`/widget/v1/*`)
+# ---------------------------------------------------------------------------
+
+@router.get("/widget/v1/loader.js")
+def serve_loader_js(request: Request):
+    content, etag = _load_static_file("loader.js")
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers={"ETag": etag})
+    return Response(
+        content=content,
+        media_type="application/javascript; charset=utf-8",
+        headers={
+            "Cache-Control": "public, max-age=300",
+            "ETag": etag,
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.get("/widget/v1/widget.js")
+def serve_widget_js(request: Request):
+    content, etag = _load_static_file("widget.js")
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers={"ETag": etag})
+    return Response(
+        content=content,
+        media_type="application/javascript; charset=utf-8",
+        headers={
+            "Cache-Control": "public, max-age=300",
+            "ETag": etag,
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.get("/widget/v1/widget.css")
+def serve_widget_css(request: Request):
+    content, etag = _load_static_file("widget.css")
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers={"ETag": etag})
+    return Response(
+        content=content,
+        media_type="text/css; charset=utf-8",
+        headers={
+            "Cache-Control": "public, max-age=300",
+            "ETag": etag,
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Iframe Shells (`/widget/v1/preview`, `/widget/v1/frame/{public_id}`)
+# ---------------------------------------------------------------------------
+
+@router.get("/widget/v1/preview", response_class=HTMLResponse)
+def serve_preview_iframe():
+    settings = get_settings()
+    allowed_dashboard_origins = [settings.frontend_base_url]
+    # Support standard local Reflex dev origins cleanly.
+    for dev_origin in ("http://localhost:3000", "http://127.0.0.1:3000"):
+        if dev_origin not in allowed_dashboard_origins and ("localhost" in settings.frontend_base_url or "127.0.0.1" in settings.frontend_base_url):
+            allowed_dashboard_origins.append(dev_origin)
+
+    frame_ancestors = build_frame_ancestors_csp([], extra_exact_origins=allowed_dashboard_origins)
+    csp = build_widget_iframe_csp(
+        frame_ancestors=frame_ancestors,
+        connect_origin=settings.public_api_base_url,
+    )
+    payload = {
+        "mode": "preview",
+        "dashboard_origins": allowed_dashboard_origins,
+        "api_base_url": settings.public_api_base_url,
+        "config": to_public_widget_config(None),
+    }
+    return HTMLResponse(
+        content=_render_frame_html(
+            mode="preview",
+            bootstrap_payload=payload,
+            widget_base=settings.public_widget_base_url,
+        ),
+        headers={
+            "Content-Security-Policy": csp,
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "strict-origin-when-cross-origin",
+        },
+    )
+
+
+@router.get("/widget/v1/frame/{public_id}", response_class=HTMLResponse)
+def serve_widget_iframe(public_id: str):
+    settings = get_settings()
+    record = _get_cached_public_widget(public_id)
+    if not _is_widget_live(record):
+        return HTMLResponse(
+            content=_render_unavailable_html("This chat widget is currently unavailable."),
+            status_code=200,
+            headers={
+                "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors *",
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    origins = record.get("origins") or []
+    allow_dev = bool(record.get("allow_localhost_dev"))
+    frame_ancestors = build_frame_ancestors_csp(origins, allow_localhost_dev=allow_dev)
+    csp = build_widget_iframe_csp(
+        frame_ancestors=frame_ancestors,
+        connect_origin=settings.public_api_base_url,
+    )
+
+    public_config = to_public_widget_config(record.get("published_config"))
+    payload = {
+        "mode": "live",
+        "public_id": str(record["public_id"]),
+        "api_base_url": settings.public_api_base_url,
+        "config_version": int(record.get("published_version") or 0),
+        "config": public_config,
+        "allowed_origins": [
+            {"pattern": o["origin_pattern"], "match_type": o["match_type"], "is_dev": bool(o["is_dev"])}
+            for o in origins
+        ],
+        "allow_localhost_dev": allow_dev,
+    }
+    return HTMLResponse(
+        content=_render_frame_html(
+            mode="live",
+            bootstrap_payload=payload,
+            widget_base=settings.public_widget_base_url,
+        ),
+        headers={
+            "Content-Security-Policy": csp,
+            "Cache-Control": "no-cache, must-revalidate",
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "strict-origin-when-cross-origin",
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Public Runtime APIs (`/v1/widget/*`)
+# ---------------------------------------------------------------------------
+
+@router.get("/v1/widget/public/{public_id}/bootstrap")
+def bootstrap_widget(public_id: str):
+    """Return ONLY published, non-sensitive widget config & version."""
+    record = _get_cached_public_widget(public_id)
+    if not record:
+        raise HTTPException(404, "Widget not found")
+    if record.get("status") == "archived" or record.get("revoked_at") is not None:
+        raise HTTPException(403, "Widget has been revoked")
+    if not record.get("is_enabled"):
+        raise HTTPException(403, "Widget is currently disabled")
+    if record.get("status") != "published" or not record.get("published_config"):
+        raise HTTPException(403, "Widget is not published yet")
+
+    version = int(record.get("published_version") or 0)
+    etag = f'"wgt-{record["public_id"]}-v{version}"'
+    return JSONResponse(
+        content={
+            "public_id": str(record["public_id"]),
+            "config_version": version,
+            "config": to_public_widget_config(record["published_config"]),
+        },
+        headers={
+            "Cache-Control": "public, max-age=15, must-revalidate",
+            "ETag": etag,
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.post("/v1/widget/public/{public_id}/sessions", status_code=201)
+def create_visitor_session(
+    public_id: str,
+    body: VisitorSessionCreateRequest,
+    request: Request,
+):
+    """Issue a short-lived opaque visitor session scoped to `(widget, parent_origin)`."""
+    record = _get_cached_public_widget(public_id)
+    if not record:
+        raise HTTPException(404, "Widget not found")
+    if not _is_widget_live(record):
+        raise HTTPException(403, "Widget is not published or has been disabled")
+
+    try:
+        parent_origin = normalize_exact_origin(body.parent_origin)
+    except ValueError as exc:
+        raise HTTPException(403, f"Invalid embedding origin: {exc}") from None
+
+    if not is_origin_allowed(
+        parent_origin,
+        record.get("origins") or [],
+        allow_localhost_dev=bool(record.get("allow_localhost_dev")),
+    ):
+        logger.info(
+            "Blocked unauthorized widget session request public_id=%s parent_origin=%s",
+            public_id,
+            parent_origin,
+        )
+        raise HTTPException(403, "Origin is not authorized for this widget")
+
+    _enforce_widget_rate_limits(
+        request,
+        widget_id=str(record["id"]),
+        owner_id=str(record["owner_id"]),
+        widget_rpm=int(record.get("rate_limit_rpm") or 30),
+        expensive=False,
+    )
+
+    settings = get_settings()
+    ip_raw = request.client.host if request.client else "unknown"
+    if settings.trust_proxy_headers:
+        fwd_parts = [p.strip() for p in request.headers.get("x-forwarded-for", "").split(",") if p.strip()]
+        if fwd_parts:
+            ip_raw = fwd_parts[-1] or ip_raw
+    ip_hash = hash_client_ip(ip_raw, settings.widget_hmac_secret)
+
+    version = int(record.get("published_version") or 0)
+    session_row, raw_token = widget_repository.create_visitor_session(
+        widget_id=record["id"],
+        owner_id=record["owner_id"],
+        parent_origin=parent_origin,
+        ip_hash=ip_hash,
+        config_version=version,
+        ttl_sec=settings.widget_session_ttl_sec,
+    )
+    return {
+        "session_id": str(session_row["id"]),
+        "session_token": raw_token,
+        "expires_at": session_row["expires_at"].isoformat(),
+        "config_version": version,
+        "config": to_public_widget_config(record["published_config"]),
+    }
+
+
+@router.get("/v1/widget/sessions/current")
+def get_current_session(
+    x_widget_session: str | None = Header(default=None, alias="X-Widget-Session"),
+):
+    bundle = _require_valid_session(x_widget_session)
+    history = widget_repository.get_session_messages(bundle["thread_id"], limit=80)
+    return {
+        "session_id": str(bundle["session_id"]),
+        "config_version": int(bundle.get("published_version") or 0),
+        "config": to_public_widget_config(bundle["published_config"]),
+        "expires_at": bundle["expires_at"].isoformat(),
+        "messages": _format_public_history(history),
+    }
+
+
+def _sse_event(event: str, data: dict | str) -> str:
+    payload = json.dumps(data if isinstance(data, dict) else {"text": data}, separators=(",", ":"))
+    return f"event: {event}\ndata: {payload}\n\n"
+
+
+@router.post("/v1/widget/sessions/current/messages")
+def send_visitor_message(
+    body: VisitorMessageRequest,
+    request: Request,
+    x_widget_session: str | None = Header(default=None, alias="X-Widget-Session"),
+):
+    bundle = _require_valid_session(x_widget_session)
+    _enforce_widget_rate_limits(
+        request,
+        widget_id=str(bundle["widget_id"]),
+        owner_id=str(bundle["owner_id"]),
+        session_id=str(bundle["session_id"]),
+        widget_rpm=int(bundle.get("rate_limit_rpm") or 30),
+        expensive=True,
+    )
+
+    owner_id = bundle["owner_id"]
+    widget_id = bundle["widget_id"]
+    thread_id = bundle["thread_id"]
+    k = int(bundle.get("retrieval_k") or 4)
+    system_instructions = bundle.get("system_instructions") or ""
+    doc_ids = widget_repository.get_active_widget_document_ids(widget_id, owner_id)
+
+    # Persist user message and snapshot bounded history BEFORE releasing DB connection.
+    recent_msgs = widget_repository.get_recent_session_messages(thread_id, limit=10)
+    widget_repository.append_session_message(thread_id, role="user", content=body.message)
+
+    accepts_sse = body.stream or "text/event-stream" in (request.headers.get("accept") or "").lower()
+    if accepts_sse:
+        def _stream() -> Iterator[str]:
+            sem = try_acquire_widget_slot()
+            if sem is None:
+                yield _sse_event("error", {"detail": "The assistant is busy right now. Please try again in a moment."})
+                return
+            try:
+                for event_name, payload in iter_rag_answer_chunks(
+                    owner_id,
+                    body.message,
+                    doc_ids,
+                    k,
+                    thread_id=thread_id,
+                    recent_messages=recent_msgs,
+                    system_instructions=system_instructions,
+                ):
+                    if event_name == "done" and isinstance(payload, dict):
+                        safe_sources = payload.get("sources") or []
+                        answer_text = payload.get("answer") or ""
+                        saved = widget_repository.append_session_message(
+                            thread_id,
+                            role="assistant",
+                            content=answer_text,
+                            sources=safe_sources,
+                        )
+                        yield _sse_event(
+                            "done",
+                            {
+                                "id": str(saved["id"]),
+                                "answer": answer_text,
+                                "sources": safe_sources,
+                                "intent": payload.get("intent", "needs_rag"),
+                            },
+                        )
+                    elif event_name == "error" and isinstance(payload, dict):
+                        err_msg = payload.get("detail") or "Something went wrong. Please retry."
+                        widget_repository.append_session_message(
+                            thread_id, role="assistant", content="", error=err_msg
+                        )
+                        yield _sse_event("error", {"detail": err_msg})
+                    else:
+                        yield _sse_event(event_name, payload)
+            except GeneratorExit:
+                logger.info("Visitor disconnected mid-stream for widget_id=%s", widget_id)
+                raise
+            finally:
+                sem.release()
+
+        return StreamingResponse(
+            _stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "X-Accel-Buffering": "no",
+                "Connection": "keep-alive",
+            },
+        )
+
+    # Non-streaming JSON fallback using separate widget semaphore.
+    with acquire_slot("widget_answer"):
+        try:
+            result = run_rag_answer(
+                owner_id,
+                body.message,
+                doc_ids,
+                k,
+                thread_id=thread_id,
+                recent_messages=recent_msgs,
+                system_instructions=system_instructions,
+                empty_message="I couldn't find relevant information in the knowledge base for that question.",
+            )
+        except HTTPException as exc:
+            detail = (
+                "The assistant's knowledge base was just updated. Please try again."
+                if exc.status_code == 409
+                else str(exc.detail)
+            )
+            widget_repository.append_session_message(
+                thread_id, role="assistant", content="", error=detail
+            )
+            if exc.status_code == 409:
+                raise HTTPException(503, detail) from None
+            raise
+    safe_sources = sanitize_public_sources(result.get("sources") or [])
+    saved = widget_repository.append_session_message(
+        thread_id,
+        role="assistant",
+        content=result["answer"],
+        sources=safe_sources,
+    )
+    return {
+        "id": str(saved["id"]),
+        "answer": result["answer"],
+        "sources": safe_sources,
+        "intent": result.get("intent", "needs_rag"),
+    }
+
+
+@router.post("/v1/widget/sessions/current/reset")
+def reset_current_session(
+    x_widget_session: str | None = Header(default=None, alias="X-Widget-Session"),
+):
+    bundle = _require_valid_session(x_widget_session)
+    new_thread_id = widget_repository.reset_visitor_conversation(
+        bundle["session_id"],
+        bundle["widget_id"],
+        bundle["owner_id"],
+        bundle["parent_origin"],
+    )
+    return {"status": "reset", "conversation_id": str(new_thread_id)}
+
+
+@router.delete("/v1/widget/sessions/current")
+def delete_current_session(
+    x_widget_session: str | None = Header(default=None, alias="X-Widget-Session"),
+):
+    bundle = _require_valid_session(x_widget_session)
+    widget_repository.revoke_visitor_session(bundle["session_id"])
+    return {"status": "terminated"}

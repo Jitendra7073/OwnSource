@@ -23,6 +23,16 @@ from rag_studio.api_client import (
 
 YOUTUBE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 _FRONTEND_ROOT = Path(__file__).resolve().parents[1]
+_MAX_FRONTEND_UPLOAD_BYTES = 100 * 1024 * 1024  # Match backend default MAX_UPLOAD_BYTES (100 MiB)
+_REFRESH_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def _get_refresh_lock(token_key: str) -> asyncio.Lock:
+    lock = _REFRESH_LOCKS.get(token_key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _REFRESH_LOCKS[token_key] = lock
+    return lock
 
 
 def _read_env_key(path: Path, key_name: str) -> str:
@@ -390,7 +400,8 @@ class AppState(rx.State):
     # ------------------------------------------------------------------
     # Supabase Auth & Rotating Session state
     # ------------------------------------------------------------------
-    backend_url: str = rx.LocalStorage(DEFAULT_BACKEND_URL, name="rag_backend_url")
+    # Server-controlled backend URL (never persisted in browser LocalStorage to prevent SSRF/token exfiltration).
+    backend_url: str = DEFAULT_BACKEND_URL
     access_token: str = rx.LocalStorage("", name="rag_access_token")
     refresh_token: str = rx.LocalStorage("", name="rag_refresh_token")
 
@@ -450,11 +461,18 @@ class AppState(rx.State):
     rl_retry_after: str = ""
 
     mobile_nav_open: bool = False
+    sidebar_widgets_open: bool = True
+    sidebar_chats_open: bool = True
 
     # ------------------------------------------------------------------
     # Documents, Trash, Preview, Jobs
     # ------------------------------------------------------------------
     documents: list[DocumentItem] = []
+    chat_source_options: list[DocumentItem] = []
+    docs_summary_total: int = 0
+    docs_summary_ready: int = 0
+    docs_summary_pending: int = 0
+    docs_summary_failed: int = 0
     docs_view_mode: str = "active"
     docs_loading: bool = False
     docs_error: str = ""
@@ -495,6 +513,7 @@ class AppState(rx.State):
     job_retrying: bool = False
     polling_active: bool = False
     polling_job_id: str = ""
+    poll_generation: int = 0
 
     upload_process_images: bool = False
     upload_chunk_size: int = 1000
@@ -539,6 +558,7 @@ class AppState(rx.State):
     source_modal_open: bool = False
     source_search: str = ""
 
+    is_sending: bool = False
     is_thinking: bool = False
     thinking_phase: str = ""
     thinking_steps: list[str] = []
@@ -557,7 +577,7 @@ class AppState(rx.State):
     # Client factory, session storage, and silent refresh
     # ------------------------------------------------------------------
     def _client(self) -> RagBackendClient:
-        return RagBackendClient(self.backend_url, self.access_token)
+        return RagBackendClient(DEFAULT_BACKEND_URL, self.access_token)
 
     def _record_rate_limit(self, result: ApiResult) -> None:
         rl = result.rate_limit
@@ -593,6 +613,11 @@ class AppState(rx.State):
         self.pending_oauth_provider = ""
         self.pending_code_verifier = ""
         self.documents = []
+        self.chat_source_options = []
+        self.docs_summary_total = 0
+        self.docs_summary_ready = 0
+        self.docs_summary_pending = 0
+        self.docs_summary_failed = 0
         self.recent_jobs = []
         self.active_document = DocumentItem()
         self.active_job = JobItem()
@@ -601,22 +626,45 @@ class AppState(rx.State):
         self.active_messages = []
         self.selected_doc_ids = []
         self.polling_active = False
+        self.transcript_text = ""
+        self.transcript_chunks = []
+        self.preview_url = ""
+        self.preview_embed_url = ""
+        self.editing_message_id = ""
+        self.editing_content = ""
+        self.inspected_citation = SourceCitation()
+        self.inspected_source_group = SourceGroup()
+        self.rl_limit = "—"
+        self.rl_remaining = "—"
+        self.rl_reset = "—"
+        self.rl_policy = "—"
+        self.rl_retry_after = ""
 
     async def _try_refresh_tokens(self) -> bool:
-        if not self.refresh_token:
+        stale_access = self.access_token
+        refresh_tok = self.refresh_token
+        if not refresh_tok:
             return False
-        res = await RagBackendClient(self.backend_url).auth_refresh(self.refresh_token)
-        self._record_rate_limit(res)
-        if res.ok and isinstance(res.data, dict) and res.data.get("access_token"):
-            self._apply_session(res.data)
-            return True
-        return False
+        lock = _get_refresh_lock(self.router.session.session_id or refresh_tok)
+        async with lock:
+            # Another concurrent call may already have rotated the token while waiting.
+            if self.access_token and self.access_token != stale_access:
+                return True
+            if not self.refresh_token:
+                return False
+            res = await RagBackendClient(DEFAULT_BACKEND_URL).auth_refresh(self.refresh_token)
+            self._record_rate_limit(res)
+            if res.ok and isinstance(res.data, dict) and res.data.get("access_token"):
+                self._apply_session(res.data)
+                return True
+            return False
 
     async def _ensure_authenticated(self) -> bool:
         """Verify current session (silently refreshing if expired); return False to redirect."""
         if not self.access_token:
             refreshed = await self._try_refresh_tokens()
             if not refreshed:
+                self._clear_session_and_workspace()
                 return False
         if not self.user_id:
             res = await self._client().auth_me()
@@ -679,7 +727,8 @@ class AppState(rx.State):
 
     @rx.var
     def eligible_chat_documents(self) -> list[DocumentItem]:
-        return [d for d in self.documents if d.state == "ready" and d.deleted_at == "" and d.retrieval_enabled]
+        source = self.chat_source_options or self.documents
+        return [d for d in source if d.state == "ready" and d.deleted_at == "" and d.retrieval_enabled]
 
     @rx.var
     def filtered_eligible_documents(self) -> list[DocumentItem]:
@@ -820,6 +869,12 @@ class AppState(rx.State):
     def close_mobile_nav(self) -> None:
         self.mobile_nav_open = False
 
+    def toggle_sidebar_widgets(self) -> None:
+        self.sidebar_widgets_open = not self.sidebar_widgets_open
+
+    def toggle_sidebar_chats(self) -> None:
+        self.sidebar_chats_open = not self.sidebar_chats_open
+
     def toggle_upload_advanced(self) -> None:
         self.upload_advanced_open = not self.upload_advanced_open
 
@@ -830,7 +885,8 @@ class AppState(rx.State):
         self.settings_tab = tab
 
     def set_backend_url(self, value: str) -> None:
-        self.backend_url = value.strip()
+        # Locked to server-side DEFAULT_BACKEND_URL to prevent SSRF/token exfiltration.
+        self.backend_url = DEFAULT_BACKEND_URL
 
     def set_login_email(self, value: str) -> None:
         self.login_email = value
@@ -1108,7 +1164,7 @@ class AppState(rx.State):
             return
         self.auth_loading = True
         yield
-        res = await RagBackendClient(self.backend_url).auth_login(
+        res = await RagBackendClient(DEFAULT_BACKEND_URL).auth_login(
             email=self.login_email.strip(), password=self.login_password
         )
         self._record_rate_limit(res)
@@ -1136,7 +1192,7 @@ class AppState(rx.State):
             return
         self.auth_loading = True
         yield
-        res = await RagBackendClient(self.backend_url).auth_signup(
+        res = await RagBackendClient(DEFAULT_BACKEND_URL).auth_signup(
             email=self.signup_email.strip(),
             password=self.signup_password,
             display_name=self.signup_name.strip(),
@@ -1160,17 +1216,19 @@ class AppState(rx.State):
         self.auth_error = ""
         self.oauth_loading_provider = provider
         yield
-        res = await RagBackendClient(self.backend_url).oauth_authorize_url(provider)
+        res = await RagBackendClient(DEFAULT_BACKEND_URL).oauth_authorize_url(provider)
         self._record_rate_limit(res)
         self.oauth_loading_provider = ""
         if not res.ok or not isinstance(res.data, dict):
             self.auth_error = res.error or f"Could not start {provider} sign-in."
             return
+        authorize_url = str(res.data.get("authorize_url") or "")
+        if not authorize_url.startswith(("https://", "http://")):
+            self.auth_error = "Backend returned an invalid OAuth authorization URL."
+            return
         self.pending_oauth_provider = provider
         self.pending_code_verifier = str(res.data.get("code_verifier") or "")
-        authorize_url = str(res.data.get("authorize_url") or "")
-        if authorize_url:
-            yield rx.redirect(authorize_url)
+        yield rx.redirect(authorize_url)
 
     @rx.event
     async def on_oauth_callback_load(self):
@@ -1185,7 +1243,7 @@ class AppState(rx.State):
         if not code or not verifier:
             self.auth_error = "Missing OAuth authorization code or PKCE verifier. Please try signing in again."
             return
-        res = await RagBackendClient(self.backend_url).oauth_exchange(
+        res = await RagBackendClient(DEFAULT_BACKEND_URL).oauth_exchange(
             provider, auth_code=code, code_verifier=verifier
         )
         self._record_rate_limit(res)
@@ -1249,6 +1307,7 @@ class AppState(rx.State):
     @rx.event
     async def on_settings_load(self):
         self.close_mobile_nav()
+        self.polling_active = False
         if not await self._ensure_authenticated():
             yield rx.redirect("/login")
             return
@@ -1282,18 +1341,38 @@ class AppState(rx.State):
         self.docs_has_more = len(rows) >= self.docs_limit
 
         if self.docs_view_mode == "active":
-            eligible_ids = {d.id for d in self.documents if d.state == "ready" and not d.deleted_at and d.retrieval_enabled}
+            eligible_ids = {d.id for d in self.eligible_chat_documents}
             if self.selected_doc_ids:
                 self.selected_doc_ids = [x for x in self.selected_doc_ids if x in eligible_ids]
             elif self.auto_select_ready_docs and eligible_ids:
-                self.selected_doc_ids = [d.id for d in self.documents if d.id in eligible_ids][:10]
+                self.selected_doc_ids = [d.id for d in self.eligible_chat_documents][:10]
         self.docs_loading = False
+
+    @rx.event
+    async def load_document_summary_and_sources(self):
+        """Fetch accurate full-workspace KPI counts and up to 100 active sources for Chat picker."""
+        sum_res = await self._call_authed(lambda c: c.document_summary())
+        if sum_res.ok and isinstance(sum_res.data, dict):
+            self.docs_summary_total = int(sum_res.data.get("active_total") or 0)
+            self.docs_summary_ready = int(sum_res.data.get("ready") or 0)
+            self.docs_summary_pending = int(sum_res.data.get("pending") or 0)
+            self.docs_summary_failed = int(sum_res.data.get("failed") or 0)
+        opts_res = await self._call_authed(lambda c: c.list_documents(limit=100, offset=0, only_deleted=False))
+        if opts_res.ok and isinstance(opts_res.data, list):
+            self.chat_source_options = [_doc_from_dict(r) for r in opts_res.data if isinstance(r, dict)]
+            eligible_ids = {d.id for d in self.eligible_chat_documents}
+            if self.selected_doc_ids:
+                self.selected_doc_ids = [x for x in self.selected_doc_ids if x in eligible_ids]
+            elif self.auto_select_ready_docs and eligible_ids:
+                self.selected_doc_ids = [d.id for d in self.eligible_chat_documents][:10]
 
     @rx.event
     async def set_docs_view_mode(self, mode: str | list[str]):
         self.docs_view_mode = mode[0] if isinstance(mode, list) and mode else str(mode)
         self.docs_offset = 0
         async for ev in self.load_documents():
+            yield ev
+        async for ev in self.load_document_summary_and_sources():
             yield ev
 
     @rx.event
@@ -1306,6 +1385,8 @@ class AppState(rx.State):
         async for ev in self.check_health():
             yield ev
         async for ev in self.load_documents():
+            yield ev
+        async for ev in self.load_document_summary_and_sources():
             yield ev
 
     @rx.event
@@ -1426,6 +1507,7 @@ class AppState(rx.State):
     @rx.event
     async def on_upload_page_load(self):
         self.close_mobile_nav()
+        self.polling_active = False
         if not await self._ensure_authenticated():
             yield rx.redirect("/login")
             return
@@ -1438,6 +1520,7 @@ class AppState(rx.State):
     @rx.event
     async def on_youtube_page_load(self):
         self.close_mobile_nav()
+        self.polling_active = False
         if not await self._ensure_authenticated():
             yield rx.redirect("/login")
             return
@@ -1459,37 +1542,45 @@ class AppState(rx.State):
         self.uploading = True
         yield
         last_job_id = ""
-        for file in files:
-            filename = file.filename or "upload"
-            suffix = Path(filename).suffix.lower()
-            if suffix not in SUPPORTED_FORMATS:
-                self.upload_error = f"Unsupported file type: {suffix or filename}"
-                self.uploading = False
-                return
-            if suffix in IMAGE_FORMATS and not self.upload_process_images:
-                self.upload_error = "Standalone images require 'Process images & OCR' to be enabled."
-                self.uploading = False
-                return
-            data = await file.read()
-            ctype = file.content_type or "application/octet-stream"
-            res = await self._call_authed(
-                lambda c: c.upload_document(
-                    filename=filename, content=data, content_type=ctype,
-                    process_images=self.upload_process_images,
-                    chunk_size=self.upload_chunk_size, chunk_overlap=self.upload_chunk_overlap,
+        try:
+            for file in files:
+                filename = file.filename or "upload"
+                suffix = Path(filename).suffix.lower()
+                if suffix not in SUPPORTED_FORMATS:
+                    self.upload_error = f"Unsupported file type: {suffix or filename}"
+                    return
+                if suffix in IMAGE_FORMATS and not self.upload_process_images:
+                    self.upload_error = "Standalone images require 'Process images & OCR' to be enabled."
+                    return
+                if getattr(file, "size", None) and int(file.size) > _MAX_FRONTEND_UPLOAD_BYTES:
+                    self.upload_error = "File exceeds the 100 MiB upload limit."
+                    return
+                data = await file.read()
+                if len(data) > _MAX_FRONTEND_UPLOAD_BYTES:
+                    self.upload_error = "File exceeds the 100 MiB upload limit."
+                    return
+                ctype = file.content_type or "application/octet-stream"
+                res = await self._call_authed(
+                    lambda c: c.upload_document(
+                        filename=filename, content=data, content_type=ctype,
+                        process_images=self.upload_process_images,
+                        chunk_size=self.upload_chunk_size, chunk_overlap=self.upload_chunk_overlap,
+                    )
                 )
-            )
-            if not res.ok:
-                self.upload_error = res.error
-                self.uploading = False
-                return
-            payload = res.data if isinstance(res.data, dict) else {}
-            last_job_id = str(payload.get("job_id", ""))
-            doc_id = str(payload.get("document_id", ""))
-            if last_job_id:
-                job_stub = JobItem(id=last_job_id, document_id=doc_id, state="queued", stage="queued", progress=0)
-                self.recent_jobs = [job_stub, *[j for j in self.recent_jobs if j.id != last_job_id]][:8]
-        self.uploading = False
+                if not res.ok:
+                    self.upload_error = res.error
+                    return
+                payload = res.data if isinstance(res.data, dict) else {}
+                last_job_id = str(payload.get("job_id", ""))
+                doc_id = str(payload.get("document_id", ""))
+                if last_job_id:
+                    job_stub = JobItem(id=last_job_id, document_id=doc_id, state="queued", stage="queued", progress=0)
+                    self.recent_jobs = [job_stub, *[j for j in self.recent_jobs if j.id != last_job_id]][:8]
+        except Exception as exc:
+            self.upload_error = f"Upload failed: {exc}"
+            return
+        finally:
+            self.uploading = False
         if last_job_id:
             yield rx.clear_selected_files("doc_upload")
             yield rx.toast.success("Upload accepted — tracking ingestion job", duration=2500)
@@ -1619,9 +1710,8 @@ class AppState(rx.State):
         if isinstance(res.data, dict):
             doc = _doc_from_dict(res.data)
             self.active_document = doc
-            if doc.cloud_public_id or doc.source_type == "youtube":
-                async for ev in self.load_document_preview(doc.id):
-                    yield ev
+            async for ev in self.load_document_preview(doc.id):
+                yield ev
 
     @rx.event
     async def load_job_detail(self):
@@ -1655,24 +1745,32 @@ class AppState(rx.State):
             if job.state in {"queued", "running"}:
                 self.polling_job_id = jid
                 self.polling_active = True
-                yield AppState.poll_job_loop
+                self.poll_generation += 1
+                yield AppState.poll_job_loop(self.poll_generation)
             else:
                 self.polling_active = False
 
     @rx.event(background=True)
-    async def poll_job_loop(self):
+    async def poll_job_loop(self, generation: int = 0):
         while True:
             async with self:
-                if not self.polling_active:
+                if not self.polling_active or self.poll_generation != generation:
                     return
                 target_id = self.polling_job_id
                 interval = max(1, min(10, self.poll_interval_sec))
-                base_url = self.backend_url
                 token = self.access_token
+                refresh_tok = self.refresh_token
             await asyncio.sleep(interval)
-            res = await RagBackendClient(base_url, token).get_job(target_id)
+            res = await RagBackendClient(DEFAULT_BACKEND_URL, token).get_job(target_id)
+            if res.status_code == 401 and refresh_tok:
+                ref_res = await RagBackendClient(DEFAULT_BACKEND_URL).auth_refresh(refresh_tok)
+                if ref_res.ok and isinstance(ref_res.data, dict) and ref_res.data.get("access_token"):
+                    new_token = str(ref_res.data["access_token"])
+                    async with self:
+                        self._apply_session(ref_res.data)
+                    res = await RagBackendClient(DEFAULT_BACKEND_URL, new_token).get_job(target_id)
             async with self:
-                if not self.polling_active or self.polling_job_id != target_id:
+                if not self.polling_active or self.polling_job_id != target_id or self.poll_generation != generation:
                     return
                 self._record_rate_limit(res)
                 if not res.ok:
@@ -1764,6 +1862,8 @@ class AppState(rx.State):
         async for ev in self.check_health():
             yield ev
         async for ev in self.load_documents():
+            yield ev
+        async for ev in self.load_document_summary_and_sources():
             yield ev
         async for ev in self.load_chat_threads(select_first=True):
             yield ev
@@ -2104,40 +2204,51 @@ class AppState(rx.State):
     @rx.event
     async def send_chat_message(self):
         q = self.chat_input.strip()
-        if not q or self.is_thinking or self.is_typing:
+        if not q or self.is_sending or self.is_thinking or self.is_typing:
             return
         if not self.selected_doc_ids:
             self.chat_error = "Select at least one ready, enabled document in Context Scope."
             return
-        thread_id = await self._ensure_db_thread()
-        if not thread_id:
-            return
-        auto_title = q[:48] + ("…" if len(q) > 48 else "")
-        saved = await self._call_authed(
-            lambda c: c.append_chat_message(thread_id, role="user", content=q, mode=self.query_mode, auto_title=auto_title)
-        )
-        if not saved.ok or not isinstance(saved.data, dict):
-            self.chat_error = saved.error or "Failed to save message to database."
-            return
-        self.active_messages = [*self.active_messages, _message_from_dict(saved.data)]
-        self.chat_input = ""
+        self.is_sending = True
+        try:
+            thread_id = await self._ensure_db_thread()
+            if not thread_id:
+                return
+            auto_title = q[:48] + ("…" if len(q) > 48 else "")
+            saved = await self._call_authed(
+                lambda c: c.append_chat_message(thread_id, role="user", content=q, mode=self.query_mode, auto_title=auto_title)
+            )
+            if not saved.ok or not isinstance(saved.data, dict):
+                self.chat_error = saved.error or "Failed to save message to database."
+                return
+            self.active_messages = [*self.active_messages, _message_from_dict(saved.data)]
+            self.chat_input = ""
+        finally:
+            self.is_sending = False
         async for ev in self._run_rag_turn(thread_id, q):
             yield ev
 
     @rx.event
     async def save_edit_and_resend(self):
         q = self.editing_content.strip()
-        if not q or not self.editing_message_id or self.is_thinking or self.is_typing:
+        if not q or not self.editing_message_id or self.is_sending or self.is_thinking or self.is_typing:
             return
         target = next((m for m in self.active_messages if m.id == self.editing_message_id), None)
         if not target or not self.active_thread_id:
             self.cancel_edit()
             return
-        await self._call_authed(lambda c: c.rewind_chat_thread(self.active_thread_id, from_ordinal=target.ordinal, include_ordinal=False))
+        rw = await self._call_authed(lambda c: c.rewind_chat_thread(self.active_thread_id, from_ordinal=target.ordinal, include_ordinal=False))
+        if not rw.ok:
+            self.chat_error = rw.error or "Could not rewind conversation. Please retry."
+            yield rx.toast.error(self.chat_error)
+            return
         upd = await self._call_authed(lambda c: c.update_chat_message(self.active_thread_id, target.id, content=q))
+        if not upd.ok or not isinstance(upd.data, dict):
+            self.chat_error = upd.error or "Could not update message. Please retry."
+            yield rx.toast.error(self.chat_error)
+            return
         kept = [m for m in self.active_messages if m.ordinal < target.ordinal]
-        if upd.ok and isinstance(upd.data, dict):
-            kept.append(_message_from_dict(upd.data))
+        kept.append(_message_from_dict(upd.data))
         self.active_messages = kept
         self.editing_message_id = ""
         self.editing_content = ""
@@ -2146,7 +2257,7 @@ class AppState(rx.State):
 
     @rx.event
     async def regenerate_answer(self, assistant_msg_id: str):
-        if self.is_thinking or self.is_typing or not self.active_thread_id:
+        if self.is_sending or self.is_thinking or self.is_typing or not self.active_thread_id:
             return
         msgs = list(self.active_messages)
         idx = next((i for i, m in enumerate(msgs) if m.id == assistant_msg_id), -1)
@@ -2156,7 +2267,11 @@ class AppState(rx.State):
         prompt = next((msgs[j].content for j in range(idx - 1, -1, -1) if msgs[j].role == "user"), "")
         if not prompt:
             return
-        await self._call_authed(lambda c: c.rewind_chat_thread(self.active_thread_id, from_ordinal=target.ordinal, include_ordinal=True))
+        rw = await self._call_authed(lambda c: c.rewind_chat_thread(self.active_thread_id, from_ordinal=target.ordinal, include_ordinal=True))
+        if not rw.ok:
+            self.chat_error = rw.error or "Could not regenerate response. Please retry."
+            yield rx.toast.error(self.chat_error)
+            return
         self.active_messages = msgs[:idx]
         async for ev in self._run_rag_turn(self.active_thread_id, prompt):
             yield ev

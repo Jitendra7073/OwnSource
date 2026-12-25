@@ -119,12 +119,62 @@ def _parse_blocks(markdown_text: str) -> list[dict]:
     return blocks
 
 
-def _fetch_image_bytes(url: str) -> BytesIO | None:
-    """Best-effort download for external image references inside exported answers."""
+def _is_public_https_url(url: str) -> bool:
+    """Block non-HTTPS schemes and private/loopback/link-local/reserved IP targets (SSRF guard)."""
+    import ipaddress
+    import socket
+    from urllib.parse import urlsplit
+
     try:
-        import urllib.request
-        with urllib.request.urlopen(url, timeout=6) as resp:
-            data = resp.read(5 * 1024 * 1024)
+        parts = urlsplit(url)
+    except Exception:
+        return False
+    if parts.scheme.lower() != "https" or not parts.hostname or parts.username or parts.password:
+        return False
+    try:
+        infos = socket.getaddrinfo(parts.hostname, parts.port or 443, type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        ip_str = info[4][0]
+        try:
+            ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            return False
+        if not ip.is_global:
+            return False
+    return True
+
+
+def _fetch_image_bytes(url: str) -> BytesIO | None:
+    """Fetch remote images only when explicitly enabled via env var, with strict SSRF checks."""
+    import os
+    import urllib.request
+
+    if os.getenv("ALLOW_EXPORT_REMOTE_IMAGES", "false").strip().lower() not in {"1", "true", "yes"}:
+        return None
+    if not _is_public_https_url(url):
+        return None
+
+    class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            if not _is_public_https_url(newurl):
+                return None
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    try:
+        opener = urllib.request.build_opener(_SafeRedirectHandler())
+        with opener.open(url, timeout=4) as resp:
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if not ctype.startswith("image/"):
+                return None
+            data = resp.read(2 * 1024 * 1024 + 1)
+            if len(data) > 2 * 1024 * 1024:
+                return None
+        from PIL import Image
+        Image.MAX_IMAGE_PIXELS = 25_000_000
         return BytesIO(data)
     except Exception:
         return None

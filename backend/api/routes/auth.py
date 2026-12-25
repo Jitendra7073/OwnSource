@@ -4,7 +4,7 @@ import base64
 import hashlib
 import secrets
 from typing import Literal
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 import httpx
@@ -197,8 +197,27 @@ def oauth_authorize_url(
 
     supabase_provider, scopes = _PROVIDER_MAP[provider]
     callback = redirect_to or f"{settings.frontend_base_url}/auth/callback"
-    # Allow redirects only back to configured frontend origin (prevents open redirects).
-    if not callback.startswith(settings.frontend_base_url):
+    # Strictly validate origin (scheme, host, port) and callback path to prevent open redirects.
+    base_parts = urlsplit(settings.frontend_base_url)
+    cb_parts = urlsplit(callback)
+
+    def _effective_port(parts) -> int | None:
+        try:
+            if parts.port is not None:
+                return parts.port
+        except ValueError:
+            return None
+        return 443 if parts.scheme == "https" else (80 if parts.scheme == "http" else None)
+
+    if (
+        cb_parts.scheme not in {"http", "https"}
+        or cb_parts.scheme != base_parts.scheme
+        or cb_parts.username
+        or cb_parts.password
+        or (cb_parts.hostname or "").lower() != (base_parts.hostname or "").lower()
+        or _effective_port(cb_parts) != _effective_port(base_parts)
+        or cb_parts.path != "/auth/callback"
+    ):
         raise HTTPException(400, "Invalid redirect_to origin")
 
     code_verifier = secrets.token_urlsafe(64)[:96]
@@ -226,6 +245,9 @@ def oauth_exchange_code(
     body: AuthOAuthExchangeRequest,
 ):
     """Exchange a Supabase OAuth PKCE authorization code for a fresh rotating session."""
+    settings = get_settings()
+    if provider not in settings.oauth_enabled_providers:
+        raise HTTPException(404, f"OAuth provider '{provider}' is not enabled")
     resp = _proxy_post(
         "/auth/v1/token?grant_type=pkce",
         {"auth_code": body.auth_code, "code_verifier": body.code_verifier},

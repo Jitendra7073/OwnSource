@@ -87,7 +87,7 @@ def ingest(job_id):
 def run_ingestion(job, document):
     from langchain_core.documents import Document
     from rag_pipeline.DataLoading import load_local_file
-    from rag_pipeline.Indexing import chunk_documents, load_transcript
+    from rag_pipeline.Indexing import EMBEDDING_MODEL_NAME, chunk_documents, load_transcript_documents
 
     job_id = job["id"]
     options = document["options"]
@@ -95,11 +95,18 @@ def run_ingestion(job, document):
     def report(stage, percent):
         progress(job_id, stage, percent, job["attempts"])
 
-    if document.get("deleted_at") is not None:
-        logger.info("Skipping trashed document %s (job %s)", document["id"], job_id)
+    if not document or document.get("deleted_at") is not None:
+        logger.info("Skipping missing/trashed document for job %s", job_id)
+        with pool().connection() as connection:
+            connection.execute(
+                "UPDATE jobs SET state='failed', error='Document moved to trash', updated_at=now() "
+                "WHERE id=%s AND state='running'",
+                (job_id,),
+            )
         return
 
     report("storing", 5)
+    local_staged_to_cleanup: Path | None = None
     if document["source_type"] == "file":
         path = Path(document["source_ref"])
         if not document["cloud_public_id"]:
@@ -109,15 +116,24 @@ def run_ingestion(job, document):
                     "UPDATE documents SET cloud_public_id=%s WHERE id=%s",
                     (public_id, document["id"]),
                 )
+            if public_id and get_settings().storage_backend == "cloudinary":
+                local_staged_to_cleanup = path
         elif not path.is_file():
             # Resume directly from Cloudinary without asking the user to re-upload.
             logger.info("Restoring original %s from Cloudinary for job %s", document["cloud_public_id"], job_id)
             restore_original_to_local(document["cloud_public_id"], path)
+            local_staged_to_cleanup = path
+        elif get_settings().storage_backend == "cloudinary":
+            local_staged_to_cleanup = path
         report("parsing", 10)
-        docs = load_local_file(path, process_images=options["process_images"])
+        try:
+            docs = load_local_file(path, process_images=options["process_images"])
+        finally:
+            if local_staged_to_cleanup is not None:
+                local_staged_to_cleanup.unlink(missing_ok=True)
     else:
         report("transcript", 10)
-        docs = [Document(page_content=load_transcript(document["source_ref"]), metadata={})]
+        docs = load_transcript_documents(document["source_ref"])
     if not docs:
         raise ValueError("No readable content; image files require process_images=true")
     # Remove container paths from API-visible metadata and provide source identity.
@@ -131,11 +147,29 @@ def run_ingestion(job, document):
     rows = []
     for offset in range(0, len(chunks), 32):
         batch = chunks[offset:offset + 32]
-        vectors = model.embed_documents([chunk.page_content for chunk in batch])
+        # Lightweight contextual embedding prefix (keeps stored `content` clean for citations).
+        embed_inputs = []
+        for chunk in batch:
+            meta = chunk.metadata or {}
+            ctx_parts = [str(meta.get("source") or "").strip()]
+            for key in ("section", "subsection", "topic"):
+                val = str(meta.get(key) or "").strip()
+                if val:
+                    ctx_parts.append(val)
+            prefix = " | ".join(p for p in ctx_parts if p)
+            embed_inputs.append(f"[{prefix}]\n{chunk.page_content}" if prefix else chunk.page_content)
+        vectors = model.embed_documents(embed_inputs)
         for ordinal, chunk, vector in zip(range(offset, offset + len(batch)), batch, vectors, strict=True):
             if len(vector) != 384:
                 raise ValueError("Embedding dimension differs from database schema")
-            rows.append((document["id"], ordinal, chunk.page_content, Jsonb(chunk.metadata), str(vector)))
+            rows.append((
+                document["id"],
+                ordinal,
+                chunk.page_content,
+                Jsonb(chunk.metadata),
+                str(vector),
+                EMBEDDING_MODEL_NAME,
+            ))
         report("embedding", 40 + int(50 * (offset + len(batch)) / len(chunks)))
     # Publish all chunks and readiness together; queries never see half an index.
     with pool().connection() as connection:
@@ -153,7 +187,8 @@ def run_ingestion(job, document):
         connection.execute("DELETE FROM chunks WHERE document_id=%s", (document["id"],))
         with connection.cursor() as cursor:
             cursor.executemany(
-                "INSERT INTO chunks(document_id,ordinal,content,metadata,embedding) VALUES (%s,%s,%s,%s,%s::vector)",
+                "INSERT INTO chunks(document_id,ordinal,content,metadata,embedding,embedding_model) "
+                "VALUES (%s,%s,%s,%s,%s::vector,%s)",
                 rows,
             )
         connection.execute("UPDATE documents SET state='ready',chunk_count=%s WHERE id=%s", (len(chunks), document["id"]))

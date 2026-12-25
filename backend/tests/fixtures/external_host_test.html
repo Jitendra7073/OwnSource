@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>External Website Fixture — Widget CSS Isolation & E2E Test</title>
+  <!-- Intentionally hostile global host CSS to verify complete cross-origin iframe isolation -->
+  <style>
+    * {
+      font-family: "Comic Sans MS", cursive !important;
+      letter-spacing: 2px !important;
+    }
+    body {
+      margin: 0;
+      padding: 40px;
+      background: linear-gradient(135deg, #0f172a, #1e293b);
+      color: #f8fafc;
+      min-height: 150vh;
+    }
+    button {
+      background: #dc2626 !important;
+      color: #fde047 !important;
+      border: 4px dashed #22c55e !important;
+      font-size: 28px !important;
+      border-radius: 0 !important;
+    }
+    iframe {
+      /* Even if host sets a naive rule, loader inline !important styles protect the widget. */
+      opacity: 0.99;
+    }
+    .card {
+      max-width: 680px;
+      background: rgba(255,255,255,0.08);
+      border-radius: 14px;
+      padding: 24px;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Independent External Website</h1>
+    <p>This page runs on a separate origin with intentionally hostile global CSS (<code>button</code>, <code>*</code> font override). The embedded RAG Studio widget should remain crisp, isolated, responsive, and unaffected.</p>
+    <p>Current SPA route: <strong id="route-label">/home</strong></p>
+    <button type="button" onclick="nav('/pricing')">Simulate SPA Route Change</button>
+    <button type="button" onclick="window.RagStudioWidget && window.RagStudioWidget.toggle()">Toggle Widget via API</button>
+  </div>
+
+  <script>
+    function nav(path) {
+      history.pushState({}, "", path);
+      document.getElementById("route-label").textContent = path;
+    }
+    // Dynamically read widget id & loader URL from query params for reusable E2E testing:
+    // e.g. ?loader=http://127.0.0.1:8000/widget/v1/loader.js&widget_id=wgt_...
+    (function () {
+      var p = new URLSearchParams(window.location.search);
+      var loader = p.get("loader") || "http://127.0.0.1:8000/widget/v1/loader.js";
+      var wid = p.get("widget_id") || "";
+      if (!wid) return;
+      var s = document.createElement("script");
+      s.src = loader;
+      s.setAttribute("data-widget-id", wid);
+      s.async = true;
+      document.body.appendChild(s);
+    })();
+  </script>
+</body>
+</html>

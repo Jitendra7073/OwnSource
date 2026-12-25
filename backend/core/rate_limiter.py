@@ -4,6 +4,7 @@ Protects every HTTP request against burst abuse, accidental client loops, and bo
 floods while capping bucket memory so spoofed-IP attacks cannot exhaust RAM.
 """
 
+import asyncio
 from collections import OrderedDict
 from dataclasses import dataclass
 import math
@@ -175,6 +176,8 @@ class RedisTokenBucket:
         self._key_prefix = key_prefix
 
     def consume(self, key: str, rule: RateLimitRule) -> RateLimitResult:
+        if rule.capacity <= 0 or rule.refill_per_sec <= 0:
+            raise ValueError("Token bucket capacity and refill_per_sec must be positive")
         ttl = max(60, math.ceil(rule.capacity / rule.refill_per_sec) * 2)
         try:
             allowed, remaining, retry_after, reset_after = self._script(
@@ -215,6 +218,31 @@ def select_rule(method: str, path: str, settings: Settings) -> RateLimitRule:
             capacity=settings.rate_limit_health_capacity,
             refill_per_sec=settings.rate_limit_health_refill_per_sec,
         )
+    if path.startswith("/widget/v1/"):
+        # Static loader/CSS/JS/frame shell requests (still bounded against floods).
+        return RateLimitRule(
+            name="widget_static",
+            capacity=max(120, settings.rate_limit_default_capacity * 2),
+            refill_per_sec=max(3.0, settings.rate_limit_default_refill_per_sec * 3.0),
+        )
+    if path.startswith("/v1/widget/"):
+        if method == "POST" and path.endswith("/messages"):
+            return RateLimitRule(
+                name="widget_message",
+                capacity=max(10, settings.rate_limit_expensive_capacity),
+                refill_per_sec=max(0.2, settings.rate_limit_expensive_refill_per_sec),
+            )
+        if method == "POST" and path.endswith("/sessions"):
+            return RateLimitRule(
+                name="widget_session",
+                capacity=20,
+                refill_per_sec=0.5,
+            )
+        return RateLimitRule(
+            name="widget_public",
+            capacity=60,
+            refill_per_sec=1.5,
+        )
     if path.startswith("/v1/auth/") and path != "/v1/auth/config" and path != "/v1/auth/me":
         # Strict brute-force / credential-stuffing protection on login, signup, refresh, OAuth.
         return RateLimitRule(
@@ -233,6 +261,30 @@ def select_rule(method: str, path: str, settings: Settings) -> RateLimitRule:
         capacity=settings.rate_limit_default_capacity,
         refill_per_sec=settings.rate_limit_default_refill_per_sec,
     )
+
+
+_shared_limiter: RateLimiterBackend | None = None
+_shared_limiter_lock = Lock()
+
+
+def get_shared_limiter(settings: Settings | None = None) -> RateLimiterBackend:
+    """Process-shared limiter reused by route-level widget/session/tenant buckets."""
+    global _shared_limiter
+    with _shared_limiter_lock:
+        if _shared_limiter is None:
+            _shared_limiter = build_limiter(settings or get_settings())
+        return _shared_limiter
+
+
+def close_shared_limiter() -> None:
+    global _shared_limiter
+    with _shared_limiter_lock:
+        if _shared_limiter is not None and hasattr(_shared_limiter, "close"):
+            try:
+                _shared_limiter.close()
+            except Exception:
+                pass
+        _shared_limiter = None
 
 
 def build_limiter(settings: Settings) -> RateLimiterBackend:
@@ -254,10 +306,13 @@ class TokenBucketRateLimitMiddleware(BaseHTTPMiddleware):
 
     def _get_limiter(self, settings: Settings) -> RateLimiterBackend:
         if self._limiter is None:
-            self._limiter = build_limiter(settings)
+            self._limiter = get_shared_limiter(settings)
         return self._limiter
 
     async def dispatch(self, request: Request, call_next) -> Response:
+        # Never burn rate-limit tokens on CORS preflight requests.
+        if request.method == "OPTIONS":
+            return await call_next(request)
         settings = get_settings()
         if not settings.rate_limit_enabled:
             return await call_next(request)
@@ -270,7 +325,7 @@ class TokenBucketRateLimitMiddleware(BaseHTTPMiddleware):
             trust_proxy_headers=settings.trust_proxy_headers,
         )
         bucket_key = f"{rule.name}:{identity}"
-        result = self._get_limiter(settings).consume(bucket_key, rule)
+        result = await asyncio.to_thread(self._get_limiter(settings).consume, bucket_key, rule)
 
         rate_headers = {
             "X-RateLimit-Limit": str(result.limit),

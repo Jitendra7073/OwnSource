@@ -27,6 +27,22 @@ def register_document(owner_id: UUID, name, source_type, source_ref, options, do
     return {"document_id": document_id, "job_id": job_id, "status_url": f"/v1/jobs/{job_id}"}
 
 
+def get_document_counts(owner_id: UUID) -> dict:
+    """Return aggregate active/trash document counts for accurate dashboard KPIs."""
+    with pool().connection() as connection:
+        row = connection.execute(
+            "SELECT "
+            "COUNT(*) FILTER (WHERE deleted_at IS NULL)::int AS active_total, "
+            "COUNT(*) FILTER (WHERE deleted_at IS NULL AND state='ready')::int AS ready, "
+            "COUNT(*) FILTER (WHERE deleted_at IS NULL AND state='pending')::int AS pending, "
+            "COUNT(*) FILTER (WHERE deleted_at IS NULL AND state='failed')::int AS failed, "
+            "COUNT(*) FILTER (WHERE deleted_at IS NOT NULL)::int AS trashed "
+            "FROM documents WHERE owner_id=%s",
+            (owner_id,),
+        ).fetchone()
+        return row or {"active_total": 0, "ready": 0, "pending": 0, "failed": 0, "trashed": 0}
+
+
 def list_documents(
     owner_id: UUID,
     limit: int = 20,
@@ -148,27 +164,35 @@ def permanently_delete_document(owner_id: UUID, document_id: UUID, *, require_tr
 
 
 def retry_job(owner_id: UUID, job_id: UUID):
-    with pool().connection() as connection:
-        job = connection.execute(
-            "SELECT j.*, d.deleted_at FROM jobs j JOIN documents d ON d.id=j.document_id "
-            "WHERE j.id=%s AND d.owner_id=%s FOR UPDATE OF j",
-            (job_id, owner_id),
-        ).fetchone()
-        if not job or job["state"] != "failed" or job["deleted_at"] is not None:
-            return False
-        connection.execute(
-            "UPDATE jobs SET state='queued',stage='queued',attempts=0,progress=0,error=NULL,"
-            "available_at=now(),dispatched_at=NULL,updated_at=now() WHERE id=%s",
-            (job_id,),
-        )
-        connection.execute(
-            "UPDATE documents SET state='pending' WHERE id=%s AND owner_id=%s",
-            (job["document_id"], owner_id),
-        )
-    return True
+    from psycopg.errors import UniqueViolation
+
+    try:
+        with pool().connection() as connection:
+            job = connection.execute(
+                "SELECT j.*, d.deleted_at FROM jobs j JOIN documents d ON d.id=j.document_id "
+                "WHERE j.id=%s AND d.owner_id=%s FOR UPDATE OF j",
+                (job_id, owner_id),
+            ).fetchone()
+            if not job or job["state"] != "failed" or job["deleted_at"] is not None:
+                return False
+            connection.execute(
+                "UPDATE jobs SET state='queued',stage='queued',attempts=0,progress=0,error=NULL,"
+                "available_at=now(),dispatched_at=NULL,updated_at=now() WHERE id=%s",
+                (job_id,),
+            )
+            connection.execute(
+                "UPDATE documents SET state='pending' WHERE id=%s AND owner_id=%s",
+                (job["document_id"], owner_id),
+            )
+        return True
+    except UniqueViolation:
+        return False
 
 
-def search_chunks(owner_id: UUID, vector, document_ids, k):
+def search_chunks(owner_id: UUID, vector, document_ids, k, *, embedding_model: str | None = None):
+    if embedding_model is None:
+        from rag_pipeline.Indexing import EMBEDDING_MODEL_NAME
+        embedding_model = EMBEDDING_MODEL_NAME
     with pool().connection() as connection:
         ready = connection.execute(
             "SELECT id FROM documents "
@@ -181,10 +205,16 @@ def search_chunks(owner_id: UUID, vector, document_ids, k):
                 "All requested documents must belong to you, be finished, not in trash, and enabled for retrieval"
             )
         return connection.execute(
-            "WITH selected AS MATERIALIZED (SELECT * FROM chunks WHERE document_id=ANY(%s)) "
-            "SELECT document_id,ordinal,content,metadata,embedding <=> %s::vector AS distance "
-            "FROM selected ORDER BY distance LIMIT %s",
-            (document_ids, str(vector), k),
+            "WITH topk AS ("
+            "  SELECT document_id, ordinal, embedding <=> %s::vector AS distance "
+            "  FROM chunks WHERE document_id=ANY(%s) AND embedding_model=%s "
+            "  ORDER BY distance LIMIT %s"
+            ") "
+            "SELECT c.document_id, c.ordinal, c.content, c.metadata, t.distance "
+            "FROM topk t "
+            "JOIN chunks c ON c.document_id = t.document_id AND c.ordinal = t.ordinal "
+            "ORDER BY t.distance ASC",
+            (str(vector), document_ids, embedding_model, k),
         ).fetchall()
 
 
@@ -199,7 +229,7 @@ def list_chat_threads(owner_id: UUID, limit: int = 100):
             "COUNT(m.id)::int AS message_count "
             "FROM chat_threads t "
             "LEFT JOIN chat_messages m ON m.thread_id = t.id "
-            "WHERE t.owner_id = %s "
+            "WHERE t.owner_id = %s AND t.source = 'studio' "
             "GROUP BY t.id "
             "ORDER BY t.is_pinned DESC, t.updated_at DESC "
             "LIMIT %s",
@@ -212,7 +242,7 @@ def create_chat_thread(owner_id: UUID, title: str = "New chat", thread_id: UUID 
     clean_title = (title or "New chat").strip()[:120] or "New chat"
     with pool().connection() as connection:
         return connection.execute(
-            "INSERT INTO chat_threads (id, owner_id, title, is_pinned) VALUES (%s, %s, %s, false) "
+            "INSERT INTO chat_threads (id, owner_id, title, is_pinned, source) VALUES (%s, %s, %s, false, 'studio') "
             "RETURNING id, title, is_pinned, created_at, updated_at, 0::int AS message_count",
             (thread_id, owner_id, clean_title),
         ).fetchone()
@@ -234,7 +264,7 @@ def update_chat_thread(owner_id: UUID, thread_id: UUID, *, title: str | None = N
     with pool().connection() as connection:
         return connection.execute(
             f"UPDATE chat_threads SET {', '.join(updates)} "
-            "WHERE id=%s AND owner_id=%s "
+            "WHERE id=%s AND owner_id=%s AND source='studio' "
             "RETURNING id, title, is_pinned, created_at, updated_at",
             tuple(params),
         ).fetchone()
@@ -248,7 +278,7 @@ def delete_chat_thread(owner_id: UUID, thread_id: UUID) -> bool:
     """Permanently delete a chat thread owned by `owner_id` (cascades to chat_messages)."""
     with pool().connection() as connection:
         removed = connection.execute(
-            "DELETE FROM chat_threads WHERE id=%s AND owner_id=%s",
+            "DELETE FROM chat_threads WHERE id=%s AND owner_id=%s AND source='studio'",
             (thread_id, owner_id),
         ).rowcount
         return removed > 0
@@ -259,14 +289,14 @@ def duplicate_chat_thread(owner_id: UUID, thread_id: UUID):
     new_thread_id = uuid4()
     with pool().connection() as connection:
         orig = connection.execute(
-            "SELECT id, title FROM chat_threads WHERE id=%s AND owner_id=%s",
+            "SELECT id, title FROM chat_threads WHERE id=%s AND owner_id=%s AND source='studio'",
             (thread_id, owner_id),
         ).fetchone()
         if not orig:
             return None
         new_title = f"Copy of {orig['title']}"[:120]
         created = connection.execute(
-            "INSERT INTO chat_threads (id, owner_id, title, is_pinned) VALUES (%s, %s, %s, false) "
+            "INSERT INTO chat_threads (id, owner_id, title, is_pinned, source) VALUES (%s, %s, %s, false, 'studio') "
             "RETURNING id, title, is_pinned, created_at, updated_at",
             (new_thread_id, owner_id, new_title),
         ).fetchone()
@@ -291,7 +321,7 @@ def get_chat_thread_with_messages(owner_id: UUID, thread_id: UUID):
     with pool().connection() as connection:
         thread = connection.execute(
             "SELECT id, title, is_pinned, created_at, updated_at FROM chat_threads "
-            "WHERE id=%s AND owner_id=%s",
+            "WHERE id=%s AND owner_id=%s AND source='studio'",
             (thread_id, owner_id),
         ).fetchone()
         if not thread:
@@ -308,7 +338,7 @@ def get_recent_chat_messages(owner_id: UUID, thread_id: UUID, *, limit: int = 8)
     """Load the latest `limit` messages for a thread owned by `owner_id` in chronological order."""
     with pool().connection() as connection:
         thread = connection.execute(
-            "SELECT id FROM chat_threads WHERE id=%s AND owner_id=%s",
+            "SELECT id FROM chat_threads WHERE id=%s AND owner_id=%s AND source='studio'",
             (thread_id, owner_id),
         ).fetchone()
         if not thread:
@@ -338,7 +368,7 @@ def append_chat_message(
     message_id = message_id or uuid4()
     with pool().connection() as connection:
         exists = connection.execute(
-            "SELECT id, title FROM chat_threads WHERE id=%s AND owner_id=%s FOR UPDATE",
+            "SELECT id, title FROM chat_threads WHERE id=%s AND owner_id=%s AND source='studio' FOR UPDATE",
             (thread_id, owner_id),
         ).fetchone()
         if not exists:
@@ -397,7 +427,7 @@ def update_chat_message(
         row = connection.execute(
             f"UPDATE chat_messages m SET {', '.join(updates)} "
             "FROM chat_threads t "
-            "WHERE m.thread_id = t.id AND t.id = %s AND t.owner_id = %s AND m.id = %s "
+            "WHERE m.thread_id = t.id AND t.id = %s AND t.owner_id = %s AND t.source = 'studio' AND m.id = %s "
             "RETURNING m.id, m.thread_id, m.ordinal, m.role, m.content, m.mode, "
             "m.error, m.feedback, m.sources, m.created_at",
             tuple(params),
@@ -414,7 +444,7 @@ def rewind_chat_thread(owner_id: UUID, thread_id: UUID, *, from_ordinal: int, in
     op = ">=" if include_ordinal else ">"
     with pool().connection() as connection:
         exists = connection.execute(
-            "SELECT id FROM chat_threads WHERE id=%s AND owner_id=%s FOR UPDATE",
+            "SELECT id FROM chat_threads WHERE id=%s AND owner_id=%s AND source='studio' FOR UPDATE",
             (thread_id, owner_id),
         ).fetchone()
         if not exists:

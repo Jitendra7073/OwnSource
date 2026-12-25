@@ -6,8 +6,14 @@ environment variables always take precedence over file values.
 
 from dataclasses import dataclass
 from functools import lru_cache
+import logging
 import os
 from pathlib import Path
+import secrets
+
+logger = logging.getLogger(__name__)
+_EPHEMERAL_WIDGET_HMAC_SECRET = secrets.token_hex(32)
+_EPHEMERAL_SECRET_WARNED = False
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -48,6 +54,20 @@ def _env_csv(name: str, default: str) -> tuple[str, ...]:
     return tuple(item.strip().lower() for item in raw.split(",") if item.strip())
 
 
+def _resolve_widget_hmac_secret() -> str:
+    global _EPHEMERAL_SECRET_WARNED
+    configured = os.getenv("WIDGET_HMAC_SECRET", "").strip()
+    if configured:
+        return configured
+    if not _EPHEMERAL_SECRET_WARNED:
+        logger.warning(
+            "WIDGET_HMAC_SECRET is not set; using an ephemeral CSPRNG secret for this process. "
+            "Set WIDGET_HMAC_SECRET in backend/.env for stable privacy-preserving IP hashes across restarts."
+        )
+        _EPHEMERAL_SECRET_WARNED = True
+    return _EPHEMERAL_WIDGET_HMAC_SECRET
+
+
 @dataclass(frozen=True)
 class Settings:
     database_url: str
@@ -57,6 +77,12 @@ class Settings:
     supabase_jwt_secret: str
     oauth_enabled_providers: tuple[str, ...]
     frontend_base_url: str
+    public_api_base_url: str
+    public_widget_base_url: str
+    widget_hmac_secret: str
+    widget_session_ttl_sec: int
+    widget_answer_concurrency: int
+    widget_config_cache_ttl_sec: int
     storage_dir: Path
     storage_backend: str
     max_upload_bytes: int
@@ -90,6 +116,15 @@ class Settings:
             supabase_jwt_secret=os.getenv("SUPABASE_JWT_SECRET", "").strip(),
             oauth_enabled_providers=_env_csv("OAUTH_ENABLED_PROVIDERS", "google,github"),
             frontend_base_url=os.getenv("FRONTEND_BASE_URL", "http://localhost:3000").rstrip("/"),
+            public_api_base_url=os.getenv("PUBLIC_API_BASE_URL", "http://127.0.0.1:8000").rstrip("/"),
+            public_widget_base_url=os.getenv(
+                "PUBLIC_WIDGET_BASE_URL",
+                os.getenv("PUBLIC_API_BASE_URL", "http://127.0.0.1:8000"),
+            ).rstrip("/"),
+            widget_hmac_secret=_resolve_widget_hmac_secret(),
+            widget_session_ttl_sec=max(300, int(os.getenv("WIDGET_SESSION_TTL_SEC", "86400"))),
+            widget_answer_concurrency=max(1, int(os.getenv("WIDGET_ANSWER_CONCURRENCY", "4"))),
+            widget_config_cache_ttl_sec=max(0, int(os.getenv("WIDGET_CONFIG_CACHE_TTL_SEC", "30"))),
             storage_dir=Path(os.getenv("RAG_STORAGE_DIR", "runtime/uploads")).resolve(),
             storage_backend=os.getenv("STORAGE_BACKEND", "cloudinary"),
             max_upload_bytes=int(os.getenv("MAX_UPLOAD_BYTES", "104857600")),

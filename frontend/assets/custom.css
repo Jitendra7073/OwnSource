@@ -590,3 +590,305 @@ button[data-disabled],
   height: 10px;
   border-radius: 9999px;
 }
+
+/* ---------------------------------------------------------------------------
+   Unified Form Controls, Custom Dropdown, Color Picker, VS Code & Devices
+   --------------------------------------------------------------------------- */
+
+.rag-field-input,
+.rag-field-textarea {
+  width: 100% !important;
+  min-width: 0 !important;
+  box-sizing: border-box !important;
+  border-radius: 10px !important;
+  background: var(--gray-2) !important;
+  border: 1px solid var(--gray-5) !important;
+  box-shadow: none !important;
+  color: var(--gray-12) !important;
+  font-family: var(--font-display) !important;
+  font-size: 13.5px !important;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease, background 0.14s ease;
+}
+
+.rag-field-input {
+  min-height: 38px !important;
+  padding: 0 10px !important;
+}
+
+.rag-field-input input {
+  padding: 7px 2px !important;
+  border: none !important;
+  outline: none !important;
+  box-shadow: none !important;
+  background: transparent !important;
+  color: var(--gray-12) !important;
+  font-family: var(--font-display) !important;
+  font-size: 13.5px !important;
+  width: 100% !important;
+  min-width: 0 !important;
+}
+
+.rag-field-textarea {
+  padding: 8px 10px !important;
+  line-height: 1.5 !important;
+  resize: vertical !important;
+}
+
+.rag-field-textarea textarea {
+  border: none !important;
+  outline: none !important;
+  box-shadow: none !important;
+  background: transparent !important;
+  padding: 0 !important;
+  color: var(--gray-12) !important;
+  font-family: var(--font-display) !important;
+  font-size: 13.5px !important;
+  line-height: 1.5 !important;
+  width: 100% !important;
+}
+
+.rag-field-input:focus-within,
+.rag-field-textarea:focus-within {
+  border-color: var(--orange-8) !important;
+  box-shadow: 0 0 0 3px var(--orange-a3) !important;
+  background: var(--gray-1) !important;
+}
+
+.rag-field-input[data-disabled],
+.rag-field-textarea[data-disabled] {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+/* Custom dropdown always anchored BELOW trigger */
+.rag-dropdown-trigger {
+  width: 100% !important;
+  min-height: 38px !important;
+  padding: 0 11px !important;
+  border-radius: 10px !important;
+  background: var(--gray-2) !important;
+  border: 1px solid var(--gray-5) !important;
+  color: var(--gray-12) !important;
+  font-family: var(--font-display) !important;
+  font-size: 13.5px !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 8px !important;
+  box-shadow: none !important;
+  cursor: pointer !important;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease, background 0.14s ease;
+}
+
+.rag-dropdown-trigger:hover {
+  border-color: var(--gray-7) !important;
+}
+
+.rag-dropdown-trigger[data-state="open"],
+.rag-dropdown-trigger:focus-visible {
+  border-color: var(--orange-8) !important;
+  box-shadow: 0 0 0 3px var(--orange-a3) !important;
+  background: var(--gray-1) !important;
+  outline: none !important;
+}
+
+.rag-dropdown-content {
+  min-width: var(--radix-dropdown-menu-trigger-width) !important;
+  max-height: 260px !important;
+  overflow-y: auto !important;
+  border-radius: 10px !important;
+  padding: 5px !important;
+  background: var(--gray-1) !important;
+  border: 1px solid var(--gray-5) !important;
+  box-shadow: 0 12px 30px -8px rgba(15, 23, 42, 0.28) !important;
+}
+
+/* Clean horizontal scrollable tabs for mobile */
+.rag-tabs-scroll {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+.rag-tabs-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+/* Prevent wide inner items from breaking mobile viewport */
+.rag-page-safe {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: hidden;
+  box-sizing: border-box;
+}
+
+/* VS Code Dark+ Code Preview Block */
+.rag-vscode-shell {
+  width: 100%;
+  min-width: 0;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid #2d2d30;
+  background: #1e1e1e;
+  box-shadow: 0 6px 20px -10px rgba(0, 0, 0, 0.55);
+}
+
+.rag-vscode-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: #252526;
+  border-bottom: 1px solid #333337;
+  padding: 0 10px;
+  min-height: 38px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.rag-vscode-topbar::-webkit-scrollbar {
+  display: none;
+}
+
+.rag-vscode-code-wrap {
+  overflow-x: auto;
+  padding: 14px 0;
+  margin: 0;
+  background: #1e1e1e;
+  color: #d4d4d4;
+  font-family: "Cascadia Code", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+
+.rag-vscode-line {
+  display: flex;
+  padding: 0 14px 0 0;
+  white-space: pre;
+}
+.rag-vscode-line:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+.rag-vscode-ln {
+  width: 38px;
+  flex-shrink: 0;
+  text-align: right;
+  padding-right: 14px;
+  color: #858585;
+  user-select: none;
+}
+.vs-tag { color: #569cd6; }
+.vs-kw { color: #c586c0; }
+.vs-attr { color: #9cdcfe; }
+.vs-str { color: #ce9178; }
+.vs-cmt { color: #6a9955; font-style: italic; }
+.vs-fn { color: #dcdcaa; }
+.vs-punc { color: #808080; }
+.vs-type { color: #4ec9b0; }
+
+/* Realistic Device Preview Frames */
+.rag-device-stage {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: linear-gradient(180deg, #f8fafc 0%, #eef2f6 100%);
+  color: #0f172a;
+  font-family: var(--font-display);
+}
+.dark .rag-device-stage,
+[data-theme="dark"] .rag-device-stage {
+  background: linear-gradient(180deg, #0f172a 0%, #111827 100%);
+  color: #f8fafc;
+}
+
+.rag-demo-nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.25);
+  font-size: 10px;
+  font-weight: 600;
+  opacity: 0.85;
+}
+.rag-demo-hero {
+  padding: 16px 14px 10px;
+}
+.rag-demo-pill {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(249, 115, 22, 0.14);
+  color: #ea580c;
+  font-size: 8.5px;
+  font-weight: 700;
+  margin-bottom: 6px;
+}
+.rag-demo-h {
+  font-size: 14px;
+  font-weight: 800;
+  line-height: 1.2;
+  margin: 0 0 5px 0;
+  letter-spacing: -0.02em;
+}
+.rag-demo-p {
+  font-size: 9.5px;
+  line-height: 1.45;
+  opacity: 0.65;
+  margin: 0 0 10px 0;
+}
+.rag-demo-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+  padding: 0 14px;
+}
+.rag-demo-card {
+  border-radius: 8px;
+  padding: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  background: rgba(255, 255, 255, 0.55);
+}
+.dark .rag-demo-card,
+[data-theme="dark"] .rag-demo-card {
+  background: rgba(30, 41, 59, 0.55);
+}
+.rag-demo-bar {
+  height: 6px;
+  border-radius: 4px;
+  background: rgba(148, 163, 184, 0.35);
+  margin-bottom: 4px;
+}
+
+.rag-laptop-base {
+  height: 12px;
+  width: 108%;
+  margin-left: -4%;
+  border-radius: 0 0 10px 10px;
+  background: linear-gradient(180deg, #52525b, #27272a);
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+}
+.rag-laptop-notch {
+  width: 56px;
+  height: 4px;
+  border-radius: 0 0 5px 5px;
+  background: #71717a;
+}
+.rag-monitor-stand {
+  width: 52px;
+  height: 18px;
+  background: linear-gradient(180deg, #3f3f46, #27272a);
+  margin: 0 auto;
+}
+.rag-monitor-foot {
+  width: 112px;
+  height: 7px;
+  border-radius: 999px;
+  background: #3f3f46;
+  margin: 0 auto;
+}

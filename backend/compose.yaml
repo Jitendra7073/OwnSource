@@ -9,6 +9,7 @@ x-app: &app
     PYTHONPATH: /app
     REDIS_URL: redis://redis:6379/0
     RAG_STORAGE_DIR: /storage
+    RATE_LIMIT_BACKEND: redis
   volumes:
     - uploads:/storage
     - models:/models
@@ -17,7 +18,9 @@ x-app: &app
 services:
   redis:
     image: redis:7-alpine
-    command: [redis-server, --appendonly, "yes"]
+    # Keep `noeviction` so Celery task messages are never evicted under memory pressure.
+    command: [redis-server, --appendonly, "yes", --maxmemory, "512mb", --maxmemory-policy, "noeviction"]
+    mem_limit: 640m
     volumes:
       - redis:/data
     healthcheck:
@@ -28,11 +31,19 @@ services:
   migrate:
     <<: *app
     command: [python, -m, db.migrate]
+    mem_limit: 512m
     restart: "no"
   api:
     <<: *app
+    mem_limit: 2g
     ports:
       - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -41,6 +52,7 @@ services:
   dispatcher:
     <<: *app
     command: [python, -m, workers.dispatcher]
+    mem_limit: 512m
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -49,6 +61,7 @@ services:
   worker:
     <<: *app
     command: [celery, -A, workers.celery_app:celery_app, worker, --loglevel=INFO, --concurrency=1]
+    mem_limit: 4g
     depends_on:
       migrate:
         condition: service_completed_successfully

@@ -6,6 +6,7 @@ import reflex as rx
 
 from rag_studio.components.ui import brand_mark, theme_menu
 from rag_studio.state import AppState, ChatThread
+from rag_studio.widget_state import WidgetGroup, WidgetState, WidgetSummary
 
 
 def _nav_item(label: str, icon_name: str, href: str, active: bool = False) -> rx.Component:
@@ -293,6 +294,251 @@ def _profile_card_menu() -> rx.Component:
     )
 
 
+def _widget_launcher_icon(w: WidgetSummary) -> rx.Component:
+    """Mini launcher badge reflecting the widget's configured launcher icon & colors."""
+    icon = rx.match(
+        w.launcher_icon,
+        ("sparkles", rx.icon("sparkles", size=11, color=w.launcher_icon_color)),
+        ("bot", rx.icon("bot", size=11, color=w.launcher_icon_color)),
+        ("help", rx.icon("circle-help", size=11, color=w.launcher_icon_color)),
+        ("book", rx.icon("book-open", size=11, color=w.launcher_icon_color)),
+        rx.icon("message-circle", size=11, color=w.launcher_icon_color),
+    )
+    return rx.center(
+        icon,
+        width="18px",
+        height="18px",
+        border_radius="6px",
+        background=rx.cond(~w.is_enabled, rx.color("gray", 7), w.launcher_bg_color),
+        flex_shrink="0",
+    )
+
+
+def _sidebar_widget_row(w: WidgetSummary) -> rx.Component:
+    is_sel = WidgetState.selected_id == w.id
+    return rx.tooltip(
+        rx.hstack(
+            _widget_launcher_icon(w),
+            rx.text(
+                w.name,
+                size="2",
+                weight=rx.cond(is_sel, "medium", "regular"),
+                color=rx.cond(is_sel, rx.color("gray", 12), rx.color("gray", 11)),
+                class_name="rag-thread-title",
+            ),
+            rx.cond(
+                w.status == "published",
+                rx.badge("live", size="1", color_scheme="green", variant="soft", radius="full", flex_shrink="0"),
+            ),
+            spacing="2",
+            align="center",
+            width="100%",
+            padding_x="9px",
+            padding_y="6px",
+            border_radius="8px",
+            cursor="pointer",
+            background=rx.cond(is_sel, rx.color("orange", 3), "transparent"),
+            _hover={"background": rx.color("gray", 3)},
+            transition="background 0.12s ease",
+            on_click=WidgetState.open_widget_from_sidebar(w.id),
+        ),
+        content=f"Open {w.name} ({w.status})",
+    )
+
+
+def _sidebar_section_header(
+    label: str,
+    is_open: rx.Var[bool],
+    on_toggle,
+    *,
+    trailing: rx.Component | None = None,
+    padding_top: str = "6px",
+) -> rx.Component:
+    """Collapsible sidebar section header matching the reference typography & spacing."""
+    return rx.hstack(
+        rx.hstack(
+            rx.text(
+                label,
+                size="2",
+                weight="medium",
+                color=rx.color("gray", 10),
+                letter_spacing="-0.01em",
+            ),
+            rx.cond(
+                is_open,
+                rx.icon("chevron-down", size=13, color=rx.color("gray", 9)),
+                rx.icon("chevron-right", size=13, color=rx.color("gray", 9)),
+            ),
+            spacing="1",
+            align="center",
+            cursor="pointer",
+            user_select="none",
+            on_click=on_toggle,
+            _hover={"color": rx.color("gray", 12), "opacity": "0.9"},
+            transition="opacity 0.12s ease",
+        ),
+        rx.spacer(),
+        trailing if trailing is not None else rx.fragment(),
+        width="100%",
+        align="center",
+        padding_x="8px",
+        padding_top=padding_top,
+        padding_bottom="4px",
+    )
+
+
+def _sidebar_icon_action(icon_name: str, tooltip: str, on_click=None, *, href: str | None = None) -> rx.Component:
+    btn = rx.icon_button(
+        rx.icon(icon_name, size=14, color=rx.color("gray", 10)),
+        size="1",
+        variant="ghost",
+        color_scheme="gray",
+        radius="full",
+        width="24px",
+        height="24px",
+        padding="0",
+        display="inline-flex",
+        align_items="center",
+        justify_content="center",
+        flex_shrink="0",
+        cursor="pointer",
+        aria_label=tooltip,
+        on_click=on_click,
+        _hover={"background": rx.color("gray", 4), "color": rx.color("gray", 12)},
+    )
+    if href:
+        btn = rx.link(
+            btn,
+            href=href,
+            underline="none",
+            display="inline-flex",
+            align_items="center",
+            justify_content="center",
+            line_height="0",
+            on_click=AppState.close_mobile_nav,
+        )
+    return rx.tooltip(btn, content=tooltip)
+
+
+def _menu_check_item(label: str, selected: rx.Var[bool], on_click) -> rx.Component:
+    return rx.dropdown_menu.item(
+        rx.hstack(
+            rx.text(label),
+            rx.spacer(),
+            rx.cond(selected, rx.icon("check", size=13)),
+            width="100%",
+            align="center",
+        ),
+        on_click=on_click,
+    )
+
+
+def _widgets_filter_popover() -> rx.Component:
+    """Right-side dropdown menu for Embed Widgets: Group By, Sort By, and Filter."""
+    return rx.dropdown_menu.root(
+        rx.dropdown_menu.trigger(
+            rx.icon_button(
+                rx.icon("sliders-horizontal", size=14, color=rx.color("gray", 10)),
+                size="1",
+                variant="ghost",
+                color_scheme="gray",
+                radius="full",
+                width="24px",
+                height="24px",
+                padding="0",
+                display="inline-flex",
+                align_items="center",
+                justify_content="center",
+                flex_shrink="0",
+                cursor="pointer",
+                aria_label="Widget display options",
+                title="Display options",
+                _hover={"background": rx.color("gray", 4), "color": rx.color("gray", 12)},
+            )
+        ),
+        rx.dropdown_menu.content(
+            rx.dropdown_menu.sub(
+                rx.dropdown_menu.sub_trigger(
+                    rx.hstack(
+                        rx.text("Group By", size="2", weight="medium"),
+                        rx.spacer(),
+                        rx.text(WidgetState.sidebar_widgets_group_label, size="2", color=rx.color("gray", 10)),
+                        width="100%",
+                        align="center",
+                        padding_right="4px",
+                    )
+                ),
+                rx.dropdown_menu.sub_content(
+                    _menu_check_item("None", WidgetState.sidebar_widgets_group_by == "none", WidgetState.set_sidebar_widgets_group_by("none")),
+                    _menu_check_item("Status", WidgetState.sidebar_widgets_group_by == "status", WidgetState.set_sidebar_widgets_group_by("status")),
+                    _menu_check_item("Availability", WidgetState.sidebar_widgets_group_by == "availability", WidgetState.set_sidebar_widgets_group_by("availability")),
+                    _menu_check_item("Launcher Icon", WidgetState.sidebar_widgets_group_by == "icon", WidgetState.set_sidebar_widgets_group_by("icon")),
+                    width="160px",
+                ),
+            ),
+            rx.dropdown_menu.sub(
+                rx.dropdown_menu.sub_trigger(
+                    rx.hstack(
+                        rx.text("Sort By", size="2", weight="medium"),
+                        rx.spacer(),
+                        rx.text(WidgetState.sidebar_widgets_sort_label, size="2", color=rx.color("gray", 10)),
+                        width="100%",
+                        align="center",
+                        padding_right="4px",
+                    )
+                ),
+                rx.dropdown_menu.sub_content(
+                    _menu_check_item("Updated (Newest)", WidgetState.sidebar_widgets_sort_by == "updated_desc", WidgetState.set_sidebar_widgets_sort_by("updated_desc")),
+                    _menu_check_item("Updated (Oldest)", WidgetState.sidebar_widgets_sort_by == "updated_asc", WidgetState.set_sidebar_widgets_sort_by("updated_asc")),
+                    _menu_check_item("Name (A–Z)", WidgetState.sidebar_widgets_sort_by == "name_asc", WidgetState.set_sidebar_widgets_sort_by("name_asc")),
+                    _menu_check_item("Name (Z–A)", WidgetState.sidebar_widgets_sort_by == "name_desc", WidgetState.set_sidebar_widgets_sort_by("name_desc")),
+                    _menu_check_item("Published First", WidgetState.sidebar_widgets_sort_by == "status", WidgetState.set_sidebar_widgets_sort_by("status")),
+                    width="180px",
+                ),
+            ),
+            rx.dropdown_menu.sub(
+                rx.dropdown_menu.sub_trigger(
+                    rx.hstack(
+                        rx.text("Filter", size="2", weight="medium"),
+                        rx.spacer(),
+                        rx.text(WidgetState.sidebar_widgets_filter_label, size="2", color=rx.color("gray", 10)),
+                        width="100%",
+                        align="center",
+                        padding_right="4px",
+                    )
+                ),
+                rx.dropdown_menu.sub_content(
+                    _menu_check_item("All", WidgetState.sidebar_widgets_filter == "all", WidgetState.set_sidebar_widgets_filter("all")),
+                    _menu_check_item("Published", WidgetState.sidebar_widgets_filter == "published", WidgetState.set_sidebar_widgets_filter("published")),
+                    _menu_check_item("Draft", WidgetState.sidebar_widgets_filter == "draft", WidgetState.set_sidebar_widgets_filter("draft")),
+                    _menu_check_item("Active", WidgetState.sidebar_widgets_filter == "active", WidgetState.set_sidebar_widgets_filter("active")),
+                    _menu_check_item("Paused", WidgetState.sidebar_widgets_filter == "paused", WidgetState.set_sidebar_widgets_filter("paused")),
+                    width="150px",
+                ),
+            ),
+            side="right",
+            align="start",
+            width="224px",
+        ),
+    )
+
+
+def _sidebar_widget_group_section(group: WidgetGroup) -> rx.Component:
+    return rx.vstack(
+        rx.text(
+            group.label,
+            size="1",
+            weight="medium",
+            color=rx.color("gray", 9),
+            padding_x="9px",
+            padding_top="4px",
+        ),
+        rx.foreach(group.widgets, _sidebar_widget_row),
+        spacing="1",
+        width="100%",
+    )
+
+
 def _sidebar_content(active_nav: str) -> rx.Component:
     return rx.vstack(
         # Brand header matching Cognivo top-left
@@ -340,6 +586,7 @@ def _sidebar_content(active_nav: str) -> rx.Component:
         rx.vstack(
             _nav_item("Knowledge Base", "git-branch", "/documents", active=active_nav == "documents"),
             _nav_item("Upload File", "upload", "/documents/upload", active=active_nav == "upload"),
+            _nav_item("Embed Widgets", "message-square-code", "/widgets", active=active_nav == "widgets"),
             spacing="1",
             width="100%",
         ),
@@ -347,9 +594,9 @@ def _sidebar_content(active_nav: str) -> rx.Component:
         # Quick chat search + scrollable grouped history list (with 3-dots menu!)
         rx.input(
             rx.input.slot(rx.icon("search", size=14, color=rx.color("gray", 9))),
-            placeholder="Search chats…",
+            placeholder="Search chats & widgets…",
             value=AppState.chat_search,
-            on_change=AppState.set_chat_search,
+            on_change=[AppState.set_chat_search, WidgetState.set_sidebar_search],
             size="2",
             variant="surface",
             width="100%",
@@ -357,10 +604,68 @@ def _sidebar_content(active_nav: str) -> rx.Component:
         ),
         rx.box(
             rx.vstack(
+                # Active Embed Widgets quick-access section (separate from chats)
+                rx.vstack(
+                    _sidebar_section_header(
+                        "Embed Widgets",
+                        AppState.sidebar_widgets_open,
+                        AppState.toggle_sidebar_widgets,
+                        trailing=rx.hstack(
+                            _sidebar_icon_action("plus", "New Widget", href="/widgets/new"),
+                            _widgets_filter_popover(),
+                            spacing="1",
+                            align="center",
+                        ),
+                        padding_top="4px",
+                    ),
+                    rx.cond(
+                        AppState.sidebar_widgets_open,
+                        rx.cond(
+                            WidgetState.visible_sidebar_widgets.length() > 0,
+                            rx.cond(
+                                WidgetState.sidebar_widgets_group_by != "none",
+                                rx.vstack(
+                                    rx.foreach(WidgetState.sidebar_widget_groups, _sidebar_widget_group_section),
+                                    spacing="1",
+                                    width="100%",
+                                ),
+                                rx.vstack(
+                                    rx.foreach(WidgetState.visible_sidebar_widgets, _sidebar_widget_row),
+                                    spacing="1",
+                                    width="100%",
+                                ),
+                            ),
+                            rx.link(
+                                rx.text(
+                                    rx.cond(
+                                        WidgetState.sidebar_search != "",
+                                        "No matching widgets",
+                                        rx.cond(
+                                            WidgetState.sidebar_widgets_filter != "all",
+                                            "No widgets match this filter",
+                                            "No active widgets yet",
+                                        ),
+                                    ),
+                                    size="1",
+                                    color=rx.color("gray", 9),
+                                    padding_x="8px",
+                                    padding_y="4px",
+                                ),
+                                href="/widgets",
+                                underline="none",
+                                on_click=AppState.close_mobile_nav,
+                            ),
+                        ),
+                    ),
+                    spacing="1",
+                    width="100%",
+                    on_mount=WidgetState.load_sidebar_widgets,
+                ),
+                rx.separator(margin_y="2"),
                 rx.cond(
                     AppState.pinned_threads.length() > 0,
                     rx.vstack(
-                        rx.text("PINNED", size="1", weight="bold", color=rx.color("gray", 9), padding_x="8px", padding_top="4px"),
+                        rx.text("Pinned", size="1", weight="medium", color=rx.color("gray", 9), padding_x="8px", padding_top="4px"),
                         rx.foreach(AppState.pinned_threads, _thread_row),
                         spacing="1",
                         width="100%",
@@ -369,8 +674,25 @@ def _sidebar_content(active_nav: str) -> rx.Component:
                 rx.cond(
                     AppState.unpinned_threads.length() > 0,
                     rx.vstack(
-                        rx.text("RECENT", size="1", weight="bold", color=rx.color("gray", 9), padding_x="8px", padding_top="8px"),
-                        rx.foreach(AppState.unpinned_threads, _thread_row),
+                        _sidebar_section_header(
+                            "Conversations",
+                            AppState.sidebar_chats_open,
+                            AppState.toggle_sidebar_chats,
+                            trailing=_sidebar_icon_action(
+                                "plus",
+                                "New Conversation",
+                                on_click=AppState.start_new_chat_and_navigate,
+                            ),
+                            padding_top="8px",
+                        ),
+                        rx.cond(
+                            AppState.sidebar_chats_open,
+                            rx.vstack(
+                                rx.foreach(AppState.unpinned_threads, _thread_row),
+                                spacing="1",
+                                width="100%",
+                            ),
+                        ),
                         spacing="1",
                         width="100%",
                     ),
@@ -508,20 +830,29 @@ def app_shell(content: rx.Component, *, active_nav: str = "chat", full_bleed: bo
                     padding=body_padding,
                     flex="1",
                     min_height="0",
+                    min_width="0",
+                    overflow_x="hidden",
+                    box_sizing="border-box",
                 ),
                 width="100%",
+                max_width="100vw",
                 min_width="0",
                 min_height="100vh",
+                overflow_x="hidden",
                 spacing="0",
                 background=rx.color("gray", 1),
             ),
             width="100%",
+            max_width="100vw",
+            min_width="0",
             spacing="0",
             align="stretch",
         ),
         _rename_chat_dialog(),
         _delete_chat_dialog(),
         width="100%",
+        max_width="100vw",
+        overflow_x="hidden",
         min_height="100vh",
         background=rx.color("gray", 2),
     )

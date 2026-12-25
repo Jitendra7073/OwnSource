@@ -96,11 +96,12 @@ Open **http://localhost:3000**.
 
 ## Environment Variables & Browser `localStorage`
 
-**Environment variable (`frontend/.env`):**
+**Environment variables (`frontend/.env`, loaded via `rxconfig.py` `env_file=".env"`):**
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `RAG_BACKEND_URL` | `http://127.0.0.1:8000` | Base URL for the FastAPI backend |
+| `REFLEX_SECRET_KEY` | *(required in prod)* | Session signing key (min 32 bytes; comma-separated for rotation). Generate with `python -c "import secrets; print(secrets.token_hex(32))"`. Set directly as a platform env var in production. |
 
 **Browser `localStorage` keys (`AppState`):**
 

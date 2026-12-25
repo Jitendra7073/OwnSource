@@ -1,0 +1,117 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend Lint, Tests & JS Checks
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements*.txt
+
+      - name: Set up Node.js for widget syntax check
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check no .env secrets are tracked
+        working-directory: .
+        run: |
+          TRACKED=$(git ls-files "*.env" ".env" "**/.env" | grep -v '\.env\.example$' || true)
+          if [ -n "$TRACKED" ]; then
+            echo "ERROR: Tracked secret env files found:"
+            echo "$TRACKED"
+            exit 1
+          fi
+
+      - name: Install CPU-only PyTorch & backend dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install --no-cache-dir torch==2.16.0 torchvision==0.29.2 --index-url https://download.pytorch.org/whl/cpu
+          pip install --no-cache-dir -r requirements-dev.txt ruff pip-audit
+
+      - name: Lint Python (ruff critical checks)
+        run: ruff check --select E9,F63,F7,F82 .
+
+      - name: Check embeddable widget JavaScript syntax
+        run: |
+          node --check static/widget/loader.js
+          node --check static/widget/widget.js
+
+      - name: Run unit, contract & security regression tests
+        env:
+          PYTHONPATH: .
+          SUPABASE_URL: https://example.supabase.co
+          SUPABASE_ANON_KEY: ci-dummy-anon-key
+          WIDGET_HMAC_SECRET: ci-test-widget-hmac-secret-0123456789abcdef0123456789abcdef
+          RATE_LIMIT_BACKEND: memory
+        run: pytest tests/test_backend.py tests/test_data_loading.py tests/test_widgets.py tests/test_security_fixes.py -v
+
+      - name: Audit backend dependencies (advisory)
+        continue-on-error: true
+        run: pip-audit -r requirements.txt
+
+  frontend:
+    name: Frontend Compile & SSRF Guard Check
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: frontend/requirements.txt
+
+      - name: Install frontend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install --no-cache-dir -r requirements.txt ruff pip-audit
+
+      - name: Lint Python (ruff critical checks)
+        run: ruff check --select E9,F63,F7,F82 rag_studio rxconfig.py
+
+      - name: Verify export SSRF guards
+        env:
+          PYTHONPATH: .
+        run: |
+          python -c "
+          from rag_studio.export_utils import _fetch_image_bytes, _is_public_https_url
+          assert _fetch_image_bytes('https://example.com/a.png') is None
+          assert not _is_public_https_url('http://example.com/a.png')
+          assert not _is_public_https_url('https://127.0.0.1/a.png')
+          assert not _is_public_https_url('https://169.254.169.254/latest/meta-data/')
+          assert not _is_public_https_url('https://user:pass@example.com/a.png')
+          print('SSRF guards OK')
+          "
+
+      - name: Reflex dry compile
+        run: reflex compile --dry
+
+      - name: Audit frontend dependencies (advisory)
+        continue-on-error: true
+        run: pip-audit -r requirements.txt

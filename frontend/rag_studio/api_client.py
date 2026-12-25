@@ -255,6 +255,9 @@ class RagBackendClient:
             timeout=20.0,
         )
 
+    async def document_summary(self) -> ApiResult:
+        return await self._request("GET", "/v1/documents/summary", timeout=15.0)
+
     async def get_document(self, document_id: str) -> ApiResult:
         return await self._request("GET", f"/v1/documents/{document_id}", timeout=15.0)
 
@@ -439,3 +442,80 @@ class RagBackendClient:
             json={"from_ordinal": from_ordinal, "include_ordinal": include_ordinal},
             timeout=15.0,
         )
+
+    # ------------------------------------------------------------------
+    # Centrally Managed Embeddable Widgets
+    # ------------------------------------------------------------------
+    async def list_widgets(self, *, include_archived: bool = False) -> ApiResult:
+        return await self._request(
+            "GET",
+            "/v1/widgets",
+            params={"include_archived": str(include_archived).lower()},
+            timeout=15.0,
+        )
+
+    async def create_widget(self, payload: dict[str, Any]) -> ApiResult:
+        return await self._request("POST", "/v1/widgets", json=payload, timeout=20.0)
+
+    async def get_widget(self, widget_id: str) -> ApiResult:
+        return await self._request("GET", f"/v1/widgets/{widget_id}", timeout=15.0)
+
+    async def update_widget(self, widget_id: str, payload: dict[str, Any]) -> ApiResult:
+        return await self._request("PATCH", f"/v1/widgets/{widget_id}", json=payload, timeout=20.0)
+
+    async def publish_widget(self, widget_id: str) -> ApiResult:
+        return await self._request("POST", f"/v1/widgets/{widget_id}/publish", timeout=20.0)
+
+    async def list_widget_versions(self, widget_id: str) -> ApiResult:
+        return await self._request("GET", f"/v1/widgets/{widget_id}/versions", timeout=15.0)
+
+    async def rollback_widget(self, widget_id: str, version: int, *, also_update_draft: bool = True) -> ApiResult:
+        return await self._request(
+            "POST",
+            f"/v1/widgets/{widget_id}/rollback",
+            json={"version": version, "also_update_draft": also_update_draft},
+            timeout=20.0,
+        )
+
+    async def enable_widget(self, widget_id: str) -> ApiResult:
+        return await self._request("POST", f"/v1/widgets/{widget_id}/enable", timeout=15.0)
+
+    async def disable_widget(self, widget_id: str) -> ApiResult:
+        return await self._request("POST", f"/v1/widgets/{widget_id}/disable", timeout=15.0)
+
+    async def revoke_widget(self, widget_id: str) -> ApiResult:
+        return await self._request("POST", f"/v1/widgets/{widget_id}/revoke", timeout=15.0)
+
+    async def delete_widget(self, widget_id: str, *, permanent: bool = False) -> ApiResult:
+        return await self._request(
+            "DELETE",
+            f"/v1/widgets/{widget_id}",
+            params={"permanent": str(permanent).lower()},
+            timeout=20.0,
+        )
+
+    async def get_widget_analytics(self, widget_id: str) -> ApiResult:
+        return await self._request("GET", f"/v1/widgets/{widget_id}/analytics", timeout=15.0)
+
+    async def add_widget_origin(self, widget_id: str, *, origin: str, label: str = "") -> ApiResult:
+        return await self._request(
+            "POST",
+            f"/v1/widgets/{widget_id}/origins",
+            json={"origin": origin, "label": label},
+            timeout=15.0,
+        )
+
+    async def update_widget_origin(
+        self, widget_id: str, origin_id: str, *, is_enabled: bool | None = None, label: str | None = None
+    ) -> ApiResult:
+        payload: dict[str, Any] = {}
+        if is_enabled is not None:
+            payload["is_enabled"] = is_enabled
+        if label is not None:
+            payload["label"] = label
+        return await self._request(
+            "PATCH", f"/v1/widgets/{widget_id}/origins/{origin_id}", json=payload, timeout=15.0
+        )
+
+    async def delete_widget_origin(self, widget_id: str, origin_id: str) -> ApiResult:
+        return await self._request("DELETE", f"/v1/widgets/{widget_id}/origins/{origin_id}", timeout=15.0)
