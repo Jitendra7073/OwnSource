@@ -57,11 +57,10 @@ From `backend/`, copy the example env files and fill in your credentials (see [b
 
 ```powershell
 cd backend
-Copy-Item .env.backend.example .env.backend
-Copy-Item .env.secrets.example .env.secrets
-# Edit .env.secrets with your Supabase, Gemini, and Cloudinary values
+Copy-Item .env.example .env
+# Edit backend/.env with your Supabase, Gemini, and Cloudinary values
 
-docker compose --env-file .env.secrets up --build -d api worker dispatcher
+docker compose up --build -d api worker dispatcher
 ```
 
 Verify the API is up:
@@ -93,7 +92,7 @@ Open **http://localhost:3000** in your browser.
 
 - **Strict tenant isolation** — Every authenticated request verifies a Supabase JWT (`core/auth.py`). SQL queries in `db/repository.py` always scope by `owner_id`, and `search_chunks` validates ownership, `state='ready'`, `deleted_at IS NULL`, and `retrieval_enabled=true` on every requested document before running vector search.
 - **Self-contained deployment units** — `backend/` imports only relative to `backend/` (no root-level package coupling), and `frontend/` communicates strictly over HTTP with `RAG_BACKEND_URL`.
-- **Secrets stay out of Git** — Sensitive keys live in `backend/.env.secrets` (and local `frontend/.env`). Only `.example` templates are committed.
+- **Secrets stay out of Git** — Credentials and settings live in `backend/.env` (and local `frontend/.env`). Only `.env.example` templates are committed.
 - **Durable async ingestion** — Uploads return `202 Accepted` immediately; heavy parsing, OCR, chunking, and CPU embedding run out-of-process in Celery via a PostgreSQL transactional outbox (`jobs` table) and session advisory locks.
 - **Protection on every request** — Tiered token-bucket rate limiting (`core/rate_limiter.py`) guards every HTTP endpoint, backed by Redis with an automatic bounded-LRU in-memory fallback.
 

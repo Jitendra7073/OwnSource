@@ -7,15 +7,15 @@ single-user service with an API key, not a multi-tenant production deployment.
 ## Start with Docker Compose
 
 1. Install Docker Desktop and enable Linux containers.
-2. Copy `.env.backend.example` to `.env.backend`. Set the database password,
+2. Copy `.env.example` to `.env`. Set the database password,
    local API key, Cloudinary credentials, Google API key, and Gemini model ID.
    Keep credentials out of version control. Use URL-safe characters for the
    database password in this Compose template.
 3. Start from the repository root:
 
 ```powershell
-docker compose --env-file .env.backend up --build -d
-docker compose --env-file .env.backend logs -f worker dispatcher
+docker compose up --build -d
+docker compose logs -f worker dispatcher
 ```
 
 Open http://localhost:8000/docs and use **Authorize** with `RAG_API_KEY`.
@@ -53,7 +53,7 @@ or extract audio from uploaded videos.
 Start with one worker on a laptop. Scale only after measuring memory:
 
 ```powershell
-docker compose --env-file .env.backend up -d --scale worker=2
+docker compose up -d --scale worker=2
 ```
 
 Different jobs run in parallel; a job's storage, parsing, chunking, embedding,
@@ -63,7 +63,7 @@ More workers can make a memory-limited CPU machine slower.
 ## Tests
 
 ```powershell
-docker compose --env-file .env.backend run --rm api python -m pytest tests/test_backend.py -q
+docker compose run --rm api python -m pytest tests/test_backend.py -q
 ```
 
 Database integration tests require a separately provisioned **disposable**

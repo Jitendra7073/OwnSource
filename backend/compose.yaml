@@ -3,9 +3,7 @@ x-app: &app
     context: .
     dockerfile: Dockerfile
   env_file:
-    - path: .env.backend
-      required: true
-    - path: .env.secrets
+    - path: .env
       required: true
   environment:
     PYTHONPATH: /app

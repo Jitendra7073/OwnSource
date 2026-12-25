@@ -2,8 +2,6 @@
 .env
 .env.*
 !.env.example
-!.env.backend.example
-!.env.secrets.example
 *.pem
 *.key
 

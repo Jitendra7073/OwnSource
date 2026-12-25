@@ -3,8 +3,8 @@
 ## Inspect
 
 ```powershell
-docker compose --env-file .env.backend ps
-docker compose --env-file .env.backend logs --tail 100 api worker dispatcher
+docker compose ps
+docker compose logs --tail 100 api worker dispatcher
 ```
 
 Poll job state before asking questions. Readiness checks database and broker;

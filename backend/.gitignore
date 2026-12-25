@@ -1,8 +1,7 @@
 # Environment files & secrets (never commit real values)
 .env
 .env.*
-!.env.backend.example
-!.env.secrets.example
+!.env.example
 *.pem
 *.key
 

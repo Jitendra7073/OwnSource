@@ -77,7 +77,7 @@ def oauth_providers_section() -> rx.Component:
         rx.cond(
             ~AppState.supabase_configured,
             rx.callout(
-                "Add SUPABASE_URL, SUPABASE_ANON_KEY, and DATABASE_URL to backend/.env.secrets to activate login.",
+                "Add SUPABASE_URL, SUPABASE_ANON_KEY, and DATABASE_URL to backend/.env to activate login.",
                 icon="info",
                 color_scheme="amber",
                 variant="soft",

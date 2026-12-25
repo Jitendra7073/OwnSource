@@ -16,7 +16,7 @@ All imports inside `backend/` are relative to `backend/` (with `PYTHONPATH=/app`
 | `api/dependencies.py` | `current_user`, `raw_bearer_token`, and separate `retrieve`/`answer` concurrency semaphores |
 | `api/schemas.py` | Pydantic request/response contracts |
 | `api/routes/` | Route handlers: `health.py`, `auth.py`, `documents.py`, `jobs.py`, `query.py`, `chats.py` |
-| `core/config.py` | `load_env_files()` (`.env.secrets` then `.env.backend`) and typed `Settings.from_env()` |
+| `core/config.py` | `load_env_file()` (`.env`) and typed `Settings.from_env()` |
 | `core/auth.py` | Supabase JWT verification (`ES256`/`RS256` via cached `PyJWKClient`, optional `HS256` secret) |
 | `core/rate_limiter.py` | `TokenBucketRateLimitMiddleware`, `RedisTokenBucket` (Lua), `InMemoryTokenBucket` fallback |
 | `core/security.py` | `client_identifier()` IP extraction honoring `TRUST_PROXY_HEADERS` |
@@ -53,12 +53,11 @@ Shared volumes: `uploads:/storage`, `models:/models` (`HF_HOME=/models`), `redis
 
 ```powershell
 cd backend
-Copy-Item .env.backend.example .env.backend
-Copy-Item .env.secrets.example .env.secrets
-# Fill in backend/.env.secrets before starting
+Copy-Item .env.example .env
+# Fill in backend/.env before starting
 
-docker compose --env-file .env.secrets up --build -d api worker dispatcher
-docker compose --env-file .env.secrets logs -f api worker dispatcher
+docker compose up --build -d api worker dispatcher
+docker compose logs -f api worker dispatcher
 ```
 
 Check health:
@@ -70,16 +69,16 @@ Invoke-RestMethod http://127.0.0.1:8000/health/live
 Stop the stack:
 
 ```powershell
-docker compose --env-file .env.secrets down
+docker compose down
 ```
 
 ---
 
 ## Environment Variables
 
-`core/config.py:load_env_files()` loads `.env.secrets` and then `.env.backend` without overriding real process environment variables.
+`core/config.py:load_env_file()` loads `.env` without overriding real process environment variables.
 
-### `.env.secrets` (sensitive credentials — never commit)
+### Credentials / secrets (never commit)
 
 | Variable | Required | Purpose |
 | --- | --- | --- |
@@ -90,7 +89,7 @@ docker compose --env-file .env.secrets down
 | `GOOGLE_API_KEY` | Yes | Google AI Studio key for Gemini answer generation & query rewriting |
 | `CLOUDINARY_URL` | If `STORAGE_BACKEND=cloudinary` | `cloudinary://API_KEY:API_SECRET@CLOUD_NAME` |
 
-### `.env.backend` (non-secret operational settings)
+### Operational settings
 
 | Variable | Default / Example | Purpose |
 | --- | --- | --- |
@@ -229,7 +228,7 @@ python -m pytest tests/test_backend.py tests/test_data_loading.py -q
 Or run them inside the built `api` image:
 
 ```powershell
-docker compose --env-file .env.backend run --rm api python -m pytest tests/test_backend.py tests/test_data_loading.py -q
+docker compose run --rm api python -m pytest tests/test_backend.py tests/test_data_loading.py -q
 ```
 
 Run PostgreSQL/`pgvector` integration tests (against a **disposable** migrated DB only):

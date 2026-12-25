@@ -1,8 +1,7 @@
 """Environment-based configuration; never load ML models at import time.
 
-Non-secret operational settings live in `.env.backend` and sensitive credentials
-live in `.env.secrets` (both gitignored). Real process environment variables always
-take precedence over file values.
+All backend settings and credentials live in `.env` (gitignored). Real process
+environment variables always take precedence over file values.
 """
 
 from dataclasses import dataclass
@@ -32,10 +31,9 @@ def _load_env_file(path: Path) -> None:
             os.environ[key] = value
 
 
-def load_env_files() -> None:
-    """Load separated non-secret and secret env files without overriding env vars."""
-    _load_env_file(_PROJECT_ROOT / ".env.secrets")
-    _load_env_file(_PROJECT_ROOT / ".env.backend")
+def load_env_file() -> None:
+    """Load backend `.env` file without overriding existing environment variables."""
+    _load_env_file(_PROJECT_ROOT / ".env")
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -120,7 +118,7 @@ class Settings:
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
     """Return process-cached settings (call `clear_settings_cache()` in tests)."""
-    load_env_files()
+    load_env_file()
     return Settings.from_env()
 
 

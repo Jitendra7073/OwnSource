@@ -32,7 +32,7 @@ def _require_supabase() -> tuple[str, str]:
     if not settings.supabase_url or not settings.supabase_anon_key:
         raise HTTPException(
             503,
-            "Supabase Auth is not configured (set SUPABASE_URL and SUPABASE_ANON_KEY in backend/.env.secrets)",
+            "Supabase Auth is not configured (set SUPABASE_URL and SUPABASE_ANON_KEY in backend/.env)",
         )
     return settings.supabase_url, settings.supabase_anon_key
 
