@@ -129,6 +129,8 @@
       var vw = window.innerWidth || 1024;
       var vh = window.innerHeight || 768;
       var isMobile = vw <= 640;
+      var FRAME_PAD = 18;
+      var nextMobileFull = Boolean(isMobile && mobileFull);
 
       var s = iframe.style;
       s.setProperty("position", "fixed", "important");
@@ -146,7 +148,7 @@
 
       if (inst.isOpen) {
         s.setProperty("display", "block", "important");
-        if (isMobile && mobileFull) {
+        if (nextMobileFull) {
           s.setProperty("top", "0px", "important");
           s.setProperty("bottom", "0px", "important");
           s.setProperty("left", "0px", "important");
@@ -155,17 +157,19 @@
           s.setProperty("height", "100vh", "important");
           s.setProperty("height", "100dvh", "important");
         } else {
-          var padX = 24;
-          var padY = 24;
-          var finalW = Math.min(vw - offsetX, winW + padX);
-          var finalH = Math.min(vh - offsetY, winH + padY);
+          var padX = FRAME_PAD * 2;
+          var padY = FRAME_PAD * 2;
+          var edgeX = Math.max(0, offsetX - FRAME_PAD);
+          var edgeY = Math.max(0, offsetY - FRAME_PAD);
+          var finalW = Math.min(vw - edgeX, winW + padX);
+          var finalH = Math.min(vh - edgeY, winH + padY);
           if (inst.isExpanded && !isMobile) {
-            finalW = Math.min(vw - offsetX, Math.max(winW + padX, 560));
-            finalH = Math.min(vh - offsetY, Math.max(winH + padY, 720));
+            finalW = Math.min(vw - edgeX, Math.max(winW + padX, 560 + padX));
+            finalH = Math.min(vh - edgeY, Math.max(winH + padY, 720 + padY));
           }
           s.setProperty("top", "auto", "important");
-          s.setProperty("bottom", Math.max(0, offsetY - 12) + "px", "important");
-          s.setProperty(position, Math.max(0, offsetX - 12) + "px", "important");
+          s.setProperty("bottom", edgeY + "px", "important");
+          s.setProperty(position, edgeX + "px", "important");
           s.setProperty(other, "auto", "important");
           s.setProperty("width", Math.max(280, finalW) + "px", "important");
           s.setProperty("height", Math.max(320, finalH) + "px", "important");
@@ -173,17 +177,33 @@
       } else {
         if (inst.showLauncher === false) {
           s.setProperty("display", "none", "important");
+          inst.lastMobileFull = nextMobileFull;
           return;
         }
-        var box = launcherSize + 24;
+        var box = launcherSize + FRAME_PAD * 2;
         s.setProperty("display", "block", "important");
         s.setProperty("top", "auto", "important");
-        s.setProperty("bottom", Math.max(0, offsetY - 12) + "px", "important");
-        s.setProperty(position, Math.max(0, offsetX - 12) + "px", "important");
+        s.setProperty("bottom", Math.max(0, offsetY - FRAME_PAD) + "px", "important");
+        s.setProperty(position, Math.max(0, offsetX - FRAME_PAD) + "px", "important");
         s.setProperty(other, "auto", "important");
         s.setProperty("width", box + "px", "important");
         s.setProperty("height", box + "px", "important");
       }
+
+      if (inst.ready && inst.lastMobileFull !== nextMobileFull && inst.iframe.contentWindow) {
+        try {
+          inst.iframe.contentWindow.postMessage(
+            {
+              source: "rag-studio-loader",
+              type: "viewport",
+              publicId: inst.publicId,
+              isMobileFull: nextMobileFull,
+            },
+            inst.widgetOrigin
+          );
+        } catch (_) {}
+      }
+      inst.lastMobileFull = nextMobileFull;
     }
 
     function mountWidget(publicId, widgetBaseUrl) {
@@ -218,6 +238,7 @@
         layout: {},
         autoOpenTimer: null,
         ready: false,
+        lastMobileFull: null,
       };
 
       inst.onResize = function () {
@@ -232,7 +253,6 @@
         if (!data || typeof data !== "object" || data.source !== "rag-studio-widget") return;
 
         if (data.type === "ready") {
-          inst.ready = true;
           if (data.layout && typeof data.layout === "object") inst.layout = data.layout;
           if (typeof data.showLauncher === "boolean") inst.showLauncher = data.showLauncher;
           if (typeof data.persistence === "string") inst.persistence = data.persistence;
@@ -241,6 +261,7 @@
           }
           inst.isOpen = Boolean(data.isOpen);
           applyGeometry(inst);
+          inst.ready = true;
 
           // Deliver validated host origin and any persisted opaque visitor session token.
           var token = readStoredToken(publicId, inst.persistence);
@@ -252,6 +273,7 @@
                 publicId: publicId,
                 hostOrigin: window.location.origin,
                 storedToken: token,
+                isMobileFull: Boolean(inst.lastMobileFull),
               },
               inst.widgetOrigin
             );

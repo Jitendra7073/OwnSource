@@ -1372,8 +1372,7 @@ class AppState(rx.State):
         self.docs_offset = 0
         async for ev in self.load_documents():
             yield ev
-        async for ev in self.load_document_summary_and_sources():
-            yield ev
+        await self.load_document_summary_and_sources()
 
     @rx.event
     async def on_documents_load(self):
@@ -1386,8 +1385,7 @@ class AppState(rx.State):
             yield ev
         async for ev in self.load_documents():
             yield ev
-        async for ev in self.load_document_summary_and_sources():
-            yield ev
+        await self.load_document_summary_and_sources()
 
     @rx.event
     async def docs_next_page(self):
@@ -1863,8 +1861,7 @@ class AppState(rx.State):
             yield ev
         async for ev in self.load_documents():
             yield ev
-        async for ev in self.load_document_summary_and_sources():
-            yield ev
+        await self.load_document_summary_and_sources()
         async for ev in self.load_chat_threads(select_first=True):
             yield ev
         doc_param = self.router.url.query_parameters.get("doc", "")

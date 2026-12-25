@@ -303,6 +303,7 @@
     configVersion: bootstrap.config_version || 0,
     isOpen: isPreview ? true : Boolean(bootstrap.config && bootstrap.config.behavior && bootstrap.config.behavior.default_open),
     isExpanded: Boolean(bootstrap.config && bootstrap.config.layout && bootstrap.config.layout.default_expanded),
+    isMobileFull: false,
     hostOrigin: "",
     sessionToken: null,
     messages: [],
@@ -396,11 +397,16 @@
     s.setProperty("--wgt-input-bg", safeHex(a.input_bg_color, "#ffffff"));
     s.setProperty("--wgt-input-fg", safeHex(a.input_text_color, "#18181b"));
     s.setProperty("--wgt-input-border", safeHex(a.input_border_color, "#e4e4e7"));
-    s.setProperty("--wgt-radius", clamp(a.border_radius, 0, 28, 16) + "px");
+    var radius = clamp(a.border_radius, 0, 28, 16);
+    s.setProperty("--wgt-radius", radius + "px");
+    s.setProperty("--wgt-radius-inner", Math.min(18, Math.round(radius * 0.75)) + "px");
+    s.setProperty("--wgt-radius-btn", Math.min(12, Math.round(radius * 0.56)) + "px");
+    s.setProperty("--wgt-radius-bubble", Math.min(20, Math.round(radius * 0.875)) + "px");
 
     root.classList.toggle("theme-dark", a.theme === "dark");
     root.classList.toggle("pos-left", l.position === "bottom-left");
-    var isMobileFull = !isPreview && state.isOpen && l.mobile_fullscreen !== false && (window.innerWidth || 1024) <= 640;
+    // Rely on host viewport width sent by loader.js; iframe innerWidth is always <= 640px on desktop.
+    var isMobileFull = !isPreview && state.isOpen && l.mobile_fullscreen !== false && Boolean(state.isMobileFull);
     document.body.classList.toggle("is-mobile-full", isMobileFull);
   }
 
@@ -1067,6 +1073,10 @@
         return;
       }
       state.hostOrigin = event.origin;
+      if (typeof data.isMobileFull === "boolean") {
+        state.isMobileFull = data.isMobileFull;
+        applyThemeVars();
+      }
       if (data.storedToken && typeof data.storedToken === "string") {
         hydrateExistingSession(data.storedToken);
       }
@@ -1077,6 +1087,10 @@
     if (data.type === "open") setOpen(true);
     else if (data.type === "close") setOpen(false);
     else if (data.type === "toggle") setOpen(!state.isOpen);
+    else if (data.type === "viewport") {
+      state.isMobileFull = Boolean(data.isMobileFull);
+      applyThemeVars();
+    }
   });
 
   window.addEventListener("keydown", function (e) {

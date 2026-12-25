@@ -162,16 +162,25 @@ class SecurityAndRagFixTests(unittest.TestCase):
         self.assertIs(cache.lookup("w2"), _MISS)
         self.assertEqual(cache.lookup("w16"), {"n": 16})
 
-    def test_chunk_documents_preserves_markdown_headers_and_bounds_size(self) -> None:
-        md = "# Guide\n\n## Caching\n" + ("Redis stores hot keys. " * 60)
-        docs = [Document(page_content=md, metadata={"source": "guide.md", "page": 1})]
+    def test_chunk_documents_avoids_orphan_headings_and_bounds_size(self) -> None:
+        md = (
+            "# Resume\n\n"
+            "## Projects\n\n"
+            "## FlashDrop\n"
+            "Live: https://dealvanta-mu.vercel.app\n"
+            + ("Built Redis Lua checkout locks and BullMQ expiry jobs. " * 30)
+        )
+        docs = [Document(page_content=md, metadata={"source": "resume.pdf", "document_id": "d1"})]
         with patch("rag_pipeline.Indexing._embedding_token_len", return_value=None):
             chunks = chunk_documents(docs, chunk_size=1200, chunk_overlap=100)
         self.assertGreaterEqual(len(chunks), 2)
-        self.assertEqual(chunks[0].metadata.get("section"), "Guide")
-        self.assertEqual(chunks[0].metadata.get("subsection"), "Caching")
-        self.assertEqual(chunks[0].metadata.get("page"), 1)
+        self.assertEqual(chunks[0].metadata.get("source"), "resume.pdf")
         self.assertTrue(all(len(c.page_content) <= 800 for c in chunks))
+        # No orphan heading-only chunks like standalone `## Projects` or `# Resume`.
+        for c in chunks:
+            lines = [ln.strip() for ln in c.page_content.splitlines() if ln.strip()]
+            self.assertFalse(all(ln.startswith("#") for ln in lines), f"Orphan heading chunk found: {c.page_content!r}")
+        self.assertIn("FlashDrop", chunks[0].page_content)
 
         word_len = lambda t: len(t.split())
         with patch("rag_pipeline.Indexing._embedding_token_len", return_value=word_len):

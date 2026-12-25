@@ -189,21 +189,74 @@ def retry_job(owner_id: UUID, job_id: UUID):
         return False
 
 
-def search_chunks(owner_id: UUID, vector, document_ids, k, *, embedding_model: str | None = None):
+def _verify_ready_documents(connection, owner_id: UUID, document_ids) -> None:
+    ready = connection.execute(
+        "SELECT id FROM documents "
+        "WHERE id=ANY(%s) AND owner_id=%s AND state='ready' "
+        "AND deleted_at IS NULL AND retrieval_enabled=true",
+        (document_ids, owner_id),
+    ).fetchall()
+    if {row["id"] for row in ready} != set(document_ids):
+        raise ValueError(
+            "All requested documents must belong to you, be finished, not in trash, and enabled for retrieval"
+        )
+
+
+def search_chunks(
+    owner_id: UUID,
+    vector,
+    document_ids,
+    k,
+    *,
+    query_text: str | None = None,
+    embedding_model: str | None = None,
+):
+    """Owner-isolated vector (or hybrid pgvector + Postgres FTS RRF) chunk retrieval."""
     if embedding_model is None:
         from rag_pipeline.Indexing import EMBEDDING_MODEL_NAME
         embedding_model = EMBEDDING_MODEL_NAME
     with pool().connection() as connection:
-        ready = connection.execute(
-            "SELECT id FROM documents "
-            "WHERE id=ANY(%s) AND owner_id=%s AND state='ready' "
-            "AND deleted_at IS NULL AND retrieval_enabled=true",
-            (document_ids, owner_id),
-        ).fetchall()
-        if {row["id"] for row in ready} != set(document_ids):
-            raise ValueError(
-                "All requested documents must belong to you, be finished, not in trash, and enabled for retrieval"
-            )
+        _verify_ready_documents(connection, owner_id, document_ids)
+        clean_q = (query_text or "").strip()
+        if clean_q:
+            pool_k = max(k * 3, 12)
+            return connection.execute(
+                "WITH dense AS ("
+                "  SELECT document_id, ordinal, embedding <=> %s::vector AS distance, "
+                "         ROW_NUMBER() OVER (ORDER BY embedding <=> %s::vector ASC) AS rnk "
+                "  FROM chunks WHERE document_id=ANY(%s) AND embedding_model=%s "
+                "  ORDER BY distance ASC LIMIT %s"
+                "), lexical AS ("
+                "  SELECT document_id, ordinal, "
+                "         ts_rank_cd(to_tsvector('english', content), websearch_to_tsquery('english', %s)) AS kw_score, "
+                "         ROW_NUMBER() OVER ("
+                "           ORDER BY ts_rank_cd(to_tsvector('english', content), websearch_to_tsquery('english', %s)) DESC"
+                "         ) AS rnk "
+                "  FROM chunks WHERE document_id=ANY(%s) AND embedding_model=%s "
+                "    AND to_tsvector('english', content) @@ websearch_to_tsquery('english', %s) "
+                "  LIMIT %s"
+                "), fused AS ("
+                "  SELECT COALESCE(d.document_id, l.document_id) AS document_id, "
+                "         COALESCE(d.ordinal, l.ordinal) AS ordinal, "
+                "         COALESCE(d.distance, 1.0) AS distance, "
+                "         COALESCE(l.kw_score, 0.0) AS kw_score, "
+                "         COALESCE(1.0 / (60.0 + d.rnk), 0.0) + COALESCE(1.0 / (60.0 + l.rnk), 0.0) AS rrf_score "
+                "  FROM dense d FULL OUTER JOIN lexical l "
+                "    ON d.document_id = l.document_id AND d.ordinal = l.ordinal "
+                "  ORDER BY rrf_score DESC, distance ASC LIMIT %s"
+                ") "
+                "SELECT c.document_id, c.ordinal, c.content, c.metadata, "
+                "       (c.embedding <=> %s::vector) AS distance, f.kw_score, f.rrf_score "
+                "FROM fused f "
+                "JOIN chunks c ON c.document_id = f.document_id AND c.ordinal = f.ordinal "
+                "ORDER BY f.rrf_score DESC, distance ASC",
+                (
+                    str(vector), str(vector), document_ids, embedding_model, pool_k,
+                    clean_q, clean_q, document_ids, embedding_model, clean_q, pool_k,
+                    k,
+                    str(vector),
+                ),
+            ).fetchall()
         return connection.execute(
             "WITH topk AS ("
             "  SELECT document_id, ordinal, embedding <=> %s::vector AS distance "
@@ -215,6 +268,50 @@ def search_chunks(owner_id: UUID, vector, document_ids, k, *, embedding_model: s
             "JOIN chunks c ON c.document_id = t.document_id AND c.ordinal = t.ordinal "
             "ORDER BY t.distance ASC",
             (str(vector), document_ids, embedding_model, k),
+        ).fetchall()
+
+
+def get_chunks_by_ranges(owner_id: UUID, doc_ordinal_ranges: list[tuple[UUID, int, int]]) -> list[dict]:
+    """Fetch contiguous chunk windows for heading-run and adjacent-context expansion."""
+    if not doc_ordinal_ranges:
+        return []
+    clauses = []
+    params: list = [owner_id]
+    for doc_id, lo, hi in doc_ordinal_ranges:
+        clauses.append("(c.document_id=%s AND c.ordinal BETWEEN %s AND %s)")
+        params.extend([doc_id, max(0, int(lo)), int(hi)])
+    with pool().connection() as connection:
+        return connection.execute(
+            "SELECT c.document_id, c.ordinal, c.content, c.metadata, 0.0::float AS distance "
+            "FROM chunks c JOIN documents d ON d.id = c.document_id "
+            f"WHERE d.owner_id=%s AND d.deleted_at IS NULL AND d.retrieval_enabled=true "
+            f"AND ({' OR '.join(clauses)}) "
+            "ORDER BY c.document_id, c.ordinal ASC",
+            tuple(params),
+        ).fetchall()
+
+
+def get_all_document_chunks_if_small(
+    owner_id: UUID,
+    document_ids,
+    *,
+    max_total_chars: int = 16000,
+) -> list[dict] | None:
+    """Return every chunk in ordinal order when selected docs fit comfortably in context."""
+    with pool().connection() as connection:
+        _verify_ready_documents(connection, owner_id, document_ids)
+        total = connection.execute(
+            "SELECT COALESCE(SUM(length(content)), 0)::int AS total_chars "
+            "FROM chunks WHERE document_id=ANY(%s)",
+            (document_ids,),
+        ).fetchone()["total_chars"]
+        if total == 0 or total > max_total_chars:
+            return None
+        return connection.execute(
+            "SELECT c.document_id, c.ordinal, c.content, c.metadata, 0.0::float AS distance "
+            "FROM chunks c WHERE c.document_id=ANY(%s) "
+            "ORDER BY c.document_id, c.ordinal ASC",
+            (document_ids,),
         ).fetchall()
 
 

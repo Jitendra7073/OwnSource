@@ -4,6 +4,7 @@ Heavy parsers/models are loaded only when needed and reused across files.
 """
 
 from functools import lru_cache
+import html
 from io import BytesIO
 from pathlib import Path
 from time import perf_counter
@@ -205,7 +206,7 @@ def load_local_file(file_path, *, process_images=False):
          else "Image processing disabled; skipping figures."),
         flush=True,
     )
-    text = parsed.export_to_markdown().strip()
+    text = html.unescape(parsed.export_to_markdown()).strip()
     documents = [Document(page_content=text, metadata=metadata)] if text else []
 
     if not process_images:

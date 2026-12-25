@@ -7,6 +7,7 @@ prompt construction, and LLM answer generation (including safe streaming).
 from __future__ import annotations
 
 import logging
+import re
 from typing import Iterator
 from uuid import UUID
 
@@ -16,6 +17,44 @@ from core.config import get_settings
 from db import repository
 
 logger = logging.getLogger(__name__)
+
+_EXHAUSTIVE_QUERY_RE = re.compile(
+    r"\b("
+    r"all\s+(the\s+)?(projects|skills|experience|roles|jobs|links|urls|endpoints|sections|items|details|points|certifications|awards|education|features|references|sources)|"
+    r"every\s+(single\s+)?(project|link|url|endpoint|section|item|detail|role|feature)|"
+    r"list\s+(all|every|each)|"
+    r"give\s+me\s+(all|every|a\s+complete|a\s+full)|"
+    r"entire\s+(document|resume|cv|file|pdf)|"
+    r"whole\s+(document|resume|cv|file|pdf)|"
+    r"summarize\s+(this|the)\s+(document|resume|cv|file|pdf)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def is_exhaustive_query(query: str) -> bool:
+    """Detect queries requesting complete lists/summaries where dense top-k drops items."""
+    return bool(_EXHAUSTIVE_QUERY_RE.search((query or "").strip()))
+
+
+def _is_heading_only_text(text: str) -> bool:
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    return bool(lines) and all(line.startswith("#") for line in lines)
+
+
+def build_neighbor_expansion_ranges(rows: list[dict], *, heading_forward: int = 6) -> list[tuple[UUID, int, int]]:
+    """Expand orphan heading hits forward across their section body and add ±1 neighbor."""
+    ranges: list[tuple[UUID, int, int]] = []
+    for row in rows:
+        doc_id = row["document_id"]
+        ord_i = int(row["ordinal"])
+        content = str(row.get("content") or "")
+        if _is_heading_only_text(content) or len(content.strip()) < 80:
+            # Heading-only/tiny hit (e.g., standalone `## Projects`): pull the section body forward.
+            ranges.append((doc_id, ord_i, ord_i + heading_forward))
+        else:
+            ranges.append((doc_id, max(0, ord_i - 1), ord_i + 1))
+    return ranges
 
 
 def extract_text(raw) -> str:
@@ -140,22 +179,74 @@ def retrieve_chunks(
     k: int,
     *,
     apply_cutoff: bool = True,
+    max_context_chars: int = 16000,
 ) -> list[dict]:
     from services.models import embedding_lock, embeddings
 
     if not document_ids:
         return []
+
+    # For exhaustive list/summary queries on compact docs (e.g. a resume or FAQ),
+    # top-k vector search cannot guarantee completeness; return all chunks in order.
+    if is_exhaustive_query(search_query):
+        try:
+            full_rows = repository.get_all_document_chunks_if_small(
+                owner_id, document_ids, max_total_chars=max_context_chars
+            )
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        if full_rows:
+            return full_rows
+
     with embedding_lock:
         vector = embeddings().embed_query(search_query)
     try:
-        rows = repository.search_chunks(owner_id, vector, document_ids, k)
+        rows = repository.search_chunks(
+            owner_id, vector, document_ids, k, query_text=search_query
+        )
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
 
-    if not apply_cutoff or not rows:
+    if not rows:
         return rows
-    max_distance = get_settings().max_retrieval_distance
-    return [row for row in rows if float(row["distance"]) <= max_distance]
+
+    if apply_cutoff:
+        max_distance = get_settings().max_retrieval_distance
+        rows = [
+            row for row in rows
+            if float(row["distance"]) <= max_distance or float(row.get("kw_score") or 0.0) > 0.0
+        ]
+        if not rows:
+            return []
+
+    # Expand orphan heading hits forward and attach ±1 neighboring chunks within context budget.
+    expanded_ranges = build_neighbor_expansion_ranges(rows)
+    if expanded_ranges:
+        neighbor_rows = repository.get_chunks_by_ranges(owner_id, expanded_ranges)
+        seen: set[tuple[str, int]] = set()
+        merged: list[dict] = []
+        used_chars = 0
+        # Seed with ranked hits first so priority order is preserved if budget fills.
+        dist_by_key = {(str(r["document_id"]), int(r["ordinal"])): float(r.get("distance") or 0.0) for r in rows}
+        ordered = list(rows) + [
+            r for r in neighbor_rows
+            if (str(r["document_id"]), int(r["ordinal"])) not in dist_by_key
+        ]
+        for r in ordered:
+            key = (str(r["document_id"]), int(r["ordinal"]))
+            if key in seen:
+                continue
+            clen = len(str(r.get("content") or ""))
+            if merged and used_chars + clen > max_context_chars:
+                break
+            seen.add(key)
+            merged.append(r)
+            used_chars += clen
+        # Present chunks in natural document order so headings precede their items.
+        merged.sort(key=lambda r: (str(r["document_id"]), int(r["ordinal"])))
+        return merged
+
+    return rows
 
 
 def _build_augmented_prompt(context: str, question: str, history_text: str, system_instructions: str = ""):

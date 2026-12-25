@@ -5,7 +5,7 @@ import logging
 
 from langchain_core.documents import Document
 from langchain_huggingface import HuggingFaceEmbeddings
-from langchain_text_splitters import MarkdownHeaderTextSplitter, RecursiveCharacterTextSplitter
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 from youtube_transcript_api import YouTubeTranscriptApi
 
 logger = logging.getLogger(__name__)
@@ -16,12 +16,6 @@ EMBEDDING_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
 # all-MiniLM-L6-v2 truncates silently at 256 wordpiece tokens. Reserve ~36 tokens for
 # [CLS]/[SEP] and lightweight `[source | section]` contextual embedding prefix.
 MAX_EMBEDDING_TOKENS = 220
-
-_MD_HEADERS = [
-    ("#", "section"),
-    ("##", "subsection"),
-    ("###", "topic"),
-]
 
 
 def load_transcript(video_id):
@@ -102,47 +96,77 @@ def _embedding_token_len():
         return None
 
 
-def chunk_documents(documents, chunk_size=800, chunk_overlap=120):
-    """Split documents by Markdown headings first, then enforce MiniLM's token window.
+def _is_heading_only(text: str) -> bool:
+    """Return True when a chunk contains only Markdown heading line(s) and no body text."""
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    if not lines:
+        return True
+    return all(line.startswith("#") for line in lines)
 
-    Preserves source/page/timestamp metadata and prevents silent embedding truncation.
-    """
-    header_splitter = MarkdownHeaderTextSplitter(
-        headers_to_split_on=_MD_HEADERS,
-        strip_headers=False,
-    )
-    structured_docs: list[Document] = []
-    for doc in documents:
-        content = doc.page_content or ""
-        if any(line.lstrip().startswith("#") for line in content.splitlines()[:200]):
-            try:
-                sections = header_splitter.split_text(content)
-                for sec in sections:
-                    merged_meta = {**doc.metadata, **sec.metadata}
-                    structured_docs.append(Document(page_content=sec.page_content, metadata=merged_meta))
+
+def _merge_orphan_chunks(chunks: list[Document], *, measure, max_size: int) -> list[Document]:
+    """Attach heading-only chunks forward to their body so headings never become orphan vectors."""
+    if len(chunks) <= 1:
+        return chunks
+    merged: list[Document] = []
+    pending_header: Document | None = None
+
+    for chunk in chunks:
+        text = (chunk.page_content or "").strip()
+        if not text:
+            continue
+        if pending_header is not None:
+            same_doc = (
+                pending_header.metadata.get("document_id") == chunk.metadata.get("document_id")
+                and pending_header.metadata.get("source") == chunk.metadata.get("source")
+            )
+            combined = f"{pending_header.page_content.strip()}\n\n{text}"
+            if same_doc and measure(combined) <= max_size:
+                chunk = Document(page_content=combined, metadata={**pending_header.metadata, **chunk.metadata})
+                pending_header = None
+            elif same_doc and _is_heading_only(text):
+                # Chain consecutive headings cleanly instead of dropping one.
+                pending_header = Document(page_content=combined, metadata={**pending_header.metadata, **chunk.metadata})
                 continue
-            except Exception:
-                pass
-        structured_docs.append(doc)
+            else:
+                merged.append(pending_header)
+                pending_header = None
 
+        if _is_heading_only(text):
+            pending_header = Document(page_content=text, metadata=dict(chunk.metadata))
+        else:
+            merged.append(chunk)
+
+    if pending_header is not None:
+        merged.append(pending_header)
+    return merged
+
+
+def chunk_documents(documents, chunk_size=800, chunk_overlap=120):
+    """Split documents along heading/paragraph boundaries within MiniLM's token budget.
+
+    Never emits orphan heading-only chunks (e.g., standalone `## Projects` detached
+    from the project descriptions below it) and preserves source/page/timestamp metadata.
+    """
     token_len = _embedding_token_len()
     if token_len is not None:
         # Map caller's char-based chunk_size into a safe token budget capped at MAX_EMBEDDING_TOKENS.
-        token_size = max(64, min(MAX_EMBEDDING_TOKENS, int(chunk_size) // 4))
-        token_overlap = max(0, min(token_size // 3, int(chunk_overlap) // 4))
-        splitter = RecursiveCharacterTextSplitter(
-            chunk_size=token_size,
-            chunk_overlap=token_overlap,
-            length_function=token_len,
-            separators=["\n\n", "\n| ", "\n", ". ", " ", ""],
-        )
+        max_size = max(64, min(MAX_EMBEDDING_TOKENS, int(chunk_size) // 4))
+        overlap = max(0, min(max_size // 3, int(chunk_overlap) // 4))
+        measure = token_len
     else:
-        safe_size = max(200, min(800, int(chunk_size)))
-        safe_overlap = max(0, min(safe_size // 3, int(chunk_overlap)))
-        splitter = RecursiveCharacterTextSplitter(
-            chunk_size=safe_size,
-            chunk_overlap=safe_overlap,
-            length_function=len,
-            separators=["\n\n", "\n| ", "\n", ". ", " ", ""],
-        )
-    return splitter.split_documents(structured_docs)
+        max_size = max(200, min(800, int(chunk_size)))
+        overlap = max(0, min(max_size // 3, int(chunk_overlap)))
+        measure = len
+
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=max_size,
+        chunk_overlap=overlap,
+        length_function=measure,
+        separators=["\n## ", "\n### ", "\n# ", "\n\n", "\n| ", "\n- ", "\n", ". ", " ", ""],
+    )
+    raw_chunks = splitter.split_documents(documents)
+    # Keep header metadata when a chunk starts with a Markdown heading, without
+    # splitting sibling flat `##` headings (common in Docling PDF output) into orphans.
+    chunks = _merge_orphan_chunks(raw_chunks, measure=measure, max_size=max_size)
+    return chunks

@@ -1074,21 +1074,21 @@ def chat_page() -> rx.Component:
         rx.vstack(
             api_key_notice(AppState.is_authenticated),
             error_banner(AppState.chat_error),
-            rx.badge(
-                rx.hstack(
-                    rx.icon("sparkles", size=12, color=rx.color("orange", 10)),
-                    rx.text("Grounded", weight="bold", color=rx.color("orange", 11)),
-                    rx.text("private multi-user RAG workspace", color=rx.color("gray", 11)),
-                    spacing="1",
-                    align="center",
-                ),
-                size="2",
-                variant="surface",
-                color_scheme="gray",
-                radius="full",
-                padding_x="12px",
-                padding_y="6px",
-            ),
+            # rx.badge(
+            #     rx.hstack(
+            #         rx.icon("sparkles", size=12, color=rx.color("orange", 10)),
+            #         rx.text("Grounded", weight="bold", color=rx.color("orange", 11)),
+            #         rx.text("private multi-user RAG workspace", color=rx.color("gray", 11)),
+            #         spacing="1",
+            #         align="center",
+            #     ),
+            #     size="2",
+            #     variant="surface",
+            #     color_scheme="gray",
+            #     radius="full",
+            #     padding_x="12px",
+            #     padding_y="6px",
+            # ),
             rx.box(brand_mark(52), padding_top="4px"),
             rx.heading(
                 "Let’s start a smart conversation",
