@@ -5,10 +5,14 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 import json
+import math
 import os
 from pathlib import Path
 import re
+import tempfile
+import time
 from urllib.parse import parse_qs, urlparse
+from uuid import uuid4
 
 import reflex as rx
 
@@ -23,8 +27,21 @@ from rag_studio.api_client import (
 
 YOUTUBE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 _FRONTEND_ROOT = Path(__file__).resolve().parents[1]
-_MAX_FRONTEND_UPLOAD_BYTES = 100 * 1024 * 1024  # Match backend default MAX_UPLOAD_BYTES (100 MiB)
+_MAX_FRONTEND_UPLOAD_BYTES = 10 * 1024 * 1024  # Matches Cloudinary Free-tier cap (10 MiB); synced from /v1/documents/limits
+_MAX_FRONTEND_RAW_SPLIT_BYTES = 50 * 1024 * 1024  # Hard cap for user-confirmed split / RAG-only uploads (50 MiB)
+_PENDING_OVERSIZE_DIR = Path(tempfile.gettempdir()) / "rag_studio_pending_uploads"
+_PENDING_OVERSIZE_UPLOADS: dict[str, dict] = {}
+_PENDING_TTL_SEC = 600
 _REFRESH_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def _cleanup_stale_pending_uploads() -> None:
+    now = time.monotonic()
+    stale_keys = [k for k, v in _PENDING_OVERSIZE_UPLOADS.items() if now - v.get("created_at", 0) > _PENDING_TTL_SEC]
+    for key in stale_keys:
+        entry = _PENDING_OVERSIZE_UPLOADS.pop(key, None)
+        if entry and entry.get("path"):
+            Path(entry["path"]).unlink(missing_ok=True)
 
 
 def _get_refresh_lock(token_key: str) -> asyncio.Lock:
@@ -122,12 +139,24 @@ def _stage_to_step(stage: str, state: str) -> int:
 
 
 @dataclass
+class PreviewPartItem:
+    part: int = 1
+    page_start: int = 1
+    page_end: int = 1
+    label: str = ""
+    url: str = ""
+    size_mb: str = ""
+
+
+@dataclass
 class DocumentItem:
     id: str = ""
     name: str = ""
     source_type: str = "file"
     state: str = "pending"
     cloud_public_id: str = ""
+    storage_mode: str = "single"
+    part_count: int = 0
     chunk_count: int = 0
     retrieval_enabled: bool = True
     deleted_at: str = ""
@@ -224,12 +253,15 @@ def _doc_from_dict(row: dict) -> DocumentItem:
     options = row.get("options") or {}
     if not isinstance(options, dict):
         options = {}
+    parts = row.get("storage_parts") or []
     return DocumentItem(
         id=str(row.get("id", "")),
         name=str(row.get("name", "Untitled")),
         source_type=str(row.get("source_type", "file")),
         state=str(row.get("state", "pending")),
         cloud_public_id=str(row.get("cloud_public_id") or ""),
+        storage_mode=str(row.get("storage_mode") or "single"),
+        part_count=len(parts) if isinstance(parts, list) else 0,
         chunk_count=int(row.get("chunk_count") or 0),
         retrieval_enabled=bool(row.get("retrieval_enabled", True)),
         deleted_at=_fmt_timestamp(row.get("deleted_at")) if row.get("deleted_at") else "",
@@ -498,6 +530,8 @@ class AppState(rx.State):
     preview_url: str = ""
     preview_embed_url: str = ""
     preview_kind: str = ""
+    preview_parts: list[PreviewPartItem] = []
+    preview_active_part: int = 1
     preview_loading: bool = False
     preview_error: str = ""
 
@@ -521,6 +555,19 @@ class AppState(rx.State):
     upload_advanced_open: bool = False
     uploading: bool = False
     upload_error: str = ""
+    upload_max_bytes: int = _MAX_FRONTEND_UPLOAD_BYTES
+    upload_max_raw_split_bytes: int = _MAX_FRONTEND_RAW_SPLIT_BYTES
+    upload_storage_backend: str = "cloudinary"
+
+    oversize_dialog_open: bool = False
+    oversize_token: str = ""
+    oversize_filename: str = ""
+    oversize_size_mb: str = ""
+    oversize_is_pdf: bool = False
+    oversize_est_parts: int = 2
+    oversize_process_images: bool = False
+    oversize_chunk_size: int = 1000
+    oversize_chunk_overlap: int = 200
 
     doc_tech_details_open: bool = False
 
@@ -630,6 +677,8 @@ class AppState(rx.State):
         self.transcript_chunks = []
         self.preview_url = ""
         self.preview_embed_url = ""
+        self.preview_parts = []
+        self.preview_active_part = 1
         self.editing_message_id = ""
         self.editing_content = ""
         self.inspected_citation = SourceCitation()
@@ -1502,6 +1551,16 @@ class AppState(rx.State):
     # ------------------------------------------------------------------
     # Upload & YouTube
     # ------------------------------------------------------------------
+    @rx.var
+    def upload_limit_label(self) -> str:
+        mb = max(1.0, self.upload_max_bytes / (1024 * 1024))
+        return f"{int(mb)} MB" if abs(mb - round(mb)) < 0.05 else f"{mb:.1f} MB"
+
+    @rx.var
+    def upload_raw_limit_label(self) -> str:
+        mb = max(1.0, self.upload_max_raw_split_bytes / (1024 * 1024))
+        return f"{int(mb)} MB" if abs(mb - round(mb)) < 0.05 else f"{mb:.1f} MB"
+
     @rx.event
     async def on_upload_page_load(self):
         self.close_mobile_nav()
@@ -1510,10 +1569,21 @@ class AppState(rx.State):
             yield rx.redirect("/login")
             return
         self.upload_error = ""
+        self.oversize_dialog_open = False
+        self.oversize_token = ""
         self._sync_prefs_from_storage()
         self.upload_process_images = self.default_process_images
         self.upload_chunk_size = self.default_chunk_size
         self.upload_chunk_overlap = self.default_chunk_overlap
+        lim_res = await self._call_authed(lambda c: c.document_limits())
+        if lim_res.ok and isinstance(lim_res.data, dict):
+            max_b = int(lim_res.data.get("max_upload_bytes") or _MAX_FRONTEND_UPLOAD_BYTES)
+            if max_b > 0:
+                self.upload_max_bytes = max_b
+            raw_b = int(lim_res.data.get("max_raw_split_bytes") or _MAX_FRONTEND_RAW_SPLIT_BYTES)
+            if raw_b >= max_b:
+                self.upload_max_raw_split_bytes = raw_b
+            self.upload_storage_backend = str(lim_res.data.get("storage_backend") or "cloudinary")
 
     @rx.event
     async def on_youtube_page_load(self):
@@ -1550,23 +1620,65 @@ class AppState(rx.State):
                 if suffix in IMAGE_FORMATS and not self.upload_process_images:
                     self.upload_error = "Standalone images require 'Process images & OCR' to be enabled."
                     return
-                if getattr(file, "size", None) and int(file.size) > _MAX_FRONTEND_UPLOAD_BYTES:
-                    self.upload_error = "File exceeds the 100 MiB upload limit."
+                limit_bytes = max(1, int(self.upload_max_bytes or _MAX_FRONTEND_UPLOAD_BYTES))
+                raw_limit_bytes = max(limit_bytes, int(self.upload_max_raw_split_bytes or _MAX_FRONTEND_RAW_SPLIT_BYTES))
+                raw_limit_label = self.upload_raw_limit_label
+                file_size = getattr(file, "size", None)
+                if file_size is not None and int(file_size) > raw_limit_bytes:
+                    actual_mb = int(file_size) / (1024 * 1024)
+                    self.upload_error = (
+                        f"'{filename}' is {actual_mb:.1f} MB, which exceeds the maximum allowed size ({raw_limit_label}). "
+                        "Upload was stopped and no further steps were started — please compress or split the file first."
+                    )
+                    yield rx.clear_selected_files("doc_upload")
                     return
-                data = await file.read()
-                if len(data) > _MAX_FRONTEND_UPLOAD_BYTES:
-                    self.upload_error = "File exceeds the 100 MiB upload limit."
+                data = await file.read(raw_limit_bytes + 1)
+                if len(data) > raw_limit_bytes:
+                    self.upload_error = (
+                        f"'{filename}' exceeds the maximum allowed size ({raw_limit_label}). "
+                        "Upload was stopped and no further steps were started — please compress or split the file first."
+                    )
+                    yield rx.clear_selected_files("doc_upload")
                     return
                 ctype = file.content_type or "application/octet-stream"
+                # Hybrid A+B confirmation gate: pause instead of auto-uploading oversized files.
+                if len(data) > limit_bytes:
+                    _cleanup_stale_pending_uploads()
+                    _PENDING_OVERSIZE_DIR.mkdir(parents=True, exist_ok=True)
+                    token = uuid4().hex
+                    tmp_path = _PENDING_OVERSIZE_DIR / f"{token}{suffix}"
+                    tmp_path.write_bytes(data)
+                    _PENDING_OVERSIZE_UPLOADS[token] = {
+                        "path": str(tmp_path),
+                        "filename": filename,
+                        "content_type": ctype,
+                        "size": len(data),
+                        "owner": self.user_id or self.user_email,
+                        "created_at": time.monotonic(),
+                    }
+                    actual_mb = len(data) / (1024 * 1024)
+                    self.oversize_token = token
+                    self.oversize_filename = filename
+                    self.oversize_size_mb = f"{actual_mb:.1f}"
+                    self.oversize_is_pdf = suffix == ".pdf"
+                    self.oversize_est_parts = max(2, math.ceil(len(data) / (9 * 1024 * 1024)))
+                    self.oversize_process_images = bool(self.upload_process_images)
+                    self.oversize_chunk_size = int(self.upload_chunk_size)
+                    self.oversize_chunk_overlap = int(self.upload_chunk_overlap)
+                    self.oversize_dialog_open = True
+                    return
                 res = await self._call_authed(
                     lambda c: c.upload_document(
                         filename=filename, content=data, content_type=ctype,
                         process_images=self.upload_process_images,
                         chunk_size=self.upload_chunk_size, chunk_overlap=self.upload_chunk_overlap,
+                        oversize_mode="reject",
                     )
                 )
                 if not res.ok:
                     self.upload_error = res.error
+                    if res.status_code == 413:
+                        yield rx.clear_selected_files("doc_upload")
                     return
                 payload = res.data if isinstance(res.data, dict) else {}
                 last_job_id = str(payload.get("job_id", ""))
@@ -1582,6 +1694,82 @@ class AppState(rx.State):
         if last_job_id:
             yield rx.clear_selected_files("doc_upload")
             yield rx.toast.success("Upload accepted — tracking ingestion job", duration=2500)
+            yield rx.redirect(f"/documents/jobs/{last_job_id}")
+
+    @rx.event
+    def cancel_oversize_upload(self):
+        token = self.oversize_token
+        self.oversize_dialog_open = False
+        self.oversize_token = ""
+        if token:
+            entry = _PENDING_OVERSIZE_UPLOADS.pop(token, None)
+            if entry and entry.get("path"):
+                Path(entry["path"]).unlink(missing_ok=True)
+        self.upload_error = "Upload cancelled — no file was uploaded and no processing was started."
+        return rx.clear_selected_files("doc_upload")
+
+    @rx.event
+    async def confirm_oversize_upload(self, mode: str):
+        clean_mode = (mode or "").strip().lower()
+        if clean_mode not in {"split", "rag_only"}:
+            return
+        _cleanup_stale_pending_uploads()
+        token = self.oversize_token
+        entry = _PENDING_OVERSIZE_UPLOADS.pop(token, None) if token else None
+        self.oversize_dialog_open = False
+        self.oversize_token = ""
+        if not entry or entry.get("owner") != (self.user_id or self.user_email):
+            self.upload_error = "Pending upload expired. Please select the file again."
+            if entry and entry.get("path"):
+                Path(entry["path"]).unlink(missing_ok=True)
+            yield rx.clear_selected_files("doc_upload")
+            return
+        tmp_path = Path(entry["path"])
+        if not tmp_path.is_file():
+            self.upload_error = "Pending upload file is no longer available. Please select it again."
+            yield rx.clear_selected_files("doc_upload")
+            return
+        self.upload_error = ""
+        self.uploading = True
+        yield
+        last_job_id = ""
+        try:
+            data = tmp_path.read_bytes()
+            res = await self._call_authed(
+                lambda c: c.upload_document(
+                    filename=entry["filename"],
+                    content=data,
+                    content_type=entry["content_type"],
+                    process_images=self.oversize_process_images,
+                    chunk_size=self.oversize_chunk_size,
+                    chunk_overlap=self.oversize_chunk_overlap,
+                    oversize_mode=clean_mode,
+                )
+            )
+            if not res.ok:
+                self.upload_error = res.error
+                yield rx.clear_selected_files("doc_upload")
+                return
+            payload = res.data if isinstance(res.data, dict) else {}
+            last_job_id = str(payload.get("job_id", ""))
+            doc_id = str(payload.get("document_id", ""))
+            if last_job_id:
+                job_stub = JobItem(id=last_job_id, document_id=doc_id, state="queued", stage="queued", progress=0)
+                self.recent_jobs = [job_stub, *[j for j in self.recent_jobs if j.id != last_job_id]][:8]
+        except Exception as exc:
+            self.upload_error = f"Upload failed: {exc}"
+            return
+        finally:
+            tmp_path.unlink(missing_ok=True)
+            self.uploading = False
+        if last_job_id:
+            msg = (
+                "Accepted — splitting PDF into smaller parts & indexing"
+                if clean_mode == "split"
+                else "Accepted — indexing for Q&A (no cloud backup)"
+            )
+            yield rx.clear_selected_files("doc_upload")
+            yield rx.toast.success(msg, duration=3000)
             yield rx.redirect(f"/documents/jobs/{last_job_id}")
 
     @rx.event
@@ -1652,6 +1840,14 @@ class AppState(rx.State):
             ]
 
     @rx.event
+    def select_preview_part(self, part_num: int):
+        for p in self.preview_parts:
+            if p.part == part_num:
+                self.preview_active_part = part_num
+                self.preview_url = p.url
+                return
+
+    @rx.event
     async def load_document_preview(self, doc_id: str = ""):
         target = (doc_id or self.active_document.id or self._extract_route_document_id()).strip()
         if not target:
@@ -1661,6 +1857,8 @@ class AppState(rx.State):
         self.preview_url = ""
         self.preview_embed_url = ""
         self.preview_kind = ""
+        self.preview_parts = []
+        self.preview_active_part = 1
         yield
         res = await self._call_authed(lambda c: c.get_document_preview_url(target))
         self.preview_loading = False
@@ -1673,9 +1871,38 @@ class AppState(rx.State):
             kind = str(res.data.get("kind", ""))
             if kind == "local" and url.startswith("/"):
                 url = f"{self.backend_url.rstrip('/')}{url}"
+            if kind == "cloudinary_parts":
+                raw_parts = res.data.get("parts") or []
+                items: list[PreviewPartItem] = []
+                for p in raw_parts:
+                    if not isinstance(p, dict):
+                        continue
+                    p_num = int(p.get("part") or len(items) + 1)
+                    ps = int(p.get("page_start") or 1)
+                    pe = int(p.get("page_end") or ps)
+                    size_mb = f"{int(p.get('bytes') or 0) / (1024 * 1024):.1f} MB"
+                    items.append(
+                        PreviewPartItem(
+                            part=p_num,
+                            page_start=ps,
+                            page_end=pe,
+                            label=f"Part {p_num} (pp. {ps}–{pe})",
+                            url=str(p.get("url") or ""),
+                            size_mb=size_mb,
+                        )
+                    )
+                self.preview_parts = items
+                if items:
+                    self.preview_active_part = items[0].part
+                    self.preview_url = items[0].url
+                self.preview_kind = kind
+                return
             self.preview_url = url
             self.preview_embed_url = embed_url
             self.preview_kind = kind
+            if kind == "rag_only":
+                async for ev in self.load_document_transcript(target):
+                    yield ev
 
     @rx.event
     async def load_document_detail(self):

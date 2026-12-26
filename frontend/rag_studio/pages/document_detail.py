@@ -200,53 +200,113 @@ def _preview_panel() -> rx.Component:
                     rx.callout(AppState.preview_error, icon="triangle-alert", color_scheme="amber", size="1", width="100%"),
                 ),
                 rx.cond(
+                    AppState.preview_parts.length() > 1,
+                    rx.hstack(
+                        rx.text("Split PDF parts:", size="1", weight="medium", color=rx.color("gray", 10)),
+                        rx.foreach(
+                            AppState.preview_parts,
+                            lambda p: rx.button(
+                                p.label,
+                                size="1",
+                                variant=rx.cond(AppState.preview_active_part == p.part, "solid", "soft"),
+                                color_scheme=rx.cond(AppState.preview_active_part == p.part, "orange", "gray"),
+                                on_click=AppState.select_preview_part(p.part),
+                            ),
+                        ),
+                        spacing="2",
+                        align="center",
+                        wrap="wrap",
+                        width="100%",
+                    ),
+                ),
+                rx.cond(
                     AppState.preview_loading,
                     rx.center(rx.spinner(size="2"), padding_y="48px", width="100%"),
                     rx.cond(
-                        AppState.preview_url != "",
-                        rx.cond(
-                            AppState.preview_is_image,
-                            rx.center(
-                                rx.image(
-                                    src=AppState.preview_url,
-                                    max_height="520px",
-                                    border_radius="12px",
-                                    object_fit="contain",
-                                ),
+                        AppState.preview_kind == "rag_only",
+                        rx.vstack(
+                            rx.callout(
+                                "This oversized file was indexed for Q&A without storing the original in cloud storage. All extracted sections below are searchable in Chat.",
+                                icon="info",
+                                color_scheme="amber",
+                                variant="soft",
+                                size="1",
                                 width="100%",
-                                padding="12px",
-                                background=rx.color("gray", 2),
-                                border_radius="12px",
                             ),
                             rx.cond(
-                                AppState.preview_is_pdf,
-                                rx.box(
-                                    rx.el.iframe(
-                                        src=AppState.preview_url,
+                                AppState.transcript_loading,
+                                rx.center(rx.spinner(size="2"), padding_y="24px", width="100%"),
+                                rx.cond(
+                                    AppState.transcript_chunks.length() > 0,
+                                    rx.box(
+                                        rx.vstack(
+                                            rx.foreach(AppState.transcript_chunks, _transcript_chunk_card),
+                                            spacing="2",
+                                            width="100%",
+                                        ),
+                                        max_height="520px",
+                                        overflow_y="auto",
                                         width="100%",
-                                        height="600px",
-                                        style={"border": "none", "borderRadius": "12px"},
+                                        class_name="rag-scroll",
                                     ),
-                                    width="100%",
-                                    border=f"1px solid {rx.color('gray', 5)}",
-                                    border_radius="12px",
-                                    overflow="hidden",
-                                ),
-                                rx.callout(
-                                    "Your file is safely saved. Click 'Open / Download' above to view it.",
-                                    icon="circle-check",
-                                    color_scheme="green",
-                                    variant="soft",
-                                    width="100%",
+                                    rx.callout(
+                                        "Extracted sections will appear here once processing finishes.",
+                                        icon="info",
+                                        color_scheme="gray",
+                                        variant="soft",
+                                        width="100%",
+                                    ),
                                 ),
                             ),
-                        ),
-                        rx.callout(
-                            "Preview will be available once processing finishes.",
-                            icon="info",
-                            color_scheme="gray",
-                            variant="soft",
+                            spacing="3",
                             width="100%",
+                        ),
+                        rx.cond(
+                            AppState.preview_url != "",
+                            rx.cond(
+                                AppState.preview_is_image,
+                                rx.center(
+                                    rx.image(
+                                        src=AppState.preview_url,
+                                        max_height="520px",
+                                        border_radius="12px",
+                                        object_fit="contain",
+                                    ),
+                                    width="100%",
+                                    padding="12px",
+                                    background=rx.color("gray", 2),
+                                    border_radius="12px",
+                                ),
+                                rx.cond(
+                                    AppState.preview_is_pdf,
+                                    rx.box(
+                                        rx.el.iframe(
+                                            src=AppState.preview_url,
+                                            width="100%",
+                                            height="600px",
+                                            style={"border": "none", "borderRadius": "12px"},
+                                        ),
+                                        width="100%",
+                                        border=f"1px solid {rx.color('gray', 5)}",
+                                        border_radius="12px",
+                                        overflow="hidden",
+                                    ),
+                                    rx.callout(
+                                        "Your file is safely saved. Click 'Open / Download' above to view it.",
+                                        icon="circle-check",
+                                        color_scheme="green",
+                                        variant="soft",
+                                        width="100%",
+                                    ),
+                                ),
+                            ),
+                            rx.callout(
+                                "Preview will be available once processing finishes.",
+                                icon="info",
+                                color_scheme="gray",
+                                variant="soft",
+                                width="100%",
+                            ),
                         ),
                     ),
                 ),
@@ -464,6 +524,7 @@ def document_detail_page() -> rx.Component:
                                         align="center",
                                     ),
                                 ),
+                                _meta_row("Storage mode", rx.text(doc.storage_mode, size="2")),
                                 _meta_row("Cloud asset", rx.text(rx.cond(doc.cloud_public_id != "", doc.cloud_public_id, "—"), size="1", class_name="rag-code-mono")),
                                 _meta_row("Section length", rx.text(f"{doc.chunk_size} chars", size="2")),
                                 _meta_row("Section overlap", rx.text(f"{doc.chunk_overlap} chars", size="2")),

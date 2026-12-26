@@ -11,15 +11,25 @@ from db.pool import pool
 # Documents & Jobs (strictly scoped by owner_id)
 # ---------------------------------------------------------------------------
 
-def register_document(owner_id: UUID, name, source_type, source_ref, options, document_id=None):
+def register_document(
+    owner_id: UUID,
+    name,
+    source_type,
+    source_ref,
+    options,
+    document_id=None,
+    *,
+    storage_mode: str = "single",
+    storage_parts: list | None = None,
+):
     document_id = document_id or uuid4()
     job_id = uuid4()
     # The job row is the durable outbox: both records commit, or neither does.
     with pool().connection() as connection:
         connection.execute(
-            "INSERT INTO documents (id,owner_id,name,source_type,source_ref,options) "
-            "VALUES (%s,%s,%s,%s,%s,%s)",
-            (document_id, owner_id, name, source_type, source_ref, Jsonb(options)),
+            "INSERT INTO documents (id,owner_id,name,source_type,source_ref,options,storage_mode,storage_parts) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
+            (document_id, owner_id, name, source_type, source_ref, Jsonb(options), storage_mode, Jsonb(storage_parts or [])),
         )
         connection.execute(
             "INSERT INTO jobs (id,document_id) VALUES (%s,%s)", (job_id, document_id)
@@ -62,7 +72,7 @@ def list_documents(
         order = "ORDER BY created_at DESC"
     with pool().connection() as connection:
         return connection.execute(
-            "SELECT id,name,source_type,state,cloud_public_id,chunk_count,"
+            "SELECT id,name,source_type,state,cloud_public_id,storage_mode,storage_parts,chunk_count,"
             "retrieval_enabled,deleted_at,created_at "
             f"FROM documents {where} {order} LIMIT %s OFFSET %s",
             (owner_id, limit, offset),
@@ -83,7 +93,7 @@ def document_status(owner_id: UUID, document_id: UUID):
     with pool().connection() as connection:
         return connection.execute(
             "SELECT id,owner_id,name,source_type,source_ref,state,options,cloud_public_id,"
-            "chunk_count,retrieval_enabled,deleted_at,created_at "
+            "storage_mode,storage_parts,chunk_count,retrieval_enabled,deleted_at,created_at "
             "FROM documents WHERE id=%s AND owner_id=%s",
             (document_id, owner_id),
         ).fetchone()
@@ -105,7 +115,7 @@ def set_document_retrieval(owner_id: UUID, document_id: UUID, enabled: bool):
         return connection.execute(
             "UPDATE documents SET retrieval_enabled=%s "
             "WHERE id=%s AND owner_id=%s AND deleted_at IS NULL "
-            "RETURNING id,name,source_type,state,cloud_public_id,chunk_count,"
+            "RETURNING id,name,source_type,state,cloud_public_id,storage_mode,storage_parts,chunk_count,"
             "retrieval_enabled,deleted_at,created_at",
             (enabled, document_id, owner_id),
         ).fetchone()
@@ -137,7 +147,7 @@ def restore_document(owner_id: UUID, document_id: UUID):
             "UPDATE documents "
             "SET deleted_at=NULL, retrieval_enabled=(state='ready') "
             "WHERE id=%s AND owner_id=%s AND deleted_at IS NOT NULL "
-            "RETURNING id,name,source_type,state,cloud_public_id,chunk_count,"
+            "RETURNING id,name,source_type,state,cloud_public_id,storage_mode,storage_parts,chunk_count,"
             "retrieval_enabled,deleted_at,created_at",
             (document_id, owner_id),
         ).fetchone()
@@ -147,7 +157,7 @@ def permanently_delete_document(owner_id: UUID, document_id: UUID, *, require_tr
     """Hard-delete a document plus ALL chunks (embeddings) and jobs atomically."""
     with pool().connection() as connection:
         doc = connection.execute(
-            "SELECT id, source_type, source_ref, cloud_public_id, deleted_at "
+            "SELECT id, source_type, source_ref, cloud_public_id, storage_mode, storage_parts, deleted_at "
             "FROM documents WHERE id=%s AND owner_id=%s FOR UPDATE",
             (document_id, owner_id),
         ).fetchone()

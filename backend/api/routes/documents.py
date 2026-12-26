@@ -46,6 +46,7 @@ def upload_document(
     process_images: Annotated[bool, Form()] = False,
     chunk_size: Annotated[int, Form(ge=200, le=2000)] = 1000,
     chunk_overlap: Annotated[int, Form(ge=0, le=500)] = 200,
+    oversize_mode: Annotated[str, Form()] = "reject",
 ):
     from rag_pipeline.DataLoading import IMAGE_FORMATS, SUPPORTED_FORMATS
 
@@ -55,6 +56,11 @@ def upload_document(
         raise HTTPException(415, "Unsupported file extension")
     if suffix in IMAGE_FORMATS and not process_images:
         raise HTTPException(422, "Standalone images require process_images=true")
+    clean_mode = (oversize_mode or "reject").strip().lower()
+    if clean_mode not in {"reject", "split", "rag_only"}:
+        raise HTTPException(422, "oversize_mode must be 'reject', 'split', or 'rag_only'")
+    if clean_mode == "split" and suffix != ".pdf":
+        raise HTTPException(422, "Automatic splitting is only supported for PDF files. Choose 'rag_only' instead.")
     try:
         options = IngestionOptions(
             process_images=process_images,
@@ -65,11 +71,41 @@ def upload_document(
         raise HTTPException(422, "chunk_overlap must be smaller than chunk_size") from None
 
     document_id = uuid4()
+    settings = get_settings()
+    base_limit = settings.max_upload_bytes
+    effective_limit = base_limit if clean_mode == "reject" else settings.max_raw_split_bytes
+    storage_mode = "single" if clean_mode == "reject" else clean_mode
+
+    if file.size is not None and file.size > effective_limit:
+        actual_mb = file.size / (1024 * 1024)
+        limit_mb = effective_limit / (1024 * 1024)
+        limit_label = f"{int(limit_mb)}" if abs(limit_mb - round(limit_mb)) < 0.05 else f"{limit_mb:.1f}"
+        reason = " (cloud storage limit)" if (clean_mode == "reject" and settings.storage_backend == "cloudinary") else " (maximum allowed file size)"
+        file.file.close()
+        raise HTTPException(
+            413,
+            f"'{name}' is {actual_mb:.1f} MB, which exceeds the {limit_label} MB upload limit{reason}. "
+            "Upload was stopped and no processing was started.",
+        )
+
+    # Normal small files stay 'single' even if client passed an oversize_mode flag.
+    if file.size is not None and file.size <= base_limit:
+        storage_mode = "single"
+
     path: Path | None = None
     try:
-        path = stage_upload(file.file, name, document_id)
+        reason_hint = " (cloud storage limit)" if (clean_mode == "reject" and settings.storage_backend == "cloudinary") else " (maximum allowed file size)"
+        path = stage_upload(file.file, name, document_id, max_bytes=effective_limit, reason_hint=reason_hint)
+        if path.stat().st_size <= base_limit:
+            storage_mode = "single"
         return repository.register_document(
-            user.user_id, name, "file", str(path), options.model_dump(), document_id
+            user.user_id,
+            name,
+            "file",
+            str(path),
+            options.model_dump(),
+            document_id,
+            storage_mode=storage_mode,
         )
     except UploadTooLarge as exc:
         raise HTTPException(413, str(exc)) from exc
@@ -120,6 +156,18 @@ def get_document_summary(user: CurrentUser):
     return repository.get_document_counts(user.user_id)
 
 
+@router.get("/limits", dependencies=protected)
+def get_document_limits():
+    settings = get_settings()
+    return {
+        "max_upload_bytes": settings.max_upload_bytes,
+        "max_upload_mb": round(settings.max_upload_bytes / (1024 * 1024), 1),
+        "max_raw_split_bytes": settings.max_raw_split_bytes,
+        "max_raw_split_mb": round(settings.max_raw_split_bytes / (1024 * 1024), 1),
+        "storage_backend": settings.storage_backend,
+    }
+
+
 @router.get("/{document_id}", dependencies=protected)
 def get_document(user: CurrentUser, document_id: UUID):
     document = repository.document_status(user.user_id, document_id)
@@ -143,6 +191,48 @@ def get_document_preview_url(user: CurrentUser, document_id: UUID):
             "name": document["name"],
             "cloud_public_id": None,
         }
+    storage_mode = document.get("storage_mode") or "single"
+    storage_parts = document.get("storage_parts") or []
+    if storage_mode == "rag_only":
+        return {
+            "kind": "rag_only",
+            "storage_mode": "rag_only",
+            "url": "",
+            "parts": [],
+            "name": document["name"],
+            "cloud_public_id": None,
+        }
+    if storage_mode == "split" and storage_parts and get_settings().storage_backend == "cloudinary":
+        signed_parts = []
+        try:
+            for part in sorted(storage_parts, key=lambda p: int(p.get("part") or 0)):
+                pid = part.get("cloud_public_id")
+                if not pid:
+                    continue
+                signed = generate_signed_preview_url(pid, expires_in_sec=900)
+                signed_parts.append({
+                    "part": int(part.get("part") or len(signed_parts) + 1),
+                    "page_start": int(part.get("page_start") or 1),
+                    "page_end": int(part.get("page_end") or 1),
+                    "bytes": int(part.get("bytes") or 0),
+                    "url": signed["url"],
+                    "expires_at": signed["expires_at"],
+                    "cloud_public_id": pid,
+                })
+        except Exception:
+            logger.exception("Could not sign split Cloudinary preview URLs for %s", document_id)
+            raise HTTPException(502, "Could not generate preview URLs for document parts") from None
+        if signed_parts:
+            return {
+                "kind": "cloudinary_parts",
+                "storage_mode": "split",
+                "url": signed_parts[0]["url"],
+                "expires_at": signed_parts[0]["expires_at"],
+                "parts": signed_parts,
+                "name": document["name"],
+                "cloud_public_id": signed_parts[0]["cloud_public_id"],
+            }
+
     public_id = document.get("cloud_public_id")
     if public_id and get_settings().storage_backend == "cloudinary":
         try:
@@ -152,6 +242,7 @@ def get_document_preview_url(user: CurrentUser, document_id: UUID):
             raise HTTPException(502, "Could not generate Cloudinary preview URL") from None
         return {
             "kind": "cloudinary",
+            "storage_mode": "single",
             "url": signed["url"],
             "expires_at": signed["expires_at"],
             "cloud_public_id": public_id,
@@ -260,7 +351,11 @@ def purge_document(user: CurrentUser, document_id: UUID, force: Annotated[bool, 
         raise HTTPException(409, "Move the document to trash first, or pass ?force=true")
     storage_cleanup = {"cloud_deleted": False, "local_deleted": False}
     if result["source_type"] == "file":
-        storage_cleanup = delete_original(result.get("cloud_public_id"), result.get("source_ref"))
+        storage_cleanup = delete_original(
+            result.get("cloud_public_id"),
+            result.get("source_ref"),
+            storage_parts=result.get("storage_parts"),
+        )
     return {
         "status": "deleted",
         "document_id": document_id,

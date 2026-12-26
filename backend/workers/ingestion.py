@@ -12,7 +12,7 @@ from psycopg.types.json import Jsonb
 from core.config import get_settings
 from db.pool import pool
 from services.models import embeddings
-from services.storage import restore_original_to_local, store_original
+from services.storage import delete_original, restore_original_to_local, store_original
 from workers.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
@@ -70,15 +70,42 @@ def ingest(job_id):
             run_ingestion(job, document)
         except Exception as exc:
             logger.exception("Ingestion failed for job %s", job_id)
-            with pool().connection() as connection:
-                state = "failed" if job["attempts"] >= 3 else "queued"
-                connection.execute(
-                    "UPDATE jobs SET state=%s,error=%s,available_at=now()+interval '30 seconds',"
-                    "dispatched_at=NULL,updated_at=now() WHERE id=%s AND attempts=%s AND state='running'",
-                    (state, f"{type(exc).__name__}: ingestion failed; see worker logs", job_id, job["attempts"]),
-                )
-                if state == "failed":
-                    connection.execute("UPDATE documents SET state='failed' WHERE id=%s", (document["id"],))
+            exc_name = type(exc).__name__
+            exc_msg = str(exc)
+            low_msg = exc_msg.lower()
+            is_permanent_upload_err = exc_name == "BadRequest" and "cloudinary" in type(exc).__module__.lower()
+            if is_permanent_upload_err or "file size too large" in low_msg:
+                if "file size too large" in low_msg:
+                    limit_mb = get_settings().max_upload_bytes / (1024 * 1024)
+                    limit_label = f"{int(limit_mb)}" if abs(limit_mb - round(limit_mb)) < 0.05 else f"{limit_mb:.1f}"
+                    friendly_error = (
+                        f"File is too large for cloud storage (max {limit_label} MB on the current plan). "
+                        "Processing stopped — please upload a smaller file."
+                    )
+                else:
+                    friendly_error = (
+                        "Cloud storage rejected this file. Processing stopped — please check the file and try again."
+                    )
+                if document and document.get("source_type") == "file" and document.get("source_ref"):
+                    Path(document["source_ref"]).unlink(missing_ok=True)
+                with pool().connection() as connection:
+                    connection.execute(
+                        "UPDATE jobs SET state='failed',error=%s,dispatched_at=NULL,updated_at=now() "
+                        "WHERE id=%s AND attempts=%s AND state='running'",
+                        (friendly_error, job_id, job["attempts"]),
+                    )
+                    if document:
+                        connection.execute("UPDATE documents SET state='failed' WHERE id=%s", (document["id"],))
+            else:
+                with pool().connection() as connection:
+                    state = "failed" if job["attempts"] >= 3 else "queued"
+                    connection.execute(
+                        "UPDATE jobs SET state=%s,error=%s,available_at=now()+interval '30 seconds',"
+                        "dispatched_at=NULL,updated_at=now() WHERE id=%s AND attempts=%s AND state='running'",
+                        (state, f"{exc_name}: ingestion failed; see worker logs", job_id, job["attempts"]),
+                    )
+                    if state == "failed" and document:
+                        connection.execute("UPDATE documents SET state='failed' WHERE id=%s", (document["id"],))
         finally:
             stop.set()
             monitor.join(timeout=15)
@@ -107,30 +134,152 @@ def run_ingestion(job, document):
 
     report("storing", 5)
     local_staged_to_cleanup: Path | None = None
+    temp_part_paths: list[Path] = []
+    settings = get_settings()
+    storage_mode = document.get("storage_mode") or "single"
+    existing_parts = list(document.get("storage_parts") or [])
+
     if document["source_type"] == "file":
         path = Path(document["source_ref"])
-        if not document["cloud_public_id"]:
-            public_id = store_original(path, document["id"], owner_id=document.get("owner_id"))
-            with pool().connection() as connection:
-                connection.execute(
-                    "UPDATE documents SET cloud_public_id=%s WHERE id=%s",
-                    (public_id, document["id"]),
-                )
-            if public_id and get_settings().storage_backend == "cloudinary":
+
+        if storage_mode == "rag_only":
+            # User explicitly chose Q&A indexing without storing the oversized original in Cloudinary.
+            report("parsing", 10)
+            try:
+                docs = load_local_file(path, process_images=options["process_images"])
+            finally:
+                path.unlink(missing_ok=True)
+
+        elif storage_mode == "split" and settings.storage_backend == "cloudinary":
+            from services.pdf_split import DEFAULT_PART_TARGET_BYTES, UnsplittablePdfError, split_pdf_by_size
+
+            parts_meta: list[dict] = []
+            try:
+                if existing_parts:
+                    # Retry path: re-download saved parts from Cloudinary if absent locally.
+                    for p in sorted(existing_parts, key=lambda x: int(x.get("part") or 0)):
+                        part_num = int(p["part"])
+                        part_path = path.parent / f"{document['id']}_p{part_num}.pdf"
+                        if not part_path.is_file() and p.get("cloud_public_id"):
+                            restore_original_to_local(p["cloud_public_id"], part_path)
+                        temp_part_paths.append(part_path)
+                        parts_meta.append({**p, "path": part_path})
+                else:
+                    # First run: split oversized PDF on page boundaries into <= 9 MiB parts.
+                    target_bytes = min(DEFAULT_PART_TARGET_BYTES, max(1024 * 1024, settings.max_upload_bytes - 512 * 1024))
+                    try:
+                        raw_parts = split_pdf_by_size(
+                            path,
+                            path.parent,
+                            document["id"],
+                            max_part_bytes=target_bytes,
+                            single_page_limit_bytes=min(int(9.5 * 1024 * 1024), settings.max_upload_bytes - 256 * 1024),
+                        )
+                    except UnsplittablePdfError as exc:
+                        # Automatic Option B fallback when a single page > 9.5 MiB or PDF is encrypted.
+                        logger.warning(
+                            "Could not split PDF %s (%s); falling back to rag_only indexing",
+                            document["id"],
+                            exc,
+                        )
+                        with pool().connection() as connection:
+                            connection.execute(
+                                "UPDATE documents SET storage_mode='rag_only', storage_parts='[]'::jsonb, "
+                                "cloud_public_id=NULL WHERE id=%s",
+                                (document["id"],),
+                            )
+                        report("parsing", 10)
+                        try:
+                            docs = load_local_file(path, process_images=options["process_images"])
+                        finally:
+                            path.unlink(missing_ok=True)
+                    else:
+                        temp_part_paths.extend(p["path"] for p in raw_parts)
+                        uploaded_parts: list[dict] = []
+                        try:
+                            for p in raw_parts:
+                                part_num = int(p["part"])
+                                pid = store_original(
+                                    p["path"],
+                                    document["id"],
+                                    owner_id=document.get("owner_id"),
+                                    public_id_suffix=f"_p{part_num}",
+                                )
+                                uploaded_parts.append({
+                                    "part": part_num,
+                                    "cloud_public_id": pid,
+                                    "page_start": int(p["page_start"]),
+                                    "page_end": int(p["page_end"]),
+                                    "bytes": int(p["bytes"]),
+                                })
+                        except Exception:
+                            # Roll back any parts uploaded before the failure so zero orphans stay in Cloudinary.
+                            if uploaded_parts:
+                                delete_original(None, None, storage_parts=uploaded_parts)
+                            raise
+
+                        with pool().connection() as connection:
+                            connection.execute(
+                                "UPDATE documents SET storage_mode='split', storage_parts=%s, cloud_public_id=%s "
+                                "WHERE id=%s",
+                                (
+                                    Jsonb(uploaded_parts),
+                                    uploaded_parts[0]["cloud_public_id"] if uploaded_parts else None,
+                                    document["id"],
+                                ),
+                            )
+                        # Remove original oversized temp file right after parts are safely stored in Cloudinary.
+                        path.unlink(missing_ok=True)
+                        parts_meta = [
+                            {**meta, "path": raw["path"]}
+                            for meta, raw in zip(uploaded_parts, raw_parts, strict=True)
+                        ]
+
+                if parts_meta:
+                    report("parsing", 10)
+                    docs = []
+                    total_parts = len(parts_meta)
+                    for idx, part in enumerate(parts_meta):
+                        part_docs = load_local_file(part["path"], process_images=options["process_images"])
+                        p_start = int(part.get("page_start") or 1)
+                        p_end = int(part.get("page_end") or p_start)
+                        for d in part_docs:
+                            d.metadata["part"] = int(part["part"])
+                            d.metadata["page_range"] = f"{p_start}-{p_end}"
+                            if d.metadata.get("page") is not None:
+                                try:
+                                    d.metadata["page"] = p_start - 1 + int(d.metadata["page"])
+                                except (TypeError, ValueError):
+                                    pass
+                        docs.extend(part_docs)
+                        report("parsing", 10 + int(22 * (idx + 1) / max(1, total_parts)))
+            finally:
+                for tp in temp_part_paths:
+                    tp.unlink(missing_ok=True)
+
+        else:
+            if not document["cloud_public_id"]:
+                public_id = store_original(path, document["id"], owner_id=document.get("owner_id"))
+                with pool().connection() as connection:
+                    connection.execute(
+                        "UPDATE documents SET cloud_public_id=%s WHERE id=%s",
+                        (public_id, document["id"]),
+                    )
+                if public_id and settings.storage_backend == "cloudinary":
+                    local_staged_to_cleanup = path
+            elif not path.is_file():
+                # Resume directly from Cloudinary without asking the user to re-upload.
+                logger.info("Restoring original %s from Cloudinary for job %s", document["cloud_public_id"], job_id)
+                restore_original_to_local(document["cloud_public_id"], path)
                 local_staged_to_cleanup = path
-        elif not path.is_file():
-            # Resume directly from Cloudinary without asking the user to re-upload.
-            logger.info("Restoring original %s from Cloudinary for job %s", document["cloud_public_id"], job_id)
-            restore_original_to_local(document["cloud_public_id"], path)
-            local_staged_to_cleanup = path
-        elif get_settings().storage_backend == "cloudinary":
-            local_staged_to_cleanup = path
-        report("parsing", 10)
-        try:
-            docs = load_local_file(path, process_images=options["process_images"])
-        finally:
-            if local_staged_to_cleanup is not None:
-                local_staged_to_cleanup.unlink(missing_ok=True)
+            elif settings.storage_backend == "cloudinary":
+                local_staged_to_cleanup = path
+            report("parsing", 10)
+            try:
+                docs = load_local_file(path, process_images=options["process_images"])
+            finally:
+                if local_staged_to_cleanup is not None:
+                    local_staged_to_cleanup.unlink(missing_ok=True)
     else:
         report("transcript", 10)
         docs = load_transcript_documents(document["source_ref"])

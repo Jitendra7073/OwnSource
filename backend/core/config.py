@@ -86,6 +86,7 @@ class Settings:
     storage_dir: Path
     storage_backend: str
     max_upload_bytes: int
+    max_raw_split_bytes: int
     db_pool_min_size: int
     db_pool_max_size: int
     retrieve_concurrency: int
@@ -127,7 +128,11 @@ class Settings:
             widget_config_cache_ttl_sec=max(0, int(os.getenv("WIDGET_CONFIG_CACHE_TTL_SEC", "30"))),
             storage_dir=Path(os.getenv("RAG_STORAGE_DIR", "runtime/uploads")).resolve(),
             storage_backend=os.getenv("STORAGE_BACKEND", "cloudinary"),
-            max_upload_bytes=int(os.getenv("MAX_UPLOAD_BYTES", "104857600")),
+            max_upload_bytes=int(os.getenv("MAX_UPLOAD_BYTES", "10485760")),
+            max_raw_split_bytes=max(
+                int(os.getenv("MAX_UPLOAD_BYTES", "10485760")),
+                int(os.getenv("MAX_RAW_SPLIT_BYTES", "52428800")),
+            ),
             db_pool_min_size=int(os.getenv("DB_POOL_MIN_SIZE", "1")),
             db_pool_max_size=int(os.getenv("DB_POOL_MAX_SIZE", "6")),
             retrieve_concurrency=int(os.getenv("RETRIEVE_CONCURRENCY", "4")),

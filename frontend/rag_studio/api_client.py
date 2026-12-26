@@ -258,6 +258,9 @@ class RagBackendClient:
     async def document_summary(self) -> ApiResult:
         return await self._request("GET", "/v1/documents/summary", timeout=15.0)
 
+    async def document_limits(self) -> ApiResult:
+        return await self._request("GET", "/v1/documents/limits", timeout=10.0)
+
     async def get_document(self, document_id: str) -> ApiResult:
         return await self._request("GET", f"/v1/documents/{document_id}", timeout=15.0)
 
@@ -298,6 +301,7 @@ class RagBackendClient:
         process_images: bool,
         chunk_size: int,
         chunk_overlap: int,
+        oversize_mode: str = "reject",
     ) -> ApiResult:
         return await self._request(
             "POST",
@@ -307,6 +311,7 @@ class RagBackendClient:
                 "process_images": str(process_images).lower(),
                 "chunk_size": str(chunk_size),
                 "chunk_overlap": str(chunk_overlap),
+                "oversize_mode": oversize_mode,
             },
             timeout=180.0,
         )

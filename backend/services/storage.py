@@ -1,19 +1,28 @@
 """Bounded local staging plus authenticated Cloudinary storage (upload, sign, download, delete)."""
 
+import logging
 from pathlib import Path
 import time
 import urllib.request
 
 from core.config import get_settings
 
+logger = logging.getLogger(__name__)
+
 
 class UploadTooLarge(ValueError):
     pass
 
 
-def stage_upload(stream, filename, document_id):
+def _format_mb(num_bytes: int) -> str:
+    mb = num_bytes / (1024 * 1024)
+    return f"{int(mb)}" if abs(mb - round(mb)) < 0.05 else f"{mb:.1f}"
+
+
+def stage_upload(stream, filename, document_id, *, max_bytes: int | None = None, reason_hint: str = ""):
     settings = get_settings()
     settings.storage_dir.mkdir(parents=True, exist_ok=True)
+    effective_limit = int(max_bytes) if max_bytes is not None else settings.max_upload_bytes
     # Client filenames never determine directories or storage identifiers.
     path = settings.storage_dir / f"{document_id}{Path(filename).suffix.lower()}"
     temporary = path.with_suffix(path.suffix + ".part")
@@ -22,8 +31,13 @@ def stage_upload(stream, filename, document_id):
         with temporary.open("xb") as output:
             while block := stream.read(1024 * 1024):
                 size += len(block)
-                if size > settings.max_upload_bytes:
-                    raise UploadTooLarge("Upload exceeds MAX_UPLOAD_BYTES")
+                if size > effective_limit:
+                    limit_mb = _format_mb(effective_limit)
+                    reason = reason_hint or (" (cloud storage limit)" if settings.storage_backend == "cloudinary" and max_bytes is None else "")
+                    raise UploadTooLarge(
+                        f"File is too large. Maximum allowed upload size is {limit_mb} MB{reason}. "
+                        "Upload was stopped and no processing was started."
+                    )
                 output.write(block)
         if not size:
             raise ValueError("File is empty")
@@ -34,7 +48,7 @@ def stage_upload(stream, filename, document_id):
         raise
 
 
-def store_original(path, document_id, owner_id=None):
+def store_original(path, document_id, owner_id=None, *, public_id_suffix: str = ""):
     import cloudinary.uploader
 
     backend = get_settings().storage_backend
@@ -43,11 +57,12 @@ def store_original(path, document_id, owner_id=None):
     if backend != "cloudinary":
         raise ValueError("STORAGE_BACKEND must be cloudinary or local")
     folder = f"rag/{owner_id}" if owner_id else "rag"
+    stem = f"{document_id}{public_id_suffix}" if public_id_suffix else f"{document_id}"
     result = cloudinary.uploader.upload_large(
         str(path),
         resource_type="raw",
         type="authenticated",
-        public_id=f"{folder}/{document_id}{Path(path).suffix}",
+        public_id=f"{folder}/{stem}{Path(path).suffix}",
         overwrite=True,
         timeout=120,
     )
@@ -85,23 +100,50 @@ def restore_original_to_local(public_id: str, destination: Path) -> Path:
         raise
 
 
-def delete_original(public_id: str | None, local_path: str | None) -> dict:
-    """Best-effort cleanup of Cloudinary asset and local staged file during permanent purge."""
-    cloud_deleted = False
-    local_deleted = False
-    if public_id and get_settings().storage_backend == "cloudinary":
-        import cloudinary.uploader
+def _destroy_cloudinary_asset(public_id: str) -> bool:
+    import cloudinary.uploader
 
-        try:
-            res = cloudinary.uploader.destroy(
-                public_id,
-                resource_type="raw",
-                type="authenticated",
-                invalidate=True,
-            )
-            cloud_deleted = res.get("result") in {"ok", "not found"}
-        except Exception:
-            cloud_deleted = False
+    try:
+        res = cloudinary.uploader.destroy(
+            public_id,
+            resource_type="raw",
+            type="authenticated",
+            invalidate=True,
+        )
+        ok = res.get("result") in {"ok", "not found"}
+        if not ok:
+            logger.warning("Cloudinary destroy returned unexpected result for %s: %s", public_id, res)
+        return ok
+    except Exception:
+        logger.exception("Failed to delete Cloudinary asset %s", public_id)
+        return False
+
+
+def delete_original(
+    public_id: str | None,
+    local_path: str | None,
+    *,
+    storage_parts: list[dict] | None = None,
+) -> dict:
+    """Best-effort cleanup of Cloudinary asset(s) and local staged file during permanent purge."""
+    cloud_ids: list[str] = []
+    if public_id:
+        cloud_ids.append(str(public_id))
+    for part in storage_parts or []:
+        if isinstance(part, dict) and part.get("cloud_public_id"):
+            pid = str(part["cloud_public_id"])
+            if pid not in cloud_ids:
+                cloud_ids.append(pid)
+
+    cloud_deleted_count = 0
+    cloud_deleted = False
+    if cloud_ids and get_settings().storage_backend == "cloudinary":
+        for cid in cloud_ids:
+            if _destroy_cloudinary_asset(cid):
+                cloud_deleted_count += 1
+        cloud_deleted = cloud_deleted_count == len(cloud_ids)
+
+    local_deleted = False
     if local_path:
         try:
             path = Path(local_path)
@@ -109,5 +151,11 @@ def delete_original(public_id: str | None, local_path: str | None) -> dict:
                 path.unlink()
                 local_deleted = True
         except Exception:
+            logger.exception("Failed to remove local staged file %s", local_path)
             local_deleted = False
-    return {"cloud_deleted": cloud_deleted, "local_deleted": local_deleted}
+    return {
+        "cloud_deleted": cloud_deleted,
+        "cloud_deleted_count": cloud_deleted_count,
+        "cloud_total_count": len(cloud_ids),
+        "local_deleted": local_deleted,
+    }
