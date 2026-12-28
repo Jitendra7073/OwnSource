@@ -4,11 +4,17 @@ from contextlib import contextmanager
 from threading import BoundedSemaphore
 from typing import Annotated
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from core.auth import AuthenticatedUser, verify_supabase_token
 from core.config import get_settings
+from core.session_store import (
+    CSRF_COOKIE_NAME,
+    CSRF_HEADER_NAME,
+    SESSION_COOKIE_NAME,
+    verify_csrf_token,
+)
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -40,20 +46,40 @@ def _get_widget_answer_slots() -> BoundedSemaphore:
     return _widget_answer_slots
 
 
+_STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+def _extract_token_and_check_csrf(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None,
+) -> str:
+    if credentials and credentials.scheme.lower() == "bearer":
+        return credentials.credentials
+    cookie_token = (request.cookies.get(SESSION_COOKIE_NAME) or "").strip()
+    if cookie_token:
+        # F11: Enforce double-submit CSRF token on state-changing cookie-authenticated requests.
+        if request.method.upper() in _STATE_CHANGING_METHODS:
+            csrf_cookie = request.cookies.get(CSRF_COOKIE_NAME)
+            csrf_header = request.headers.get(CSRF_HEADER_NAME)
+            if not verify_csrf_token(csrf_cookie, csrf_header):
+                raise HTTPException(403, "Missing or invalid CSRF token")
+        return cookie_token
+    raise HTTPException(401, "Missing Bearer access token")
+
+
 def current_user(
+    request: Request,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
 ) -> AuthenticatedUser:
-    if not credentials or credentials.scheme.lower() != "bearer":
-        raise HTTPException(401, "Missing Bearer access token")
-    return verify_supabase_token(credentials.credentials)
+    token = _extract_token_and_check_csrf(request, credentials)
+    return verify_supabase_token(token)
 
 
 def raw_bearer_token(
+    request: Request,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
 ) -> str:
-    if not credentials or credentials.scheme.lower() != "bearer":
-        raise HTTPException(401, "Missing Bearer access token")
-    return credentials.credentials
+    return _extract_token_and_check_csrf(request, credentials)
 
 
 CurrentUser = Annotated[AuthenticatedUser, Depends(current_user)]

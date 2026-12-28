@@ -134,8 +134,11 @@ def _fmt_timestamp(raw: object) -> str:
 
 def _stage_to_step(stage: str, state: str) -> int:
     if state == "succeeded" or stage == "complete":
-        return 5
-    return {"queued": 0, "storing": 1, "parsing": 2, "transcript": 2, "chunking": 3, "embedding": 4}.get(stage, 0)
+        return 8
+    if state == "queued":
+        return 0
+    return {"queued": 0, "starting": 1, "storing": 2, "parsing": 3, "transcript": 3,
+            "screening": 4, "chunking": 5, "embedding": 6, "publishing": 7}.get(stage, 0)
 
 
 @dataclass
@@ -184,6 +187,12 @@ class JobItem:
     created_at: str = "—"
     updated_at: str = "—"
     step_index: int = 0
+    activity: str = "Waiting for dispatch"
+    detail: str = ""
+    work_count: str = ""
+    elapsed: str = "0m 0s"
+    stage_elapsed: str = "0m 0s"
+    heartbeat_age: str = "Not started"
 
 
 @dataclass
@@ -275,7 +284,24 @@ def _doc_from_dict(row: dict) -> DocumentItem:
 
 def _job_from_dict(row: dict) -> JobItem:
     state = str(row.get("state", "queued"))
-    stage = str(row.get("stage", "queued"))
+    stage = "queued" if state == "queued" else str(row.get("stage", "queued"))
+    detail = row.get("progress_detail") or {}
+    messages = {
+        "queued": "Your upload is saved. Waiting jobs start when a worker is available; a large document may be ahead of this one.",
+        "starting": "Worker assigned; loading processing libraries",
+        "storing": "Validating and storing the original document",
+        "parsing": "Extracting text, tables and OCR",
+        "transcript": "Fetching the video transcript",
+        "screening": "Checking extracted content before indexing",
+        "chunking": "Splitting content into searchable chunks",
+        "embedding": "Creating searchable vectors",
+        "publishing": "Saving vectors and making the document searchable",
+        "complete": "Document is ready to search and chat",
+    }
+    def duration(seconds):
+        seconds = max(0, int(seconds or 0))
+        return f"{seconds // 60}m {seconds % 60}s"
+    total = int(detail.get("total") or 0) if state == "running" else 0
     return JobItem(
         id=str(row.get("id", "")),
         document_id=str(row.get("document_id", "")),
@@ -283,7 +309,7 @@ def _job_from_dict(row: dict) -> JobItem:
         cloud_public_id=str(row.get("cloud_public_id") or ""),
         state=state,
         stage=stage,
-        progress=int(row.get("progress") or 0),
+        progress=0 if state == "queued" else int(row.get("progress") or 0),
         attempts=int(row.get("attempts") or 0),
         error=str(row.get("error") or ""),
         heartbeat_at=_fmt_timestamp(row.get("heartbeat_at")),
@@ -292,6 +318,12 @@ def _job_from_dict(row: dict) -> JobItem:
         created_at=_fmt_timestamp(row.get("created_at")),
         updated_at=_fmt_timestamp(row.get("updated_at")),
         step_index=_stage_to_step(stage, state),
+        activity=str(row.get("activity") or state.title()),
+        detail=str(detail.get("message") or messages.get(stage, "Processing document")) if state == "running" else messages.get(stage, "Processing stopped"),
+        work_count=f"{int(detail.get('completed') or 0):,} / {total:,} {detail.get('unit') or 'items'}" if total else "",
+        elapsed=duration(row.get("elapsed_seconds")),
+        stage_elapsed=duration(row.get("stage_elapsed_seconds")),
+        heartbeat_age=f"{int(row.get('heartbeat_age_seconds') or 0)}s ago" if row.get("heartbeat_at") else "Not started",
     )
 
 
@@ -673,6 +705,25 @@ class AppState(rx.State):
         self.active_messages = []
         self.selected_doc_ids = []
         self.polling_active = False
+        self.polling_job_id = ""
+        self.poll_generation += 1
+        self.chat_input = ""
+        self.chat_search = ""
+        self.source_search = ""
+        self.youtube_input = ""
+        self.oversize_dialog_open = False
+        self.oversize_token = ""
+        self.oversize_filename = ""
+        self.rename_chat_open = False
+        self.rename_chat_id = ""
+        self.rename_chat_title = ""
+        self.delete_chat_open = False
+        self.delete_chat_id = ""
+        self.delete_chat_title = ""
+        self.thinking_steps = []
+        self.thinking_phase = ""
+        self.thinking_open = False
+        self.citation_modal_open = False
         self.transcript_text = ""
         self.transcript_chunks = []
         self.preview_url = ""
@@ -1958,7 +2009,14 @@ class AppState(rx.State):
         self.job_loading = False
         if not res.ok:
             self.job_error = res.error
-            self.polling_active = False
+            if res.status_code in {0, 408, 429} or res.status_code >= 500:
+                self.active_job = JobItem(id=jid, activity="Connecting to job tracker", detail="Waiting for the backend to return job status")
+                self.polling_job_id = jid
+                self.polling_active = True
+                self.poll_generation += 1
+                yield AppState.poll_job_loop(self.poll_generation)
+            else:
+                self.polling_active = False
             return
         if isinstance(res.data, dict):
             job = _job_from_dict(res.data)
@@ -1977,12 +2035,14 @@ class AppState(rx.State):
 
     @rx.event(background=True)
     async def poll_job_loop(self, generation: int = 0):
+        failures = 0
+        retry_delay = 0
         while True:
             async with self:
                 if not self.polling_active or self.poll_generation != generation:
                     return
                 target_id = self.polling_job_id
-                interval = max(1, min(10, self.poll_interval_sec))
+                interval = max(max(1, min(10, self.poll_interval_sec)), retry_delay)
                 token = self.access_token
                 refresh_tok = self.refresh_token
             await asyncio.sleep(interval)
@@ -2000,8 +2060,21 @@ class AppState(rx.State):
                 self._record_rate_limit(res)
                 if not res.ok:
                     self.job_error = res.error
+                    if res.status_code in {0, 408, 429} or res.status_code >= 500:
+                        failures += 1
+                        retry_delay = min(30, 2 ** min(failures, 5))
+                        if res.status_code == 429:
+                            try:
+                                retry_delay = max(retry_delay, min(120, int(res.rate_limit.retry_after)))
+                            except (TypeError, ValueError):
+                                pass
+                        self.job_error = f"Progress connection interrupted; retrying in {retry_delay}s. Last received status is shown."
+                        continue
                     self.polling_active = False
                     return
+                failures = 0
+                retry_delay = 0
+                self.job_error = ""
                 if isinstance(res.data, dict):
                     job = _job_from_dict(res.data)
                     self.active_job = job
@@ -2366,14 +2439,17 @@ class AppState(rx.State):
             return
 
         rewritten_query = ""
+        source_provenance: list[dict] = []
         if mode == "answers" and isinstance(res.data, dict):
             answer_text = str(res.data.get("answer", ""))
             raw_sources = res.data.get("sources") or []
+            source_provenance = res.data.get("source_provenance") or []
             rewritten_query = str(res.data.get("rewritten_query") or "")
         else:
             raw_sources = res.data if isinstance(res.data, list) else []
             if raw_sources:
-                parts = [f"Found **{len(raw_sources)}** matching passage(s) in your selected sources:"]
+                parts = [f"**Source Search:** {len(raw_sources)} relevant passage(s). "
+                         "Choose **Smart Answer** for a summarized answer with links and citations."]
                 for idx, item in enumerate(raw_sources, start=1):
                     if not isinstance(item, dict):
                         continue
@@ -2390,7 +2466,14 @@ class AppState(rx.State):
                 answer_text = "No matching passages were found in your selected sources."
 
         saved = await self._call_authed(
-            lambda c: c.append_chat_message(thread_id, role="assistant", content=answer_text, mode=mode, sources=raw_sources)
+            lambda c: c.append_chat_message(
+                thread_id,
+                role="assistant",
+                content=answer_text,
+                mode=mode,
+                sources=raw_sources,
+                source_provenance=source_provenance,
+            )
         )
         if saved.ok and isinstance(saved.data, dict):
             final_msg = _message_from_dict(saved.data)

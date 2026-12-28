@@ -196,12 +196,29 @@ Key partial/unique indexes: `one_active_job_per_document` (prevents duplicate qu
 
 Stages tracked on `jobs`: `storing` (5%) → `parsing`/`transcript` (10%) → `chunking` (35%, `chunk_size` 200–2000 default 1000, `chunk_overlap` 0–500 default 200) → `embedding` (40–90%, CPU `sentence-transformers/all-MiniLM-L6-v2` batches of 32) → `complete` (100%, atomic swap inside a transaction).
 
+Large PDFs can remain at `parsing` while OCR and layout extraction run. Heartbeats
+use the same database session that holds the worker's advisory lock. Recovery
+requires both a heartbeat older than five minutes and an available advisory lock;
+a slow worker that still owns its lock is left running. The existing Celery hard
+time limit still bounds a hung worker. Database connections are checked before
+pool checkout and use TCP keepalives to detect broken connections.
+
+After changing worker/recovery code, rebuild all three services from this directory:
+
+```powershell
+docker compose up -d --build api worker dispatcher
+```
+
+Retry previously failed uploads after restarting. If a staged source was already
+removed on terminal failure, upload the file again. This fix does not restore
+deleted input files or eliminate the CPU time required for OCR.
+
 ---
 
 ## Invariants
 
 - **Owner scoping everywhere** — `verify_supabase_token` extracts `sub` as `UUID`; `db/repository.py` filters every query by `owner_id`. `search_chunks` rejects unowned, unready, trashed, or retrieval-disabled documents.
-- **Transactional outbox & idempotency** — `register_document` inserts `documents` + `jobs` atomically; `dispatcher.py` uses `FOR UPDATE OF j SKIP LOCKED` and reclaims jobs whose `heartbeat_at` is older than 5 minutes (`failed` at `attempts >= 3`, else `queued`).
+- **Transactional outbox & idempotency** — `register_document` inserts `documents` + `jobs` atomically; `dispatcher.py` uses `FOR UPDATE OF j SKIP LOCKED` and reclaims jobs whose `heartbeat_at` is older than 5 minutes only after acquiring the worker's advisory lock (`failed` at `attempts >= 3`, else `queued`).
 - **Session advisory lock** — `ingestion.py` acquires `pg_try_advisory_lock(hashtextextended(job_id, 0))` and runs a 20s heartbeat daemon thread; completion locks the job row, checks matching `attempts` and `deleted_at IS NULL`, then swaps chunks atomically.
 - **Cloudinary resume** — Once `cloud_public_id` is recorded under `rag/{owner_id}/{document_id}{ext}`, retries restore the file via a 300s signed download URL without requiring re-upload.
 - **Rate limits & concurrency** — Every HTTP call hits `TokenBucketRateLimitMiddleware`; `/v1/retrieve` and `/v1/answers` use separate `BoundedSemaphore`s (`4` and `2`), and query embedding is serialized under `embedding_lock`.

@@ -11,11 +11,27 @@ logger = logging.getLogger(__name__)
 
 def dispatch_once():
     with pool().connection() as connection:
-        connection.execute(
-            "UPDATE jobs SET state=CASE WHEN attempts>=3 THEN 'failed' ELSE 'queued' END, "
-            "error='Worker heartbeat expired', available_at=now(), dispatched_at=NULL, updated_at=now() "
+        stale_jobs = connection.execute(
+            "SELECT id FROM jobs "
             "WHERE state='running' AND heartbeat_at < now()-interval '5 minutes'"
-        )
+            " ORDER BY heartbeat_at FOR UPDATE SKIP LOCKED"
+        ).fetchall()
+        for job in stale_jobs:
+            # Parsing can delay heartbeats. Only recover a job after its worker's
+            # session lock is gone. A transaction lock is released on commit or
+            # rollback, so pooled dispatcher connections cannot leak job locks.
+            acquired = connection.execute(
+                "SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0)) AS acquired",
+                (str(job["id"]),),
+            ).fetchone()["acquired"]
+            if not acquired:
+                continue
+            connection.execute(
+                "UPDATE jobs SET state=CASE WHEN attempts>=3 THEN 'failed' ELSE 'queued' END, "
+                "error='Worker heartbeat expired', available_at=now(), dispatched_at=NULL, updated_at=now() "
+                "WHERE id=%s AND state='running' AND heartbeat_at < now()-interval '5 minutes'",
+                (job["id"],),
+            )
         connection.execute(
             "UPDATE documents d SET state='failed' FROM jobs j "
             "WHERE j.document_id=d.id AND j.state='failed' AND d.state='pending'"
@@ -28,17 +44,31 @@ def dispatch_once():
         ).fetchall()
         for job in jobs:
             # If publishing or the commit fails, a later pass can safely redeliver.
-            celery_app.send_task("rag.ingest", args=[str(job["id"])], retry=False)
+            # Durable jobs are redelivered every minute while queued. Expire old
+            # delivery envelopes so a long parse cannot leave hours of runnable
+            # duplicates ahead of newer jobs. This never expires the DB job or
+            # interrupts a task that has already started.
+            celery_app.send_task("rag.ingest", args=[str(job["id"])], retry=False, expires=120)
             connection.execute("UPDATE jobs SET dispatched_at=now() WHERE id=%s", (job["id"],))
 
 
 def main():
+    from workers.deletion_worker import process_due_deletion_jobs
+
     logging.basicConfig(level=logging.INFO)
+    tick = 0
     while True:
         try:
             dispatch_once()
         except Exception:
             logger.exception("Dispatch failed; durable jobs will be retried")
+        # Periodically retry durable storage cleanup manifests (F07).
+        if tick % 6 == 0:
+            try:
+                process_due_deletion_jobs(limit=10)
+            except Exception:
+                logger.exception("Deletion cleanup pass failed; manifests remain pending")
+        tick += 1
         time.sleep(5)
 
 

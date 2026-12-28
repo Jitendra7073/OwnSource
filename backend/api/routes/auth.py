@@ -6,7 +6,7 @@ import secrets
 from typing import Literal
 from urllib.parse import urlencode, urlsplit
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 import httpx
 
 from api.dependencies import CurrentUser, raw_bearer_token
@@ -16,7 +16,14 @@ from api.schemas import (
     AuthRefreshRequest,
     AuthSignupRequest,
 )
+from core.audit import emit_audit_event
 from core.config import get_settings
+from core.session_store import (
+    CSRF_COOKIE_NAME,
+    SESSION_COOKIE_NAME,
+    generate_csrf_token,
+    revocation_store,
+)
 
 router = APIRouter(prefix="/v1/auth", tags=["auth"])
 
@@ -153,31 +160,75 @@ def signup(body: AuthSignupRequest):
     }
 
 
+def _attach_session_cookies(response: Response, payload: dict) -> None:
+    """Attach HttpOnly session cookie + double-submit CSRF cookie (F11)."""
+    access_token = str(payload.get("access_token") or "")
+    if not access_token:
+        return
+    settings = get_settings()
+    secure = settings.frontend_base_url.lower().startswith("https://")
+    max_age = max(60, int(payload.get("expires_in") or 3600))
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=access_token,
+        httponly=True,
+        secure=secure,
+        samesite="lax",
+        max_age=max_age,
+        path="/",
+    )
+    response.set_cookie(
+        key=CSRF_COOKIE_NAME,
+        value=generate_csrf_token(),
+        httponly=False,
+        secure=secure,
+        samesite="lax",
+        max_age=max_age,
+        path="/",
+    )
+
+
+def _clear_session_cookies(response: Response) -> None:
+    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    response.delete_cookie(key=CSRF_COOKIE_NAME, path="/")
+
+
 @router.post("/login")
-def login(body: AuthLoginRequest):
+def login(body: AuthLoginRequest, response: Response):
     resp = _proxy_post(
         "/auth/v1/token?grant_type=password",
         {"email": body.email, "password": body.password},
     )
     if resp.status_code >= 400:
         status = 401 if resp.status_code in {400, 401} else resp.status_code
+        emit_audit_event("auth_login_failed", decision="deny", rule_id="INVALID_CREDENTIALS")
         raise HTTPException(status if status < 500 else 502, _supabase_error(resp))
-    return _format_session_response(resp.json())
+    formatted = _format_session_response(resp.json())
+    _attach_session_cookies(response, formatted)
+    return formatted
 
 
 @router.post("/refresh")
-def refresh_session(body: AuthRefreshRequest):
+def refresh_session(body: AuthRefreshRequest, response: Response):
     resp = _proxy_post(
         "/auth/v1/token?grant_type=refresh_token",
         {"refresh_token": body.refresh_token},
     )
     if resp.status_code >= 400:
         raise HTTPException(401, "Session expired; please sign in again")
-    return _format_session_response(resp.json())
+    formatted = _format_session_response(resp.json())
+    _attach_session_cookies(response, formatted)
+    return formatted
 
 
 @router.post("/logout")
-def logout(token: str = Depends(raw_bearer_token)):
+def logout(response: Response, user: CurrentUser, token: str = Depends(raw_bearer_token)):
+    # F11: Revoke immediately locally/in Redis so the JWT cannot replay before natural expiry.
+    revocation_store.revoke(token, expires_at=user.expires_at or None)
+    if user.session_id:
+        revocation_store.revoke(f"sid:{user.session_id}", expires_at=user.expires_at or None)
+    _clear_session_cookies(response)
+    emit_audit_event("auth_logout_revoked", decision="allow", tenant_id=user.user_id, rule_id="SESSION_REVOKED")
     resp = _proxy_post("/auth/v1/logout?scope=local", {}, bearer=token)
     if resp.status_code >= 500:
         raise HTTPException(502, "Could not revoke session at Supabase Auth")
@@ -243,6 +294,7 @@ def oauth_authorize_url(
 def oauth_exchange_code(
     provider: Literal["google", "github"],
     body: AuthOAuthExchangeRequest,
+    response: Response,
 ):
     """Exchange a Supabase OAuth PKCE authorization code for a fresh rotating session."""
     settings = get_settings()
@@ -254,4 +306,6 @@ def oauth_exchange_code(
     )
     if resp.status_code >= 400:
         raise HTTPException(401, _supabase_error(resp))
-    return _format_session_response(resp.json())
+    formatted = _format_session_response(resp.json())
+    _attach_session_cookies(response, formatted)
+    return formatted

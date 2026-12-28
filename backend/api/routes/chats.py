@@ -13,6 +13,7 @@ from api.schemas import (
     ChatThreadCreate,
     ChatThreadRename,
 )
+from core.policy import filter_authorized_history
 from db import repository
 
 router = APIRouter(prefix="/v1/chats", tags=["chats"], dependencies=protected)
@@ -33,6 +34,23 @@ def get_thread(user: CurrentUser, thread_id: UUID):
     thread = repository.get_chat_thread_with_messages(user.user_id, thread_id)
     if not thread:
         raise HTTPException(404, "Chat thread not found")
+    # F04: Reauthorize any assistant turn carrying source_provenance against active document versions.
+    prov_doc_ids = []
+    for msg in thread.get("messages") or []:
+        for ref in (msg.get("source_provenance") or []):
+            if isinstance(ref, dict) and ref.get("document_id"):
+                try:
+                    prov_doc_ids.append(UUID(str(ref["document_id"])))
+                except ValueError:
+                    continue
+    if prov_doc_ids:
+        auth_versions = repository.get_document_versions_map(user.user_id, list(set(prov_doc_ids)))
+        thread = {
+            **thread,
+            "messages": filter_authorized_history(
+                thread["messages"], auth_versions, strict_missing=False
+            ),
+        }
     return thread
 
 
@@ -71,6 +89,7 @@ def append_message(user: CurrentUser, thread_id: UUID, body: ChatMessageCreate):
         mode=body.mode,
         error=body.error,
         sources=body.sources,
+        source_provenance=body.source_provenance,
         auto_title=body.auto_title,
     )
     if not created:

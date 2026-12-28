@@ -83,6 +83,10 @@ class Settings:
     widget_session_ttl_sec: int
     widget_answer_concurrency: int
     widget_config_cache_ttl_sec: int
+    public_widgets_enabled: bool
+    generation_kill_switch: bool
+    allowed_llm_models: tuple[str, ...]
+    rate_limit_fail_closed_expensive: bool
     storage_dir: Path
     storage_backend: str
     max_upload_bytes: int
@@ -123,9 +127,15 @@ class Settings:
                 os.getenv("PUBLIC_API_BASE_URL", "http://127.0.0.1:8000"),
             ).rstrip("/"),
             widget_hmac_secret=_resolve_widget_hmac_secret(),
-            widget_session_ttl_sec=max(300, int(os.getenv("WIDGET_SESSION_TTL_SEC", "86400"))),
+            widget_session_ttl_sec=max(300, int(os.getenv("WIDGET_SESSION_TTL_SEC", "3600"))),
             widget_answer_concurrency=max(1, int(os.getenv("WIDGET_ANSWER_CONCURRENCY", "4"))),
             widget_config_cache_ttl_sec=max(0, int(os.getenv("WIDGET_CONFIG_CACHE_TTL_SEC", "30"))),
+            public_widgets_enabled=_env_bool("PUBLIC_WIDGETS_ENABLED", False),
+            generation_kill_switch=_env_bool("GENERATION_KILL_SWITCH", False),
+            allowed_llm_models=tuple(
+                item.strip() for item in os.getenv("ALLOWED_LLM_MODELS", "").split(",") if item.strip()
+            ),
+            rate_limit_fail_closed_expensive=_env_bool("RATE_LIMIT_FAIL_CLOSED_EXPENSIVE", True),
             storage_dir=Path(os.getenv("RAG_STORAGE_DIR", "runtime/uploads")).resolve(),
             storage_backend=os.getenv("STORAGE_BACKEND", "cloudinary"),
             max_upload_bytes=int(os.getenv("MAX_UPLOAD_BYTES", "10485760")),

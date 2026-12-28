@@ -153,7 +153,7 @@ class BehaviorConfig(BaseModel):
     auto_open_enabled: bool = False
     auto_open_delay_sec: int = Field(default=5, ge=1, le=120)
     show_welcome_message: bool = True
-    persistence: PersistenceMode = "local"
+    persistence: PersistenceMode = "memory"
     show_launcher: bool = True
     enable_streaming: bool = True
     enable_sound: bool = False

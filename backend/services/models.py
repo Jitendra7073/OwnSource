@@ -15,10 +15,17 @@ def embeddings():
 
 @lru_cache(maxsize=1)
 def llm():
+    from core.config import get_settings
     from rag_pipeline.Augmentation import create_llm
-    model = os.getenv("GEMINI_MODEL")
+
+    settings = get_settings()
+    if settings.generation_kill_switch:
+        raise RuntimeError("Generation is disabled by GENERATION_KILL_SWITCH")
+    model = (os.getenv("GEMINI_MODEL") or "").strip()
     if not model:
         raise ValueError("GEMINI_MODEL is required")
+    if settings.allowed_llm_models and model not in settings.allowed_llm_models:
+        raise ValueError(f"GEMINI_MODEL '{model}' is not in ALLOWED_LLM_MODELS allowlist")
     result = create_llm(model)
     result.timeout = 90
     result.max_retries = 2

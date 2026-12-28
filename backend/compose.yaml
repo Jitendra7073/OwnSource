@@ -36,6 +36,12 @@ services:
   api:
     <<: *app
     mem_limit: 2g
+    cpus: 2.0
+    pids_limit: 256
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     ports:
       - "127.0.0.1:8000:8000"
     healthcheck:
@@ -53,6 +59,25 @@ services:
     <<: *app
     command: [python, -m, workers.dispatcher]
     mem_limit: 512m
+    cpus: 0.5
+    pids_limit: 64
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: [CMD, python, -c, "import os; os.kill(1, 0)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    environment:
+      PYTHONPATH: /app
+      REDIS_URL: redis://redis:6379/0
+      RAG_STORAGE_DIR: /storage
+      RATE_LIMIT_BACKEND: redis
+      # F06 least privilege: dispatcher never needs LLM or JWT signing secrets.
+      GOOGLE_API_KEY: ""
+      SUPABASE_JWT_SECRET: ""
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -62,6 +87,31 @@ services:
     <<: *app
     command: [celery, -A, workers.celery_app:celery_app, worker, --loglevel=INFO, --concurrency=1]
     mem_limit: 4g
+    cpus: 2.0
+    pids_limit: 256
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: [CMD, celery, -A, workers.celery_app:celery_app, inspect, ping, --timeout, "5"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    environment:
+      PYTHONPATH: /app
+      # Match inference threads to this worker's two-CPU quota. Extra inference
+      # threads compete with the parser, heartbeat and each other.
+      OMP_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
+      DOCLING_NUM_THREADS: "2"
+      REDIS_URL: redis://redis:6379/0
+      RAG_STORAGE_DIR: /storage
+      RATE_LIMIT_BACKEND: redis
+      # F06 least privilege: parser worker must not hold LLM API keys or JWT signing secrets.
+      GOOGLE_API_KEY: ""
+      SUPABASE_JWT_SECRET: ""
     depends_on:
       migrate:
         condition: service_completed_successfully

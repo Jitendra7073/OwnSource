@@ -18,9 +18,9 @@ langchain-text-splitters>=1.2,<2
 langchain-huggingface>=1.3,<2
 langchain-google-genai>=4.6,<5
 sentence-transformers>=6.3,<7
-docling>=2.159,<3
-rapidocr>=3.10,<4
-onnxruntime>=1.32,<2
+unstructured[all-docs]>=0.18,<1
+python-magic>=0.4.27,<1; sys_platform != "win32"
+rank-bm25>=0.2.2,<1
 transformers>=5.27,<6
 # torch/torchvision are installed as CPU-only wheels in Dockerfile to avoid ~2+ GB CUDA downloads.
 # For non-Docker local installs: pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu

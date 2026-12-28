@@ -8,28 +8,36 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Iterator
+from typing import Callable, Iterator
 from uuid import UUID
 
 from fastapi import HTTPException
 
 from core.config import get_settings
+from core.output_guard import (
+    SAFE_UNAVAILABLE_MESSAGE,
+    validate_citation_snippet,
+    validate_output_text,
+)
+from core.policy import build_source_provenance, filter_authorized_history
 from db import repository
 
 logger = logging.getLogger(__name__)
 
 _EXHAUSTIVE_QUERY_RE = re.compile(
     r"\b("
-    r"all\s+(the\s+)?(projects|skills|experience|roles|jobs|links|urls|endpoints|sections|items|details|points|certifications|awards|education|features|references|sources)|"
-    r"every\s+(single\s+)?(project|link|url|endpoint|section|item|detail|role|feature)|"
+    r"all\s+(the\s+)?(items|entries|sections|chapters|topics|details|points|links|urls|references|sources|records|clauses|requirements|steps|rules|terms|endpoints|features|findings|options)|"
+    r"every\s+(single\s+)?(item|entry|section|chapter|topic|detail|point|link|url|reference|source|record|clause|requirement|step|rule|term|endpoint|feature|finding|option)|"
     r"list\s+(all|every|each)|"
     r"give\s+me\s+(all|every|a\s+complete|a\s+full)|"
-    r"entire\s+(document|resume|cv|file|pdf)|"
-    r"whole\s+(document|resume|cv|file|pdf)|"
-    r"summarize\s+(this|the)\s+(document|resume|cv|file|pdf)"
+    r"entire\s+(document|file|pdf|report|manual|guide|text|article)|"
+    r"whole\s+(document|file|pdf|report|manual|guide|text|article)|"
+    r"summarize\s+(this|the)\s+(document|file|pdf|report|manual|guide|text|article)"
     r")\b",
     re.IGNORECASE,
 )
+
+# Retrieval uses pgvector HNSW + Okapi BM25 + RRF (k=60); see core/rrf.py & services/bm25_search.py.
 
 
 def is_exhaustive_query(query: str) -> bool:
@@ -42,18 +50,21 @@ def _is_heading_only_text(text: str) -> bool:
     return bool(lines) and all(line.startswith("#") for line in lines)
 
 
-def build_neighbor_expansion_ranges(rows: list[dict], *, heading_forward: int = 6) -> list[tuple[UUID, int, int]]:
-    """Expand orphan heading hits forward across their section body and add ±1 neighbor."""
+def build_neighbor_expansion_ranges(rows: list[dict], *, heading_forward: int = 1) -> list[tuple[UUID, int, int]]:
+    """Expand ONLY orphan or trailing-heading hits forward by `heading_forward` chunk(s).
+
+    Production RAG avoids unconditional ±1/multi-chunk neighbor expansion because it
+    inflates small/medium documents into full-document dumps and adds noise that
+    degrades LLM focus ("lost in the middle").
+    """
     ranges: list[tuple[UUID, int, int]] = []
+    step = max(1, int(heading_forward))
     for row in rows:
         doc_id = row["document_id"]
         ord_i = int(row["ordinal"])
         content = str(row.get("content") or "")
-        if _is_heading_only_text(content) or len(content.strip()) < 80:
-            # Heading-only/tiny hit (e.g., standalone `## Projects`): pull the section body forward.
-            ranges.append((doc_id, ord_i, ord_i + heading_forward))
-        else:
-            ranges.append((doc_id, max(0, ord_i - 1), ord_i + 1))
+        if _is_heading_only_text(content) or re.search(r"(?m)^#{1,6}\s+[^\n]+\s*\Z", content):
+            ranges.append((doc_id, ord_i, ord_i + step))
     return ranges
 
 
@@ -74,6 +85,13 @@ def format_sources_context(sources: list[dict]) -> str:
         if not isinstance(meta, dict):
             meta = {}
         parts = [f"Source: {meta.get('source', row['document_id'])}", f"chunk: {row['ordinal']}"]
+        section_label = " > ".join(
+            str(meta.get(key) or "").strip()
+            for key in ("section", "subsection")
+            if str(meta.get(key) or "").strip()
+        )
+        if section_label:
+            parts.append(f"section: {section_label}")
         if meta.get("page") is not None:
             parts.append(f"page: {meta['page']}")
         if meta.get("figure") is not None:
@@ -86,8 +104,8 @@ def format_sources_context(sources: list[dict]) -> str:
     return "\n\n".join(blocks)
 
 
-def sanitize_public_sources(sources: list[dict]) -> list[dict]:
-    """Strip internal owner/document identifiers while keeping helpful visitor citations."""
+def sanitize_public_sources(sources: list[dict], *, include_snippets: bool = True) -> list[dict]:
+    """Strip internal owner/document identifiers and screen snippets through DLP before release."""
     safe: list[dict] = []
     seen_labels: set[tuple[str, int]] = set()
     for row in sources or []:
@@ -98,6 +116,11 @@ def sanitize_public_sources(sources: list[dict]) -> list[dict]:
         # Strip filesystem paths if a legacy document stored a local path as source.
         if "/" in label or "\\" in label:
             label = label.replace("\\", "/").rsplit("/", 1)[-1]
+        label_check = validate_output_text(label, public_channel=True)
+        if not label_check.allowed:
+            label = "Document"
+        else:
+            label = label_check.text
         ordinal = int(row.get("ordinal") or 0)
         key = (label, ordinal)
         if key in seen_labels:
@@ -107,12 +130,35 @@ def sanitize_public_sources(sources: list[dict]) -> list[dict]:
             (meta[k] for k in ("page", "page_label", "start") if meta.get(k) is not None),
             None,
         )
-        snippet = str(row.get("content") or "").strip()[:320]
-        entry: dict = {"source": label, "ordinal": ordinal, "snippet": snippet}
+        entry: dict = {"source": label, "ordinal": ordinal}
+        if include_snippets:
+            raw_snippet = str(row.get("content") or "").strip()[:320]
+            keep, safe_snippet = validate_citation_snippet(raw_snippet, public_channel=True)
+            if not keep:
+                # Drop snippet text completely when high-confidence secrets are detected.
+                entry["snippet"] = ""
+            else:
+                entry["snippet"] = safe_snippet
+        else:
+            entry["snippet"] = ""
         if page is not None:
             entry["page"] = str(page)[:32]
         safe.append(entry)
     return safe
+
+
+def _check_reauthorization(
+    reauthorize_fn: Callable[[str], bool] | None,
+    stage: str,
+) -> bool:
+    """Fail-closed reauthorization gate evaluated before model dispatch and before delivery."""
+    if reauthorize_fn is None:
+        return True
+    try:
+        return bool(reauthorize_fn(stage))
+    except Exception:
+        logger.exception("Reauthorization check failed at stage=%s; denying fail-closed", stage)
+        return False
 
 
 def load_and_prepare_context(
@@ -122,8 +168,10 @@ def load_and_prepare_context(
     *,
     llm_model=None,
     recent_messages: list[dict] | None = None,
+    authorized_doc_versions: dict[str, tuple[int, int]] | None = None,
+    strict_provenance: bool = False,
 ) -> tuple[str, str, str, str | None]:
-    """Load bounded history, rewrite follow-ups into standalone queries, and classify intent."""
+    """Load bounded history, strip revoked assistant turns (F04), rewrite follow-ups, and classify intent."""
     from rag_pipeline.Augmentation import (
         create_query_rewrite_prompt,
         format_conversation_history,
@@ -147,6 +195,14 @@ def load_and_prepare_context(
     # Exclude the latest user message if already persisted before invoking RAG.
     if recent and recent[-1]["role"] == "user" and (recent[-1].get("content") or "").strip() == question.strip():
         recent = recent[:-1]
+
+    # F04: Strip any historical assistant message whose source provenance is missing or revoked.
+    if authorized_doc_versions is not None or strict_provenance:
+        recent = filter_authorized_history(
+            recent,
+            authorized_doc_versions,
+            strict_missing=strict_provenance,
+        )
 
     if not recent:
         return "needs_rag", question, "No prior conversation.", None
@@ -172,6 +228,59 @@ def load_and_prepare_context(
     return intent, standalone_query, history_text, rewritten_display
 
 
+def _passes_retrieval_cutoff(row: dict, max_distance: float) -> bool:
+    """Keep dense semantic matches or chunks with positive Okapi BM25 lexical score."""
+    if float(row.get("distance") or 1.0) <= max_distance:
+        return True
+    bm25_score = float(row.get("bm25_score") if row.get("bm25_score") is not None else (row.get("kw_score") or 0.0))
+    return bm25_score > 0.0
+
+
+def _log_retrieval_telemetry(
+    *,
+    doc_count: int,
+    k: int,
+    query_len: int,
+    expand_context: bool,
+    apply_cutoff: bool,
+    raw_rows: list[dict],
+    cutoff_dropped: int,
+    returned_rows: list[dict],
+    mode: str,
+) -> None:
+    """Log metadata-only retrieval rankings; never log raw queries, chunk text, or secrets."""
+    bm25_hits = sum(
+        1 for r in raw_rows
+        if float(r.get("bm25_score") if r.get("bm25_score") is not None else (r.get("kw_score") or 0.0)) > 0.0
+    )
+    top_candidates = [
+        {
+            "ord": int(r.get("ordinal") or 0),
+            "dist": round(float(r.get("distance") or 0.0), 4),
+            "bm25": round(float(r.get("bm25_score") if r.get("bm25_score") is not None else (r.get("kw_score") or 0.0)), 4),
+            "rrf": round(float(r.get("rrf_score") or 0.0), 5),
+            "d_rnk": r.get("dense_rank"),
+            "b_rnk": r.get("bm25_rank"),
+        }
+        for r in raw_rows[:min(len(raw_rows), 8)]
+    ]
+    logger.info(
+        "retrieval mode=%s docs=%d k=%d qlen=%d expand=%s cutoff=%s "
+        "raw=%d bm25_hits=%d dropped=%d returned=%d top=%s",
+        mode,
+        doc_count,
+        k,
+        query_len,
+        expand_context,
+        apply_cutoff,
+        len(raw_rows),
+        bm25_hits,
+        cutoff_dropped,
+        len(returned_rows),
+        top_candidates,
+    )
+
+
 def retrieve_chunks(
     owner_id: UUID,
     search_query: str,
@@ -180,72 +289,167 @@ def retrieve_chunks(
     *,
     apply_cutoff: bool = True,
     max_context_chars: int = 16000,
+    public_only: bool = False,
+    expand_context: bool = True,
 ) -> list[dict]:
     from services.models import embedding_lock, embeddings
 
     if not document_ids:
         return []
 
-    # For exhaustive list/summary queries on compact docs (e.g. a resume or FAQ),
-    # top-k vector search cannot guarantee completeness; return all chunks in order.
-    if is_exhaustive_query(search_query):
+    # For exhaustive list/summary queries on compact docs, top-k vector search
+    # cannot guarantee completeness; return all authorized chunks in order.
+    if expand_context and is_exhaustive_query(search_query):
         try:
             full_rows = repository.get_all_document_chunks_if_small(
-                owner_id, document_ids, max_total_chars=max_context_chars
+                owner_id,
+                document_ids,
+                max_total_chars=max_context_chars,
+                public_only=public_only,
             )
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
         if full_rows:
+            _log_retrieval_telemetry(
+                doc_count=len(document_ids),
+                k=k,
+                query_len=len(search_query or ""),
+                expand_context=expand_context,
+                apply_cutoff=apply_cutoff,
+                raw_rows=full_rows,
+                cutoff_dropped=0,
+                returned_rows=full_rows,
+                mode="exhaustive_compact",
+            )
             return full_rows
 
     with embedding_lock:
         vector = embeddings().embed_query(search_query)
     try:
         rows = repository.search_chunks(
-            owner_id, vector, document_ids, k, query_text=search_query
+            owner_id,
+            vector,
+            document_ids,
+            k,
+            query_text=search_query,
+            public_only=public_only,
         )
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
 
     if not rows:
+        _log_retrieval_telemetry(
+            doc_count=len(document_ids),
+            k=k,
+            query_len=len(search_query or ""),
+            expand_context=expand_context,
+            apply_cutoff=apply_cutoff,
+            raw_rows=[],
+            cutoff_dropped=0,
+            returned_rows=[],
+            mode="hybrid",
+        )
         return rows
 
+    raw_rows = list(rows)
+    cutoff_dropped = 0
     if apply_cutoff:
         max_distance = get_settings().max_retrieval_distance
-        rows = [
-            row for row in rows
-            if float(row["distance"]) <= max_distance or float(row.get("kw_score") or 0.0) > 0.0
-        ]
+        rows = [row for row in raw_rows if _passes_retrieval_cutoff(row, max_distance)]
+        cutoff_dropped = len(raw_rows) - len(rows)
         if not rows:
+            _log_retrieval_telemetry(
+                doc_count=len(document_ids),
+                k=k,
+                query_len=len(search_query or ""),
+                expand_context=expand_context,
+                apply_cutoff=apply_cutoff,
+                raw_rows=raw_rows,
+                cutoff_dropped=cutoff_dropped,
+                returned_rows=[],
+                mode="hybrid",
+            )
             return []
 
-    # Expand orphan heading hits forward and attach ±1 neighboring chunks within context budget.
+    # Source Search presents ranked matches, not the expanded context assembled
+    # for answer generation. Neighbors must not displace the strongest hits.
+    if not expand_context:
+        _log_retrieval_telemetry(
+            doc_count=len(document_ids),
+            k=k,
+            query_len=len(search_query or ""),
+            expand_context=expand_context,
+            apply_cutoff=apply_cutoff,
+            raw_rows=raw_rows,
+            cutoff_dropped=cutoff_dropped,
+            returned_rows=rows,
+            mode="hybrid",
+        )
+        return rows
+
+    # Attach continuation chunk(s) only for orphan/trailing-heading hits, preserving rank order.
     expanded_ranges = build_neighbor_expansion_ranges(rows)
     if expanded_ranges:
-        neighbor_rows = repository.get_chunks_by_ranges(owner_id, expanded_ranges)
+        neighbor_rows = repository.get_chunks_by_ranges(
+            owner_id,
+            expanded_ranges,
+            public_only=public_only,
+        )
+        neighbors_by_doc: dict[str, dict[int, dict]] = {}
+        for nr in neighbor_rows:
+            neighbors_by_doc.setdefault(str(nr["document_id"]), {})[int(nr["ordinal"])] = nr
         seen: set[tuple[str, int]] = set()
         merged: list[dict] = []
         used_chars = 0
-        # Seed with ranked hits first so priority order is preserved if budget fills.
-        dist_by_key = {(str(r["document_id"]), int(r["ordinal"])): float(r.get("distance") or 0.0) for r in rows}
-        ordered = list(rows) + [
-            r for r in neighbor_rows
-            if (str(r["document_id"]), int(r["ordinal"])) not in dist_by_key
-        ]
-        for r in ordered:
-            key = (str(r["document_id"]), int(r["ordinal"]))
+
+        def _append_if_room(item: dict) -> bool:
+            nonlocal used_chars
+            key = (str(item["document_id"]), int(item["ordinal"]))
             if key in seen:
-                continue
-            clen = len(str(r.get("content") or ""))
+                return True
+            clen = len(str(item.get("content") or ""))
             if merged and used_chars + clen > max_context_chars:
-                break
+                return False
             seen.add(key)
-            merged.append(r)
+            merged.append(item)
             used_chars += clen
-        # Present chunks in natural document order so headings precede their items.
-        merged.sort(key=lambda r: (str(r["document_id"]), int(r["ordinal"])))
+            return True
+
+        # Keep ranked hits in relevance order; insert a heading's continuation right after it.
+        for r in rows:
+            if not _append_if_room(r):
+                break
+            doc_key = str(r["document_id"])
+            ord_i = int(r["ordinal"])
+            content = str(r.get("content") or "")
+            if _is_heading_only_text(content) or re.search(r"(?m)^#{1,6}\s+[^\n]+\s*\Z", content):
+                cont = neighbors_by_doc.get(doc_key, {}).get(ord_i + 1)
+                if cont is not None:
+                    _append_if_room(cont)
+        _log_retrieval_telemetry(
+            doc_count=len(document_ids),
+            k=k,
+            query_len=len(search_query or ""),
+            expand_context=expand_context,
+            apply_cutoff=apply_cutoff,
+            raw_rows=raw_rows,
+            cutoff_dropped=cutoff_dropped,
+            returned_rows=merged,
+            mode="hybrid_expanded",
+        )
         return merged
 
+    _log_retrieval_telemetry(
+        doc_count=len(document_ids),
+        k=k,
+        query_len=len(search_query or ""),
+        expand_context=expand_context,
+        apply_cutoff=apply_cutoff,
+        raw_rows=raw_rows,
+        cutoff_dropped=cutoff_dropped,
+        returned_rows=rows,
+        mode="hybrid",
+    )
     return rows
 
 
@@ -272,13 +476,29 @@ def run_rag_answer(
     recent_messages: list[dict] | None = None,
     system_instructions: str = "",
     empty_message: str = "No relevant material was found in the selected documents for that question.",
+    public_channel: bool = False,
+    reauthorize_fn: Callable[[str], bool] | None = None,
 ) -> dict:
-    """Execute full synchronous Conversational RAG turn."""
+    """Execute full synchronous Conversational RAG turn with fail-closed validation gates."""
     from services.models import llm
     from rag_pipeline.Generation import generate_answer
 
+    if get_settings().generation_kill_switch:
+        raise HTTPException(503, "Answer generation is temporarily paused")
+
+    if not _check_reauthorization(reauthorize_fn, "before_prepare"):
+        return {
+            "answer": SAFE_UNAVAILABLE_MESSAGE,
+            "sources": [],
+            "rewritten_query": None,
+            "intent": "denied",
+            "blocked": True,
+        }
+
     try:
         llm_model = llm()
+    except HTTPException:
+        raise
     except Exception:
         logger.exception("LLM initialization failed")
         raise HTTPException(503, "Model provider is not configured") from None
@@ -289,6 +509,10 @@ def run_rag_answer(
         thread_id,
         llm_model=llm_model,
         recent_messages=recent_messages,
+        authorized_doc_versions=repository.get_document_versions_map(owner_id, document_ids)
+        if hasattr(repository, "get_document_versions_map") and document_ids
+        else ({} if public_channel else None),
+        strict_provenance=public_channel,
     )
 
     if intent == "needs_rag":
@@ -296,14 +520,23 @@ def run_rag_answer(
             return {
                 "answer": empty_message,
                 "sources": [],
+                "source_provenance": [{"kind": "no_source"}],
                 "rewritten_query": rewritten_display,
                 "intent": intent,
             }
-        sources = retrieve_chunks(owner_id, standalone_query, document_ids, k, apply_cutoff=True)
+        sources = retrieve_chunks(
+            owner_id,
+            standalone_query,
+            document_ids,
+            k,
+            apply_cutoff=True,
+            public_only=public_channel,
+        )
         if not sources:
             return {
                 "answer": empty_message,
                 "sources": [],
+                "source_provenance": [{"kind": "no_source"}],
                 "rewritten_query": rewritten_display,
                 "intent": intent,
             }
@@ -315,16 +548,48 @@ def run_rag_answer(
             "referring to the existing conversation or sending a brief conversational reply."
         )
 
+    if not _check_reauthorization(reauthorize_fn, "before_dispatch"):
+        return {
+            "answer": SAFE_UNAVAILABLE_MESSAGE,
+            "sources": [],
+            "rewritten_query": None,
+            "intent": "denied",
+            "blocked": True,
+        }
+
     prompt = _build_augmented_prompt(context, question, history_text, system_instructions)
     try:
-        answer = extract_text(generate_answer(llm_model, prompt))
+        raw_answer = extract_text(generate_answer(llm_model, prompt))
     except Exception:
         logger.exception("Answer generation failed")
         raise HTTPException(502, "Model provider failed; retry or inspect provider quota") from None
 
+    validation = validate_output_text(raw_answer, public_channel=public_channel)
+    if not _check_reauthorization(reauthorize_fn, "before_delivery"):
+        return {
+            "answer": SAFE_UNAVAILABLE_MESSAGE,
+            "sources": [],
+            "rewritten_query": None,
+            "intent": "denied",
+            "blocked": True,
+        }
+
+    if not validation.allowed:
+        return {
+            "answer": validation.text,
+            "sources": [],
+            "rewritten_query": None,
+            "intent": intent,
+            "blocked": True,
+        }
+
+    prov = build_source_provenance(sources)
+    if not prov and intent == "chitchat":
+        prov = [{"kind": "no_source"}]
     return {
-        "answer": answer,
+        "answer": validation.text,
         "sources": sources,
+        "source_provenance": prov,
         "rewritten_query": rewritten_display,
         "intent": intent,
     }
@@ -340,36 +605,69 @@ def iter_rag_answer_chunks(
     recent_messages: list[dict] | None = None,
     system_instructions: str = "",
     empty_message: str = "I couldn't find relevant information in the knowledge base for that question.",
+    public_channel: bool = True,
+    reauthorize_fn: Callable[[str], bool] | None = None,
 ) -> Iterator[tuple[str, dict | str]]:
-    """Yield `(event_type, payload)` tuples for SSE streaming without holding DB connections.
+    """Yield SSE events WITHOUT releasing answer tokens or citations prior to validation.
 
-    Event types: `'meta'`, `'token'`, `'done'`, `'error'`.
+    Security invariant (F02 / T3):
+    - Only content-free `'progress'` events are emitted before generation completes.
+    - Full answer text is privately buffered, screened by the fail-closed DLP/output gate,
+      citations are sanitized, and live authorization is re-checked before ANY `'meta'`,
+      `'token'`, or `'done'` event is yielded.
+    - Provider failures, DLP blocks, or revoked access emit ZERO answer/citation bytes.
     """
     from services.models import llm
 
+    if get_settings().generation_kill_switch:
+        yield "error", {"detail": "The assistant is temporarily paused. Please try again later."}
+        return
+
+    if not _check_reauthorization(reauthorize_fn, "before_prepare"):
+        yield "error", {"detail": SAFE_UNAVAILABLE_MESSAGE}
+        return
+
     try:
         llm_model = llm()
+    except HTTPException as exc:
+        yield "error", {"detail": str(exc.detail)}
+        return
     except Exception:
         logger.exception("LLM initialization failed during widget stream")
         yield "error", {"detail": "Model provider is currently unavailable."}
         return
 
+    yield "progress", {"stage": "retrieving"}
     intent, standalone_query, history_text, rewritten_display = load_and_prepare_context(
         owner_id,
         question,
         thread_id,
         llm_model=llm_model,
         recent_messages=recent_messages,
+        authorized_doc_versions=repository.get_document_versions_map(owner_id, document_ids)
+        if hasattr(repository, "get_document_versions_map") and document_ids
+        else ({} if public_channel else None),
+        strict_provenance=public_channel,
     )
 
     if intent == "needs_rag":
         if not document_ids:
+            if not _check_reauthorization(reauthorize_fn, "before_delivery"):
+                yield "error", {"detail": SAFE_UNAVAILABLE_MESSAGE}
+                return
             yield "meta", {"sources": [], "intent": intent}
             yield "token", empty_message
-            yield "done", {"answer": empty_message, "sources": [], "intent": intent}
+            yield "done", {"answer": empty_message, "sources": [], "source_provenance": [{"kind": "no_source"}], "intent": intent}
             return
         try:
-            sources = retrieve_chunks(owner_id, standalone_query, document_ids, k, apply_cutoff=True)
+            sources = retrieve_chunks(
+                owner_id,
+                standalone_query,
+                document_ids,
+                k,
+                apply_cutoff=True,
+                public_only=public_channel,
+            )
         except HTTPException as exc:
             yield "error", {"detail": str(exc.detail)}
             return
@@ -378,9 +676,12 @@ def iter_rag_answer_chunks(
             yield "error", {"detail": "Knowledge base lookup failed. Please try again."}
             return
         if not sources:
+            if not _check_reauthorization(reauthorize_fn, "before_delivery"):
+                yield "error", {"detail": SAFE_UNAVAILABLE_MESSAGE}
+                return
             yield "meta", {"sources": [], "intent": intent}
             yield "token", empty_message
-            yield "done", {"answer": empty_message, "sources": [], "intent": intent}
+            yield "done", {"answer": empty_message, "sources": [], "source_provenance": [{"kind": "no_source"}], "intent": intent}
             return
         context = format_sources_context(sources)
     else:
@@ -390,12 +691,11 @@ def iter_rag_answer_chunks(
             "referring to the existing conversation or sending a brief conversational reply."
         )
 
-    yield "meta", {
-        "sources": sanitize_public_sources(sources),
-        "intent": intent,
-        "rewritten_query": rewritten_display,
-    }
+    if not _check_reauthorization(reauthorize_fn, "before_dispatch"):
+        yield "error", {"detail": SAFE_UNAVAILABLE_MESSAGE}
+        return
 
+    yield "progress", {"stage": "generating"}
     prompt = _build_augmented_prompt(context, question, history_text, system_instructions)
     parts: list[str] = []
     try:
@@ -404,12 +704,11 @@ def iter_rag_answer_chunks(
                 text = extract_text(getattr(chunk, "content", chunk))
                 if text:
                     parts.append(text)
-                    yield "token", text
         else:
             from rag_pipeline.Generation import generate_answer
             full = extract_text(generate_answer(llm_model, prompt))
-            parts.append(full)
-            yield "token", full
+            if full:
+                parts.append(full)
     except GeneratorExit:
         raise
     except Exception:
@@ -417,13 +716,31 @@ def iter_rag_answer_chunks(
         yield "error", {"detail": "The assistant encountered an error generating a response. Please retry."}
         return
 
-    full_answer = "".join(parts).strip()
-    if not full_answer:
-        full_answer = empty_message
-        yield "token", full_answer
+    yield "progress", {"stage": "validating"}
+    full_answer = "".join(parts).strip() or empty_message
+    validation = validate_output_text(full_answer, public_channel=public_channel)
+    if not _check_reauthorization(reauthorize_fn, "before_delivery"):
+        yield "error", {"detail": SAFE_UNAVAILABLE_MESSAGE}
+        return
+
+    if not validation.allowed:
+        yield "error", {"detail": validation.text}
+        return
+
+    safe_sources = sanitize_public_sources(sources)
+    approved_answer = validation.text
+    yield "meta", {
+        "sources": safe_sources,
+        "intent": intent,
+        "rewritten_query": None if public_channel else rewritten_display,
+    }
+    yield "token", approved_answer
+    prov = build_source_provenance(sources)
+    if not prov and intent == "chitchat":
+        prov = [{"kind": "no_source"}]
     yield "done", {
-        "answer": full_answer,
-        "sources": sanitize_public_sources(sources),
-        "raw_sources": sources,
+        "answer": approved_answer,
+        "sources": safe_sources,
+        "source_provenance": prov,
         "intent": intent,
     }

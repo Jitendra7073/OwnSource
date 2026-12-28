@@ -116,6 +116,9 @@ class SecurityAndRagFixTests(unittest.TestCase):
                 raise RuntimeError("upstream reset")
 
         with patch("services.models.llm", return_value=_FailingLlm()), patch(
+            "services.rag_service.repository.get_document_versions_map",
+            return_value={},
+        ), patch(
             "services.rag_service.load_and_prepare_context",
             return_value=("needs_rag", "hello", "User: hi", None),
         ), patch(
@@ -125,7 +128,9 @@ class SecurityAndRagFixTests(unittest.TestCase):
             events = list(iter_rag_answer_chunks(uuid4(), "hello", [uuid4()], 4))
 
         event_names = [name for name, _ in events]
-        self.assertIn("token", event_names)
+        # F02/T3: Buffered validation emits ZERO citation (`meta`) or answer (`token`) bytes on error.
+        self.assertNotIn("meta", event_names)
+        self.assertNotIn("token", event_names)
         self.assertIn("error", event_names)
         self.assertNotIn("done", event_names)
 

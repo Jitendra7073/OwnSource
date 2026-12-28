@@ -1,7 +1,9 @@
 FROM python:3.12-slim
 WORKDIR /app
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 HF_HOME=/models
-RUN apt-get update && apt-get install -y --no-install-recommends libglib2.0-0 libgomp1 && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libglib2.0-0 libgomp1 libmagic1 poppler-utils tesseract-ocr libgl1 \
+    && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt /app/requirements.txt
 # Install CPU-only PyTorch/torchvision in their own cached layer (avoids ~2+ GB CUDA/NVIDIA wheels).
 RUN pip install --no-cache-dir torch==2.16.0 torchvision==0.29.2 --index-url https://download.pytorch.org/whl/cpu

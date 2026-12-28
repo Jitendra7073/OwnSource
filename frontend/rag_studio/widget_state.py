@@ -171,6 +171,8 @@ class WidgetDocOption:
     source_type: str = "file"
     state: str = "ready"
     chunk_count: int = 0
+    classification: str = "L1_INTERNAL"
+    public_approved: bool = False
     selected: bool = False
 
 
@@ -295,7 +297,7 @@ class WidgetState(rx.State):
     auto_open_enabled: bool = False
     auto_open_delay_sec: int = 5
     show_welcome_message: bool = True
-    persistence: str = "local"
+    persistence: str = "memory"
     show_launcher: bool = True
     enable_streaming: bool = True
 
@@ -523,6 +525,8 @@ class WidgetState(rx.State):
                 source_type=d.source_type,
                 state=d.state,
                 chunk_count=d.chunk_count,
+                classification=d.classification,
+                public_approved=d.public_approved,
                 selected=d.id in sel,
             )
             for d in self.available_docs
@@ -592,9 +596,8 @@ class WidgetState(rx.State):
             yield rx.redirect("/login")
             return
         if docs_res.ok and isinstance(docs_res.data, list):
-            ready_ids = [str(d.get("id") or "") for d in docs_res.data if d.get("state") == "ready"][:10]
-            self.new_selected_doc_ids = ready_ids
-            ready_set = set(ready_ids)
+            # F01: Never preselect documents automatically for public widgets.
+            self.new_selected_doc_ids = []
             self.new_available_docs = [
                 WidgetDocOption(
                     id=str(d.get("id") or ""),
@@ -602,7 +605,9 @@ class WidgetState(rx.State):
                     source_type=str(d.get("source_type") or "file"),
                     state=str(d.get("state") or "pending"),
                     chunk_count=int(d.get("chunk_count") or 0),
-                    selected=str(d.get("id") or "") in ready_set,
+                    classification=str(d.get("classification") or "L1_INTERNAL"),
+                    public_approved=bool(d.get("public_approved")),
+                    selected=False,
                 )
                 for d in docs_res.data
             ]
@@ -638,6 +643,8 @@ class WidgetState(rx.State):
                     source_type=str(d.get("source_type") or "file"),
                     state=str(d.get("state") or "pending"),
                     chunk_count=int(d.get("chunk_count") or 0),
+                    classification=str(d.get("classification") or "L1_INTERNAL"),
+                    public_approved=bool(d.get("public_approved")),
                     selected=False,
                 )
                 for d in docs_res.data
@@ -1027,6 +1034,8 @@ class WidgetState(rx.State):
                 source_type=d.source_type,
                 state=d.state,
                 chunk_count=d.chunk_count,
+                classification=d.classification,
+                public_approved=d.public_approved,
                 selected=d.id in cur,
             )
             for d in self.new_available_docs

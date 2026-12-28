@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from api.routes import auth, chats, documents, health, jobs, query, widget_public, widgets
 from core.config import clear_settings_cache, get_settings
 from core.rate_limiter import TokenBucketRateLimitMiddleware, close_shared_limiter
+from core.session_store import revocation_store
 from db.pool import pool
 
 logger = logging.getLogger(__name__)
@@ -18,10 +19,13 @@ logger = logging.getLogger(__name__)
 async def lifespan(app: FastAPI):
     clear_settings_cache()
     settings = get_settings()
+    if settings.rate_limit_backend == "redis" and settings.redis_url:
+        revocation_store.configure_redis(settings.redis_url)
     if not settings.supabase_url or not settings.supabase_anon_key:
         logger.warning("SUPABASE_URL / SUPABASE_ANON_KEY not set — auth endpoints will return 503 until configured.")
     yield
     close_shared_limiter()
+    revocation_store.close()
     health.close_redis_client()
     if pool.cache_info().currsize:
         pool().close()
@@ -48,7 +52,19 @@ def _allowed_cors_origins() -> list[str]:
     return deduped
 
 
+def _configure_logging() -> None:
+    """Ensure metadata-only retrieval telemetry INFO logs appear under uvicorn."""
+    target = logging.getLogger("services.rag_service")
+    target.setLevel(logging.INFO)
+    if not logging.getLogger().handlers and not target.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(levelname)s:%(name)s: %(message)s"))
+        target.addHandler(handler)
+        target.propagate = False
+
+
 def create_app() -> FastAPI:
+    _configure_logging()
     application = FastAPI(title="RAG Studio API", version="2.0.0", lifespan=lifespan)
     # Register rate limiter FIRST so CORSMiddleware wraps OUTSIDE it (429s keep CORS headers).
     application.add_middleware(TokenBucketRateLimitMiddleware)
@@ -57,7 +73,7 @@ def create_app() -> FastAPI:
         allow_origins=_allowed_cors_origins(),
         allow_credentials=False,
         allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "X-Widget-Session", "Accept"],
+        allow_headers=["Authorization", "Content-Type", "X-Widget-Session", "X-CSRF-Token", "Idempotency-Key", "Accept"],
         expose_headers=["X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset", "Retry-After", "ETag"],
         max_age=600,
     )

@@ -1,4 +1,4 @@
-"""Loader behavior tests; model inference is mocked, never downloaded."""
+"""Loader behavior tests for Unstructured element partitioning; ML models are mocked."""
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,18 +10,72 @@ import warnings
 from rag_pipeline import DataLoading as loader
 
 
+def _fake_element(text: str, category: str = "NarrativeText", *, page_number=None, element_id=None, parent_id=None):
+    meta = SimpleNamespace(page_number=page_number, parent_id=parent_id, text_as_html=None, image_base64=None)
+    return SimpleNamespace(
+        text=text,
+        category=category,
+        id=element_id,
+        metadata=meta,
+        to_dict=lambda: {"type": category, "text": text, "metadata": {"page_number": page_number}},
+    )
+
+
 class DataLoadingTests(unittest.TestCase):
-    def test_default_skips_figures_but_keeps_text(self):
-        parsed = Mock(pictures=[Mock()])
-        parsed.export_to_markdown.return_value = "Extracted text"
+    def test_text_reports_real_completion(self):
+        events = []
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "notes.txt"
+            path.write_text("Useful text", encoding="utf-8")
+            docs = loader.load_local_file(path, on_progress=lambda message, fraction, **counts: events.append(fraction))
+        self.assertEqual(docs[0].page_content, "Useful text")
+        self.assertEqual(events, [0, 1])
+
+    def test_parser_failure_never_reports_completion(self):
+        events = []
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "broken.pdf"
+            path.touch()
+            with patch.object(loader, "_partition_file", side_effect=ValueError("bad PDF")):
+                with self.assertRaises(ValueError):
+                    loader.load_local_file(path, on_progress=lambda message, fraction, **counts: events.append(fraction))
+        self.assertEqual(events, [0])
+
+    def test_default_skips_figures_and_preserves_element_metadata(self):
+        elements = [
+            _fake_element("Pricing", "Title", page_number=1, element_id="e1"),
+            _fake_element("Annual plans include support.", "NarrativeText", page_number=1, parent_id="e1"),
+        ]
         with TemporaryDirectory() as directory:
             path = Path(directory) / "report.pdf"
             path.touch()
-            with patch.object(loader, "_converted_document", return_value=parsed) as convert, patch.object(loader, "_image_documents") as images:
+            with patch.object(loader, "_partition_file", return_value=elements) as part, patch.object(
+                loader, "_extract_image_descriptions"
+            ) as images:
                 docs = loader.load_local_file(path)
-            self.assertEqual(docs[0].page_content, "Extracted text")
+            self.assertEqual(len(docs), 2)
+            self.assertEqual(docs[0].metadata["category"], "Title")
+            self.assertEqual(docs[0].metadata["page"], 1)
+            self.assertEqual(docs[1].metadata["parent_id"], "e1")
             images.assert_not_called()
-            convert.assert_called_once_with(path.resolve(), process_images=False)
+            part.assert_called_once_with(path.resolve(), process_images=False)
+
+    def test_furniture_deduplicates_running_headers_and_keeps_unique_footer(self):
+        elements = [
+            _fake_element("Company Header", "Header", page_number=1),
+            _fake_element("Page 1 of 2", "Footer", page_number=1),
+            _fake_element("Main content.", "NarrativeText", page_number=1),
+            _fake_element("Company Header", "Header", page_number=2),
+            _fake_element("Email: info@example.com", "Footer", page_number=2),
+            _fake_element("Page 2 of 2", "Footer", page_number=2),
+            _fake_element("", "PageBreak", page_number=2),
+        ]
+        docs = loader._elements_to_documents(elements, {"source": "doc.pdf", "format": ".pdf"})
+        texts = [d.page_content for d in docs]
+        self.assertEqual(texts.count("Company Header"), 1)
+        self.assertIn("Email: info@example.com", texts)
+        self.assertNotIn("Page 1 of 2", texts)
+        self.assertNotIn("Page 2 of 2", texts)
 
     def test_default_skips_standalone_images(self):
         with TemporaryDirectory() as directory:
@@ -38,10 +92,7 @@ class DataLoadingTests(unittest.TestCase):
             self.assertEqual(loader.describe_image(image), "A diagram")
         arguments = pipeline.call_args.kwargs
         self.assertNotIn("images", arguments)
-        self.assertIs(
-            arguments["text"][0]["content"][0]["image"],
-            image.convert.return_value,
-        )
+        self.assertIs(arguments["text"][0]["content"][0]["image"], image.convert.return_value)
 
     def test_recursive_text_and_source_metadata(self):
         with TemporaryDirectory() as directory:
@@ -69,34 +120,6 @@ class DataLoadingTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             with self.assertRaisesRegex(ValueError, "No readable documents"):
                 loader.load_data_folder(directory)
-
-    def test_tables_and_figure_metadata(self):
-        table = "# Results\n\n| A | B |\n| --- | --- |\n| 1 | 2 |"
-        picture = Mock(prov=[SimpleNamespace(page_no=3)])
-        parsed = Mock(pictures=[picture])
-        parsed.export_to_markdown.return_value = table
-        with TemporaryDirectory() as directory:
-            path = Path(directory) / "report.pdf"
-            path.touch()
-            with patch.object(loader, "_converted_document", return_value=parsed), patch.object(
-                loader, "_image_documents", return_value=[]
-            ) as image_loader:
-                docs = loader.load_local_file(path, process_images=True)
-            self.assertEqual(docs[0].page_content, table)
-            self.assertEqual(image_loader.call_args.args[1]["page"], 3)
-            self.assertEqual(image_loader.call_args.args[1]["figure"], 1)
-
-    def test_figure_failure_keeps_extracted_document(self):
-        parsed = Mock(pictures=[Mock(prov=[])])
-        parsed.export_to_markdown.return_value = "Keep this text"
-        with TemporaryDirectory() as directory:
-            path = Path(directory) / "report.docx"
-            path.touch()
-            with patch.object(loader, "_converted_document", return_value=parsed), patch.object(
-                loader, "_image_documents", side_effect=RuntimeError("model unavailable")
-            ), self.assertWarnsRegex(UserWarning, "Could not process figure"):
-                docs = loader.load_local_file(path, process_images=True)
-            self.assertEqual(docs[0].page_content, "Keep this text")
 
 
 if __name__ == "__main__":

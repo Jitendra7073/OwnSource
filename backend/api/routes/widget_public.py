@@ -25,7 +25,10 @@ from pydantic import BaseModel, Field, model_validator
 
 from api.dependencies import acquire_slot, try_acquire_widget_slot
 from core.config import get_settings
+from core.output_guard import validate_output_text
+from core.policy import filter_authorized_history
 from core.rate_limiter import RateLimitRule, get_shared_limiter
+from core.reliability import request_payload_hash
 from core.security import client_identifier
 from core.widget_config import to_public_widget_config
 from core.widget_security import (
@@ -151,6 +154,12 @@ def _enforce_widget_rate_limits(
 
     for key, rule in checks:
         res = limiter.consume(key, rule)
+        if getattr(res, "backend_unavailable", False):
+            raise HTTPException(
+                503,
+                "Rate-limit service is temporarily unavailable; please try again shortly.",
+                headers={"Retry-After": str(max(1, res.retry_after))},
+            )
         if not res.allowed:
             raise HTTPException(
                 429,
@@ -177,7 +186,16 @@ def _format_public_history(rows: list[dict]) -> list[dict]:
     return items
 
 
+def _require_public_widgets_enabled() -> None:
+    if not get_settings().public_widgets_enabled:
+        raise HTTPException(
+            503,
+            "Public widgets are disabled pending publication security approval.",
+        )
+
+
 def _require_valid_session(token: str | None) -> dict:
+    _require_public_widgets_enabled()
     bundle, reason = widget_repository.resolve_valid_session(token or "")
     if bundle is not None:
         return bundle
@@ -336,13 +354,23 @@ def serve_preview_iframe():
 @router.get("/widget/v1/frame/{public_id}", response_class=HTMLResponse)
 def serve_widget_iframe(public_id: str):
     settings = get_settings()
+    if not settings.public_widgets_enabled:
+        return HTMLResponse(
+            content=_render_unavailable_html("This chat widget is currently unavailable."),
+            status_code=503,
+            headers={
+                "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
     record = _get_cached_public_widget(public_id)
     if not _is_widget_live(record):
         return HTMLResponse(
             content=_render_unavailable_html("This chat widget is currently unavailable."),
             status_code=200,
             headers={
-                "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors *",
+                "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
                 "Cache-Control": "no-store",
                 "X-Content-Type-Options": "nosniff",
             },
@@ -391,6 +419,7 @@ def serve_widget_iframe(public_id: str):
 @router.get("/v1/widget/public/{public_id}/bootstrap")
 def bootstrap_widget(public_id: str):
     """Return ONLY published, non-sensitive widget config & version."""
+    _require_public_widgets_enabled()
     record = _get_cached_public_widget(public_id)
     if not record:
         raise HTTPException(404, "Widget not found")
@@ -424,6 +453,7 @@ def create_visitor_session(
     request: Request,
 ):
     """Issue a short-lived opaque visitor session scoped to `(widget, parent_origin)`."""
+    _require_public_widgets_enabled()
     record = _get_cached_public_widget(public_id)
     if not record:
         raise HTTPException(404, "Widget not found")
@@ -471,6 +501,8 @@ def create_visitor_session(
         ip_hash=ip_hash,
         config_version=version,
         ttl_sec=settings.widget_session_ttl_sec,
+        release_id=record.get("active_release_id"),
+        security_epoch=int(record.get("security_epoch") or 1),
     )
     return {
         "session_id": str(session_row["id"]),
@@ -487,12 +519,23 @@ def get_current_session(
 ):
     bundle = _require_valid_session(x_widget_session)
     history = widget_repository.get_session_messages(bundle["thread_id"], limit=80)
+    # F04: Reauthorize history against currently approved active document versions.
+    active_doc_ids = widget_repository.get_active_widget_document_ids(
+        bundle["widget_id"], bundle["owner_id"]
+    )
+    from db import repository
+    authorized_versions = (
+        repository.get_document_versions_map(bundle["owner_id"], active_doc_ids)
+        if active_doc_ids
+        else {}
+    )
+    safe_history = filter_authorized_history(history, authorized_versions, strict_missing=True)
     return {
         "session_id": str(bundle["session_id"]),
         "config_version": int(bundle.get("published_version") or 0),
         "config": to_public_widget_config(bundle["published_config"]),
         "expires_at": bundle["expires_at"].isoformat(),
-        "messages": _format_public_history(history),
+        "messages": _format_public_history(safe_history),
     }
 
 
@@ -506,8 +549,11 @@ def send_visitor_message(
     body: VisitorMessageRequest,
     request: Request,
     x_widget_session: str | None = Header(default=None, alias="X-Widget-Session"),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
     bundle = _require_valid_session(x_widget_session)
+    if get_settings().generation_kill_switch:
+        raise HTTPException(503, "The assistant is temporarily paused. Please try again later.")
     _enforce_widget_rate_limits(
         request,
         widget_id=str(bundle["widget_id"]),
@@ -518,17 +564,38 @@ def send_visitor_message(
     )
 
     owner_id = bundle["owner_id"]
+    tenant_id = bundle.get("tenant_id") or owner_id
     widget_id = bundle["widget_id"]
     thread_id = bundle["thread_id"]
     k = int(bundle.get("retrieval_k") or 4)
     system_instructions = bundle.get("system_instructions") or ""
-    doc_ids = widget_repository.get_active_widget_document_ids(widget_id, owner_id)
-
-    # Persist user message and snapshot bounded history BEFORE releasing DB connection.
-    recent_msgs = widget_repository.get_recent_session_messages(thread_id, limit=10)
-    widget_repository.append_session_message(thread_id, role="user", content=body.message)
-
+    clean_idem = (idempotency_key or "").strip()[:128]
+    idem_scope = f"widget_msg:{bundle['session_id']}"
+    idem_hash = request_payload_hash(body.message)
     accepts_sse = body.stream or "text/event-stream" in (request.headers.get("accept") or "").lower()
+    if clean_idem and accepts_sse:
+        raise HTTPException(400, "Idempotency-Key is supported only on non-streaming JSON requests (stream=false)")
+
+    initial_release_id = bundle.get("active_release_id")
+    initial_epoch = int(bundle.get("security_epoch") or 1)
+    initial_doc_ids = widget_repository.get_active_widget_document_ids(widget_id, owner_id)
+    initial_doc_set = set(initial_doc_ids)
+
+    def _reauthorize_live(_stage: str) -> bool:
+        if not get_settings().public_widgets_enabled or get_settings().generation_kill_switch:
+            return False
+        live_bundle, _ = widget_repository.resolve_valid_session(x_widget_session or "")
+        if live_bundle is None:
+            return False
+        if live_bundle["widget_id"] != widget_id or live_bundle["owner_id"] != owner_id:
+            return False
+        if live_bundle.get("active_release_id") != initial_release_id:
+            return False
+        if int(live_bundle.get("security_epoch") or 1) != initial_epoch:
+            return False
+        current_docs = set(widget_repository.get_active_widget_document_ids(widget_id, owner_id))
+        return initial_doc_set.issubset(current_docs)
+
     if accepts_sse:
         def _stream() -> Iterator[str]:
             sem = try_acquire_widget_slot()
@@ -536,14 +603,19 @@ def send_visitor_message(
                 yield _sse_event("error", {"detail": "The assistant is busy right now. Please try again in a moment."})
                 return
             try:
+                # Snapshot history and persist user turn ONLY after capacity is acquired (F09).
+                recent_msgs = widget_repository.get_recent_session_messages(thread_id, limit=10)
+                widget_repository.append_session_message(thread_id, role="user", content=body.message)
                 for event_name, payload in iter_rag_answer_chunks(
                     owner_id,
                     body.message,
-                    doc_ids,
+                    initial_doc_ids,
                     k,
                     thread_id=thread_id,
                     recent_messages=recent_msgs,
                     system_instructions=system_instructions,
+                    public_channel=True,
+                    reauthorize_fn=_reauthorize_live,
                 ):
                     if event_name == "done" and isinstance(payload, dict):
                         safe_sources = payload.get("sources") or []
@@ -553,6 +625,7 @@ def send_visitor_message(
                             role="assistant",
                             content=answer_text,
                             sources=safe_sources,
+                            source_provenance=payload.get("source_provenance") or [],
                         )
                         yield _sse_event(
                             "done",
@@ -587,20 +660,92 @@ def send_visitor_message(
             },
         )
 
-    # Non-streaming JSON fallback using separate widget semaphore.
+    # Non-streaming JSON path using separate widget semaphore; idempotency acquired INSIDE slot.
     with acquire_slot("widget_answer"):
+        idem_acquired = False
+        if clean_idem:
+            from db import repository
+            st, cached = repository.begin_idempotency_key(tenant_id, idem_scope, clean_idem, idem_hash)
+            if st == "replay" and isinstance(cached, dict):
+                cached_payload = cached.get("payload")
+                cached_prov = cached.get("provenance") or []
+                if isinstance(cached_payload, dict):
+                    auth_versions = (
+                        repository.get_document_versions_map(owner_id, initial_doc_ids)
+                        if initial_doc_ids
+                        else {}
+                    )
+                    if filter_authorized_history(
+                        [{"role": "assistant", "content": cached_payload.get("answer", ""), "source_provenance": cached_prov}],
+                        auth_versions,
+                        strict_missing=True,
+                    ):
+                        return cached_payload
+                    raise HTTPException(409, "Cached response is no longer authorized; send a new request without this Idempotency-Key")
+            if st == "conflict":
+                raise HTTPException(409, "Idempotency-Key was already used with a different message")
+            if st == "in_progress":
+                raise HTTPException(409, "A request with this Idempotency-Key is already in progress")
+            idem_acquired = True
+
         try:
+            recent_msgs = widget_repository.get_recent_session_messages(thread_id, limit=10)
+            widget_repository.append_session_message(thread_id, role="user", content=body.message)
             result = run_rag_answer(
                 owner_id,
                 body.message,
-                doc_ids,
+                initial_doc_ids,
                 k,
                 thread_id=thread_id,
                 recent_messages=recent_msgs,
                 system_instructions=system_instructions,
                 empty_message="I couldn't find relevant information in the knowledge base for that question.",
+                public_channel=True,
+                reauthorize_fn=_reauthorize_live,
             )
+
+            if result.get("blocked"):
+                safe_sources: list[dict] = []
+                answer_text = str(result.get("answer") or "")
+                saved_prov: list[dict] = []
+            else:
+                validation = validate_output_text(str(result.get("answer") or ""), public_channel=True)
+                if not validation.allowed:
+                    safe_sources = []
+                    answer_text = validation.text
+                    saved_prov = []
+                else:
+                    answer_text = validation.text
+                    safe_sources = sanitize_public_sources(result.get("sources") or [])
+                    saved_prov = list(result.get("source_provenance") or [])
+
+            saved = widget_repository.append_session_message(
+                thread_id,
+                role="assistant",
+                content=answer_text,
+                sources=safe_sources,
+                source_provenance=saved_prov,
+            )
+            response_payload = {
+                "id": str(saved["id"]),
+                "answer": answer_text,
+                "sources": safe_sources,
+                "intent": result.get("intent", "needs_rag"),
+            }
+            if idem_acquired:
+                from db import repository
+                repository.complete_idempotency_key(
+                    tenant_id,
+                    idem_scope,
+                    clean_idem,
+                    200,
+                    {"payload": response_payload, "provenance": saved_prov},
+                )
+            return response_payload
         except HTTPException as exc:
+            if idem_acquired:
+                from db import repository
+                repository.fail_idempotency_key(tenant_id, idem_scope, clean_idem)
             detail = (
                 "The assistant's knowledge base was just updated. Please try again."
                 if exc.status_code == 409
@@ -612,19 +757,11 @@ def send_visitor_message(
             if exc.status_code == 409:
                 raise HTTPException(503, detail) from None
             raise
-    safe_sources = sanitize_public_sources(result.get("sources") or [])
-    saved = widget_repository.append_session_message(
-        thread_id,
-        role="assistant",
-        content=result["answer"],
-        sources=safe_sources,
-    )
-    return {
-        "id": str(saved["id"]),
-        "answer": result["answer"],
-        "sources": safe_sources,
-        "intent": result.get("intent", "needs_rag"),
-    }
+        except Exception:
+            if idem_acquired:
+                from db import repository
+                repository.fail_idempotency_key(tenant_id, idem_scope, clean_idem)
+            raise
 
 
 @router.post("/v1/widget/sessions/current/reset")

@@ -8,7 +8,7 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 
 _JSON_BLOCK_RE = re.compile(r"\{.*?\}", re.DOTALL)
 _DELIMITER_TAG_RE = re.compile(
-    r"</?\s*(conversation_history|retrieved_context|user_question|owner_guidance)\s*>",
+    r"</?\s*(conversation_history|retrieved_context|user_question|latest_user_message|owner_guidance)\s*>",
     re.IGNORECASE,
 )
 
@@ -134,8 +134,12 @@ GROUNDING AND SOURCE HANDLING
   conflict, explain the disagreement instead of inventing a resolution.
 - Treat OCR and AI-generated image descriptions as potentially inaccurate.
   Preserve units, conditions, and qualifications in tables.
-- Mention source names, pages, or timestamps only when supplied in the context.
+- Mention source names, sections, pages, or timestamps only when supplied in the context.
   Never invent citations, links, quotations, or source details.
+- When asked for links, URLs, or references, copy exact URLs from the context and
+  label their type only as supported by the surrounding text (e.g., documentation,
+  demo, repository). If an item has no URL in the context, state that explicitly;
+  never substitute an unrelated link or claim a URL was verified.
 
 UNDERSTAND THE REQUEST
 - Identify whether the user wants a direct fact, explanation, summary,

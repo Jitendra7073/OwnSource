@@ -117,15 +117,26 @@ async def _get_shared_client() -> httpx.AsyncClient:
 
 
 class RagBackendClient:
-    def __init__(self, base_url: str, access_token: str = "", *, timeout: float = 120.0) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        access_token: str = "",
+        *,
+        csrf_token: str = "",
+        timeout: float = 120.0,
+    ) -> None:
         self.base_url = (base_url or "http://127.0.0.1:8000").rstrip("/")
         self.access_token = (access_token or "").strip()
+        self.csrf_token = (csrf_token or "").strip()
         self.timeout = timeout
 
-    def _headers(self, *, auth: bool = True) -> dict[str, str]:
+    def _headers(self, *, auth: bool = True, method: str = "GET") -> dict[str, str]:
+        hdrs: dict[str, str] = {}
         if auth and self.access_token:
-            return {"Authorization": f"Bearer {self.access_token}"}
-        return {}
+            hdrs["Authorization"] = f"Bearer {self.access_token}"
+        if self.csrf_token and method.upper() in {"POST", "PUT", "PATCH", "DELETE"}:
+            hdrs["X-CSRF-Token"] = self.csrf_token
+        return hdrs
 
     async def _request(
         self,
@@ -137,7 +148,7 @@ class RagBackendClient:
         **kwargs: Any,
     ) -> ApiResult:
         url = f"{self.base_url}{path}"
-        headers = {**self._headers(auth=auth), **kwargs.pop("headers", {})}
+        headers = {**self._headers(auth=auth, method=method), **kwargs.pop("headers", {})}
         try:
             client = await _get_shared_client()
             response = await client.request(
@@ -242,17 +253,36 @@ class RagBackendClient:
         offset: int = 0,
         include_deleted: bool = False,
         only_deleted: bool = False,
+        search: str = "",
     ) -> ApiResult:
+        params: dict[str, Any] = {
+            "limit": limit,
+            "offset": offset,
+            "include_deleted": str(include_deleted).lower(),
+            "only_deleted": str(only_deleted).lower(),
+        }
+        clean_search = (search or "").strip()
+        if clean_search:
+            params["search"] = clean_search
         return await self._request(
             "GET",
             "/v1/documents",
-            params={
-                "limit": limit,
-                "offset": offset,
-                "include_deleted": str(include_deleted).lower(),
-                "only_deleted": str(only_deleted).lower(),
-            },
+            params=params,
             timeout=20.0,
+        )
+
+    async def update_document_classification(
+        self,
+        document_id: str,
+        *,
+        classification: str,
+        public_approved: bool = False,
+    ) -> ApiResult:
+        return await self._request(
+            "PATCH",
+            f"/v1/documents/{document_id}/classification",
+            json={"classification": classification, "public_approved": public_approved},
+            timeout=15.0,
         )
 
     async def document_summary(self) -> ApiResult:
@@ -395,6 +425,7 @@ class RagBackendClient:
         mode: str = "answers",
         error: str = "",
         sources: list[dict] | None = None,
+        source_provenance: list[dict] | None = None,
         auto_title: str | None = None,
     ) -> ApiResult:
         payload: dict[str, Any] = {
@@ -404,6 +435,8 @@ class RagBackendClient:
             "error": error,
             "sources": sources or [],
         }
+        if source_provenance:
+            payload["source_provenance"] = source_provenance
         if auto_title:
             payload["auto_title"] = auto_title
         return await self._request("POST", f"/v1/chats/{thread_id}/messages", json=payload, timeout=20.0)

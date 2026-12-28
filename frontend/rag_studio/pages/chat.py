@@ -33,7 +33,7 @@ _ENTER_SEND_SCRIPT = """
     el.style.height = Math.min(el.scrollHeight, 142) + 'px';
   }, true);
 
-  // Chrome-style visual preview popover on hover; clicking opens normally in a new tab
+  // Zero-egress local link hovercard (F10): never sends URLs or hostnames to external services.
   var hoverEl = null;
 
   function hideHover() {
@@ -41,11 +41,11 @@ _ENTER_SEND_SCRIPT = """
   }
   function positionCard(card, anchor) {
     var r = anchor.getBoundingClientRect();
-    var cw = 340;
-    var ch = 264;
+    var cw = 320;
+    var ch = 96;
     var left = Math.min(window.innerWidth - cw - 12, Math.max(12, r.left));
-    var top = r.bottom + 10;
-    if (top + ch > window.innerHeight) top = Math.max(12, r.top - ch - 10);
+    var top = r.bottom + 8;
+    if (top + ch > window.innerHeight) top = Math.max(12, r.top - ch - 8);
     card.style.left = left + 'px';
     card.style.top = top + 'px';
   }
@@ -58,56 +58,16 @@ _ENTER_SEND_SCRIPT = """
     var card = document.createElement('div');
     card.className = 'rag-link-hovercard';
 
-    // Mini Chrome top bar
     var chrome = document.createElement('div');
     chrome.className = 'rag-link-hovercard-chrome';
-    var dots = document.createElement('div');
-    dots.className = 'rag-browser-dots';
-    ['#ff5f57', '#febc2e', '#28c840'].forEach(function(c) {
-      var d = document.createElement('span');
-      d.className = 'rag-browser-dot';
-      d.style.width = '7px';
-      d.style.height = '7px';
-      d.style.background = c;
-      dots.appendChild(d);
-    });
     var row = document.createElement('div');
     row.className = 'rag-link-hovercard-row';
-    var fav = document.createElement('img');
-    fav.className = 'rag-link-hovercard-favicon';
-    fav.src = 'https://www.google.com/s2/favicons?domain=' + encodeURIComponent(host) + '&sz=32';
-    fav.alt = '';
     var h = document.createElement('span');
     h.className = 'rag-link-hovercard-host';
     h.textContent = host;
-    row.appendChild(fav);
     row.appendChild(h);
-    chrome.appendChild(dots);
     chrome.appendChild(row);
 
-    // Visual webpage screenshot preview
-    var shot = document.createElement('div');
-    shot.className = 'rag-link-hovercard-shot';
-    var fallback = document.createElement('span');
-    fallback.className = 'rag-link-hovercard-shot-fallback';
-    fallback.textContent = 'Loading preview…';
-    shot.appendChild(fallback);
-
-    var shotImg = document.createElement('img');
-    shotImg.className = 'rag-link-hovercard-shot-img';
-    shotImg.style.display = 'none';
-    shotImg.alt = host + ' preview';
-    shotImg.onload = function() {
-      fallback.remove();
-      shotImg.style.display = 'block';
-    };
-    shotImg.onerror = function() {
-      fallback.textContent = 'Preview unavailable';
-    };
-    shotImg.src = 'https://api.microlink.io/?url=' + encodeURIComponent(href) + '&screenshot=true&meta=false&embed=screenshot.url';
-    shot.appendChild(shotImg);
-
-    // Footer with URL
     var footer = document.createElement('div');
     footer.className = 'rag-link-hovercard-footer';
     var u = document.createElement('div');
@@ -116,7 +76,6 @@ _ENTER_SEND_SCRIPT = """
     footer.appendChild(u);
 
     card.appendChild(chrome);
-    card.appendChild(shot);
     card.appendChild(footer);
     document.body.appendChild(card);
     positionCard(card, anchor);

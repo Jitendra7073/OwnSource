@@ -11,12 +11,14 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.security import HTTPAuthorizationCredentials
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from api.dependencies import CurrentUser, bearer_scheme, protected
 from api.schemas import IngestionOptions, JobAccepted, RetrievalToggleRequest, YouTubeRequest
+from core.audit import emit_audit_event
 from core.auth import verify_supabase_token
 from core.config import get_settings
+from core.policy import Classification, Principal, ResourceAttributes, authorize
 from core.security import sign_preview_token, verify_preview_token
 from db import repository
 from services.storage import UploadTooLarge, delete_original, generate_signed_preview_url, stage_upload
@@ -141,6 +143,7 @@ def list_documents(
     offset: Annotated[int, Query(ge=0)] = 0,
     include_deleted: Annotated[bool, Query()] = False,
     only_deleted: Annotated[bool, Query()] = False,
+    search: Annotated[str | None, Query(max_length=120)] = None,
 ):
     return repository.list_documents(
         user.user_id,
@@ -148,6 +151,7 @@ def list_documents(
         offset=offset,
         include_deleted=include_deleted,
         only_deleted=only_deleted,
+        search=search,
     )
 
 
@@ -179,7 +183,7 @@ def get_document(user: CurrentUser, document_id: UUID):
 @router.get("/{document_id}/preview-url", dependencies=protected)
 def get_document_preview_url(user: CurrentUser, document_id: UUID):
     document = repository.document_status(user.user_id, document_id)
-    if not document:
+    if not document or document.get("deleted_at") is not None or document.get("lifecycle_state") in {"tombstoned", "quarantined"}:
         raise HTTPException(404, "Document not found")
     if document["source_type"] == "youtube":
         video_id = document["source_ref"]
@@ -266,7 +270,7 @@ def get_document_preview_url(user: CurrentUser, document_id: UUID):
 @router.get("/{document_id}/transcript", dependencies=protected)
 def get_document_transcript(user: CurrentUser, document_id: UUID):
     document = repository.document_status(user.user_id, document_id)
-    if not document:
+    if not document or document.get("deleted_at") is not None or document.get("lifecycle_state") in {"tombstoned", "quarantined"}:
         raise HTTPException(404, "Document not found")
     rows = repository.get_document_chunks(user.user_id, document_id)
     return {
@@ -300,7 +304,12 @@ def stream_local_document_file(
         raise HTTPException(401, "Missing Bearer access token or valid preview signature")
 
     document = repository.document_status(owner_id, document_id)
-    if not document or document["source_type"] != "file":
+    if (
+        not document
+        or document["source_type"] != "file"
+        or document.get("deleted_at") is not None
+        or document.get("lifecycle_state") in {"tombstoned", "quarantined"}
+    ):
         raise HTTPException(404, "Document file not found")
     storage_root = get_settings().storage_dir.resolve()
     path = Path(document["source_ref"]).resolve()
@@ -321,6 +330,82 @@ def toggle_retrieval(user: CurrentUser, document_id: UUID, body: RetrievalToggle
     updated = repository.set_document_retrieval(user.user_id, document_id, body.retrieval_enabled)
     if not updated:
         raise HTTPException(404, "Active document not found (restore from trash first)")
+    return updated
+
+
+class ClassificationUpdateRequest(BaseModel):
+    classification: str
+    public_approved: bool = False
+
+
+@router.patch("/{document_id}/classification", dependencies=protected)
+def update_classification(user: CurrentUser, document_id: UUID, body: ClassificationUpdateRequest):
+    principal = Principal.personal_user(user.user_id, session_id=user.session_id)
+    target_class = Classification.parse(body.classification)
+    decision = authorize(
+        principal,
+        "document:classify",
+        ResourceAttributes(
+            resource_id=document_id,
+            tenant_id=user.user_id,
+            owner_id=user.user_id,
+            classification=target_class,
+        ),
+    )
+    if not decision.allow:
+        emit_audit_event(
+            "document_classify_denied",
+            decision="deny",
+            principal_hash=principal.fingerprint(),
+            tenant_id=user.user_id,
+            resource_type="document",
+            resource_id=document_id,
+            rule_id=decision.rule_id,
+        )
+        raise HTTPException(403, decision.reason)
+    if body.public_approved:
+        approve_decision = authorize(
+            principal,
+            "document:approve_public",
+            ResourceAttributes(
+                resource_id=document_id,
+                tenant_id=user.user_id,
+                owner_id=user.user_id,
+                classification=target_class,
+            ),
+        )
+        if not approve_decision.allow:
+            emit_audit_event(
+                "document_public_approval_denied",
+                decision="deny",
+                principal_hash=principal.fingerprint(),
+                tenant_id=user.user_id,
+                resource_type="document",
+                resource_id=document_id,
+                rule_id=approve_decision.rule_id,
+            )
+            raise HTTPException(422, approve_decision.reason)
+    try:
+        updated = repository.set_document_classification(
+            user.user_id,
+            document_id,
+            classification=body.classification,
+            public_approved=body.public_approved,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    if not updated:
+        raise HTTPException(404, "Active document not found")
+    emit_audit_event(
+        "document_classification_updated",
+        decision="allow",
+        principal_hash=principal.fingerprint(),
+        tenant_id=user.user_id,
+        resource_type="document",
+        resource_id=document_id,
+        policy_version=updated.get("policy_version"),
+        metadata={"classification": updated.get("classification"), "public_approved": bool(updated.get("public_approved"))},
+    )
     return updated
 
 
@@ -349,16 +434,43 @@ def purge_document(user: CurrentUser, document_id: UUID, force: Annotated[bool, 
         raise HTTPException(404, "Document not found")
     if status == "not_trashed":
         raise HTTPException(409, "Move the document to trash first, or pass ?force=true")
-    storage_cleanup = {"cloud_deleted": False, "local_deleted": False}
+    storage_cleanup = {"cloud_deleted": True, "local_deleted": True}
+    cleanup_ok = True
+    cleanup_error = None
     if result["source_type"] == "file":
-        storage_cleanup = delete_original(
-            result.get("cloud_public_id"),
-            result.get("source_ref"),
-            storage_parts=result.get("storage_parts"),
+        try:
+            storage_cleanup = delete_original(
+                result.get("cloud_public_id"),
+                result.get("source_ref"),
+                storage_parts=result.get("storage_parts"),
+            )
+            needs_cloud = bool(result.get("cloud_public_id") or result.get("storage_parts"))
+            cleanup_ok = (not needs_cloud) or bool(storage_cleanup.get("cloud_deleted"))
+            if not cleanup_ok:
+                cleanup_error = "external_object_delete_incomplete"
+        except Exception as exc:
+            cleanup_ok = False
+            cleanup_error = f"{type(exc).__name__}"
+            storage_cleanup = {"cloud_deleted": False, "local_deleted": False}
+    deletion_job_id = result.get("deletion_job_id")
+    if deletion_job_id:
+        repository.mark_deletion_job_result(
+            deletion_job_id,
+            succeeded=cleanup_ok,
+            error=cleanup_error,
         )
+    emit_audit_event(
+        "document_permanent_delete",
+        decision="tombstone",
+        tenant_id=user.user_id,
+        resource_type="document",
+        resource_id=document_id,
+        metadata={"cleanup_ok": cleanup_ok, "deletion_job_id": str(deletion_job_id) if deletion_job_id else None},
+    )
     return {
-        "status": "deleted",
+        "status": "deleted" if cleanup_ok else "deletion_pending_cleanup",
         "document_id": document_id,
+        "deletion_job_id": deletion_job_id,
         "deleted_chunks": result["deleted_chunks"],
         **storage_cleanup,
     }

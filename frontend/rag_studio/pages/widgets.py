@@ -586,7 +586,16 @@ def _doc_row(doc: WidgetDocOption) -> rx.Component:
         ),
         rx.vstack(
             rx.text(doc.name, size="2", weight="medium", color=rx.color("gray", 12), truncate=True, width="100%"),
-            rx.text(f"{doc.source_type} · {doc.chunk_count} chunks · {doc.state}", size="1", color=rx.color("gray", 10)),
+            rx.hstack(
+                rx.text(f"{doc.source_type} · {doc.chunk_count} chunks · {doc.state}", size="1", color=rx.color("gray", 10)),
+                rx.cond(
+                    doc.public_approved,
+                    rx.badge("L0 Public Approved", size="1", variant="soft", color_scheme="green"),
+                    rx.badge(doc.classification, size="1", variant="surface", color_scheme="gray"),
+                ),
+                spacing="2",
+                align="center",
+            ),
             spacing="0",
             align="start",
             min_width="0",
@@ -1363,7 +1372,16 @@ def _new_doc_row(doc: WidgetDocOption) -> rx.Component:
         ),
         rx.vstack(
             rx.text(doc.name, size="2", weight="medium", color=rx.color("gray", 12), truncate=True, width="100%"),
-            rx.text(f"{doc.source_type} · {doc.chunk_count} chunks · {doc.state}", size="1", color=rx.color("gray", 10)),
+            rx.hstack(
+                rx.text(f"{doc.source_type} · {doc.chunk_count} chunks · {doc.state}", size="1", color=rx.color("gray", 10)),
+                rx.cond(
+                    doc.public_approved,
+                    rx.badge("L0 Public Approved", size="1", variant="soft", color_scheme="green"),
+                    rx.badge(doc.classification, size="1", variant="surface", color_scheme="gray"),
+                ),
+                spacing="2",
+                align="center",
+            ),
             spacing="0",
             align="start",
             min_width="0",

@@ -9,7 +9,9 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from api.dependencies import CurrentUser, protected
+from core.audit import emit_audit_event
 from core.config import get_settings
+from core.policy import Classification, Principal, ResourceAttributes, authorize
 from core.widget_config import default_widget_config_dict, to_public_widget_config, validate_widget_config
 from core.widget_security import build_frame_ancestors_csp, normalize_origin_rule
 from db import widget_repository
@@ -273,10 +275,59 @@ def update_widget(user: CurrentUser, widget_id: UUID, body: WidgetUpdateRequest)
 
 @router.post("/{widget_id}/publish")
 def publish_widget(user: CurrentUser, widget_id: UUID):
-    row = widget_repository.publish_widget(user.user_id, widget_id)
+    if not get_settings().public_widgets_enabled:
+        raise HTTPException(
+            503,
+            "Widget publishing is paused until public-document approval (P1) is enabled. "
+            "Set PUBLIC_WIDGETS_ENABLED=true only in isolated non-confidential environments.",
+        )
+    principal = Principal.personal_user(user.user_id, session_id=user.session_id)
+    decision = authorize(
+        principal,
+        "widget:publish",
+        ResourceAttributes(
+            resource_id=widget_id,
+            tenant_id=user.user_id,
+            owner_id=user.user_id,
+            classification=Classification.L0_PUBLIC,
+        ),
+    )
+    if not decision.allow:
+        emit_audit_event(
+            "widget_publish_denied",
+            decision="deny",
+            principal_hash=principal.fingerprint(),
+            tenant_id=user.user_id,
+            resource_type="widget",
+            resource_id=widget_id,
+            rule_id=decision.rule_id,
+        )
+        raise HTTPException(403, decision.reason)
+    try:
+        row = widget_repository.publish_widget(user.user_id, widget_id)
+    except ValueError as exc:
+        emit_audit_event(
+            "widget_publish_rejected",
+            decision="deny",
+            principal_hash=principal.fingerprint(),
+            tenant_id=user.user_id,
+            resource_type="widget",
+            resource_id=widget_id,
+            rule_id="PUBLIC_APPROVAL_REQUIRED",
+        )
+        raise HTTPException(409, str(exc)) from None
     if not row:
         raise HTTPException(404, "Widget not found")
     widget_cache.invalidate(row["public_id"])
+    emit_audit_event(
+        "widget_published",
+        decision="allow",
+        principal_hash=principal.fingerprint(),
+        tenant_id=user.user_id,
+        resource_type="widget",
+        resource_id=widget_id,
+        metadata={"published_version": int(row.get("published_version") or 0)},
+    )
     return _format_widget(row)
 
 
@@ -298,6 +349,33 @@ def list_versions(user: CurrentUser, widget_id: UUID):
 
 @router.post("/{widget_id}/rollback")
 def rollback_widget(user: CurrentUser, widget_id: UUID, body: WidgetRollbackRequest):
+    if not get_settings().public_widgets_enabled:
+        raise HTTPException(
+            503,
+            "Widget rollback/publishing is paused until public-document approval is enabled.",
+        )
+    principal = Principal.personal_user(user.user_id, session_id=user.session_id)
+    decision = authorize(
+        principal,
+        "widget:publish",
+        ResourceAttributes(
+            resource_id=widget_id,
+            tenant_id=user.user_id,
+            owner_id=user.user_id,
+            classification=Classification.L0_PUBLIC,
+        ),
+    )
+    if not decision.allow:
+        emit_audit_event(
+            "widget_rollback_denied",
+            decision="deny",
+            principal_hash=principal.fingerprint(),
+            tenant_id=user.user_id,
+            resource_type="widget",
+            resource_id=widget_id,
+            rule_id=decision.rule_id,
+        )
+        raise HTTPException(403, decision.reason)
     try:
         row = widget_repository.rollback_widget_version(
             user.user_id,
@@ -307,14 +385,39 @@ def rollback_widget(user: CurrentUser, widget_id: UUID, body: WidgetRollbackRequ
         )
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from None
+    except ValueError as exc:
+        emit_audit_event(
+            "widget_rollback_rejected",
+            decision="deny",
+            principal_hash=principal.fingerprint(),
+            tenant_id=user.user_id,
+            resource_type="widget",
+            resource_id=widget_id,
+            rule_id="PUBLIC_APPROVAL_REQUIRED",
+        )
+        raise HTTPException(409, str(exc)) from None
     if not row:
         raise HTTPException(404, "Widget not found")
     widget_cache.invalidate(row["public_id"])
+    emit_audit_event(
+        "widget_rolled_back",
+        decision="allow",
+        principal_hash=principal.fingerprint(),
+        tenant_id=user.user_id,
+        resource_type="widget",
+        resource_id=widget_id,
+        metadata={"target_version": body.version, "published_version": int(row.get("published_version") or 0)},
+    )
     return _format_widget(row)
 
 
 @router.post("/{widget_id}/enable")
 def enable_widget(user: CurrentUser, widget_id: UUID):
+    if not get_settings().public_widgets_enabled:
+        raise HTTPException(
+            503,
+            "Enabling public widgets is paused until public-document approval (P1) is enabled.",
+        )
     row = widget_repository.set_widget_enabled(user.user_id, widget_id, True)
     if not row:
         raise HTTPException(
@@ -340,6 +443,7 @@ def revoke_widget(user: CurrentUser, widget_id: UUID):
     if not row:
         raise HTTPException(404, "Widget not found")
     widget_cache.invalidate(row["public_id"])
+    emit_audit_event("widget_revoked", decision="allow", tenant_id=user.user_id, resource_type="widget", resource_id=widget_id)
     return _format_widget(row)
 
 

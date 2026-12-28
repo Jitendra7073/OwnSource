@@ -102,6 +102,7 @@ class ChatMessageCreate(BaseModel):
     mode: Literal["answers", "retrieve"] = "answers"
     error: str = Field(default="", max_length=2000)
     sources: list[dict] = Field(default_factory=list)
+    source_provenance: list[dict] = Field(default_factory=list)
     auto_title: str | None = Field(default=None, max_length=120)
 
 
@@ -134,5 +135,6 @@ class SourceChunk(BaseModel):
 class AnswerResponse(BaseModel):
     answer: str
     sources: list[SourceChunk]
+    source_provenance: list[dict] = Field(default_factory=list)
     rewritten_query: str | None = None
     intent: str = "needs_rag"

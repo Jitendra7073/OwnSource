@@ -69,7 +69,7 @@ def test_default_widget_config_is_valid():
     assert pub["appearance"]["display_name"] == "Assistant"
     assert pub["appearance"]["font_stack"]
     assert pub["layout"]["position"] == "bottom-right"
-    assert pub["behavior"]["persistence"] == "local"
+    assert pub["behavior"]["persistence"] == "memory"
 
 
 def test_widget_config_rejects_unsafe_colors_and_urls():
@@ -208,6 +208,8 @@ def test_preview_iframe_csp_locked_to_dashboard(client):
 
 
 def test_widget_lifecycle_and_public_bootstrap(client, fake_owner, monkeypatch):
+    monkeypatch.setenv("PUBLIC_WIDGETS_ENABLED", "true")
+    clear_settings_cache()
     app.dependency_overrides[current_user] = lambda: fake_owner
     wid = uuid4()
     pid = generate_public_widget_id()
@@ -304,6 +306,8 @@ def test_widget_lifecycle_and_public_bootstrap(client, fake_owner, monkeypatch):
 def test_widget_message_uses_shared_rag_and_rate_limit_rules(client, monkeypatch):
     from core.config import get_settings
 
+    monkeypatch.setenv("PUBLIC_WIDGETS_ENABLED", "true")
+    clear_settings_cache()
     s = get_settings()
     assert select_rule("POST", "/v1/widget/sessions/current/messages", s).name == "widget_message"
     assert select_rule("POST", "/v1/widget/public/wgt_123/sessions", s).name == "widget_session"

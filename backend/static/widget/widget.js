@@ -786,7 +786,7 @@
   // ---------------------------------------------------------------------------
   function saveToken(token) {
     state.sessionToken = token;
-    var mode = cfgBehavior().persistence || "local";
+    var mode = cfgBehavior().persistence || "memory";
     if (mode === "memory") return;
     postToParent({ type: "storage-set", token: token, persistence: mode });
   }
@@ -1004,7 +1004,10 @@
       var payload;
       try { payload = JSON.parse(dataLine); } catch (_) { return; }
 
-      if (eventName === "meta") {
+      if (eventName === "progress") {
+        // Content-free status update emitted while server validates the buffered response.
+        botMsg.pending = true;
+      } else if (eventName === "meta") {
         if (Array.isArray(payload.sources)) botMsg.sources = payload.sources;
       } else if (eventName === "token") {
         botMsg.pending = false;
@@ -1112,7 +1115,7 @@
       type: "ready",
       isOpen: state.isOpen,
       showLauncher: cfgBehavior().show_launcher !== false,
-      persistence: cfgBehavior().persistence || "local",
+      persistence: cfgBehavior().persistence || "memory",
       layout: cfgLayout(),
       title: cfgAppearance().display_name || "Chat Assistant",
     });

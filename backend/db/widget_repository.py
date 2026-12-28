@@ -15,6 +15,7 @@ from core.widget_security import (
     is_origin_allowed,
 )
 from db.pool import pool
+from db.repository import ensure_personal_tenant
 
 
 # ---------------------------------------------------------------------------
@@ -37,18 +38,38 @@ def _fetch_widget_relations(connection, widget_id: UUID) -> tuple[list[UUID], li
     return [row["document_id"] for row in doc_rows], origins
 
 
-def _validate_owner_documents(connection, owner_id: UUID, document_ids: list[UUID]) -> list[UUID]:
+def _validate_owner_documents(
+    connection,
+    owner_id: UUID,
+    document_ids: list[UUID],
+    *,
+    require_public_approved: bool = False,
+) -> list[UUID]:
     if not document_ids:
         return []
     unique_ids = list(dict.fromkeys(document_ids))
-    rows = connection.execute(
-        "SELECT id FROM documents WHERE id = ANY(%s) AND owner_id = %s AND deleted_at IS NULL",
-        (unique_ids, owner_id),
-    ).fetchall()
+    if require_public_approved:
+        rows = connection.execute(
+            "SELECT id FROM documents WHERE id = ANY(%s) AND owner_id = %s "
+            "AND deleted_at IS NULL AND lifecycle_state = 'active' "
+            "AND state = 'ready' AND retrieval_enabled = true "
+            "AND classification = 'L0_PUBLIC' AND public_approved = true",
+            (unique_ids, owner_id),
+        ).fetchall()
+    else:
+        rows = connection.execute(
+            "SELECT id FROM documents WHERE id = ANY(%s) AND owner_id = %s "
+            "AND deleted_at IS NULL AND lifecycle_state = 'active'",
+            (unique_ids, owner_id),
+        ).fetchall()
     found = {row["id"] for row in rows}
     missing = [str(d) for d in unique_ids if d not in found]
     if missing:
-        raise ValueError("One or more selected documents do not belong to you or are in trash")
+        if require_public_approved:
+            raise ValueError(
+                "All widget documents must be ready, active, classified L0_PUBLIC, and explicitly approved for public release"
+            )
+        raise ValueError("One or more selected documents do not belong to you or are in trash/quarantine")
     return unique_ids
 
 
@@ -86,15 +107,17 @@ def create_widget(
     public_id = generate_public_widget_id()
     cfg = draft_config if draft_config is not None else default_widget_config_dict()
     with pool().connection() as connection:
+        tenant_id = ensure_personal_tenant(connection, owner_id)
         valid_docs = _validate_owner_documents(connection, owner_id, document_ids or [])
         row = connection.execute(
             "INSERT INTO widgets ("
-            "id, owner_id, public_id, name, description, system_instructions, "
+            "id, tenant_id, owner_id, public_id, name, description, system_instructions, "
             "draft_config, retrieval_k, allow_localhost_dev, rate_limit_rpm"
-            ") VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+            ") VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
             "RETURNING *",
             (
                 widget_id,
+                tenant_id,
                 owner_id,
                 public_id,
                 name.strip(),
@@ -196,7 +219,7 @@ def update_widget(
 
 
 def publish_widget(owner_id: UUID, widget_id: UUID) -> dict | None:
-    """Atomically snapshot draft_config -> published_config and record an immutable version."""
+    """Atomically snapshot config, instructions, and approved L0_PUBLIC doc versions into an immutable release (F01)."""
     with pool().connection() as connection:
         existing = connection.execute(
             "SELECT * FROM widgets WHERE id = %s AND owner_id = %s FOR UPDATE",
@@ -206,14 +229,63 @@ def publish_widget(owner_id: UUID, widget_id: UUID) -> dict | None:
             return None
         if existing.get("status") == "archived":
             return None
+        # Validate every linked document is explicitly approved L0_PUBLIC before publishing.
+        linked = connection.execute(
+            "SELECT d.id, d.content_version, d.policy_version, d.classification, "
+            "d.public_approved, d.lifecycle_state, d.state, d.deleted_at, d.retrieval_enabled "
+            "FROM widget_documents wd JOIN documents d ON d.id = wd.document_id "
+            "WHERE wd.widget_id = %s AND d.owner_id = %s",
+            (widget_id, owner_id),
+        ).fetchall()
+        approved_manifest: list[dict] = []
+        for doc in linked:
+            if (
+                doc.get("deleted_at") is not None
+                or doc.get("lifecycle_state") != "active"
+                or doc.get("state") != "ready"
+                or not doc.get("retrieval_enabled")
+                or doc.get("classification") != "L0_PUBLIC"
+                or not doc.get("public_approved")
+            ):
+                raise ValueError(
+                    "Cannot publish widget: every linked document must be active, ready, "
+                    "classified L0_PUBLIC, and explicitly approved for public exposure"
+                )
+            approved_manifest.append({
+                "document_id": str(doc["id"]),
+                "content_version": int(doc.get("content_version") or 1),
+                "policy_version": int(doc.get("policy_version") or 1),
+            })
+
         next_version = int(existing["published_version"] or 0) + 1
+        next_epoch = int(existing.get("security_epoch") or 1) + 1
+        release_id = uuid4()
+        tenant_id = existing.get("tenant_id") or owner_id
         draft = existing["draft_config"] or default_widget_config_dict()
+        connection.execute(
+            "INSERT INTO widget_releases ("
+            "id, tenant_id, widget_id, version, security_epoch, config, "
+            "system_instructions, approved_documents, published_by"
+            ") VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            (
+                release_id,
+                tenant_id,
+                widget_id,
+                next_version,
+                next_epoch,
+                Jsonb(draft),
+                existing.get("system_instructions") or "",
+                Jsonb(approved_manifest),
+                owner_id,
+            ),
+        )
         row = connection.execute(
             "UPDATE widgets SET "
             "published_config = %s, published_version = %s, published_at = now(), "
+            "active_release_id = %s, security_epoch = %s, "
             "status = 'published', revoked_at = NULL, is_enabled = true, updated_at = now() "
             "WHERE id = %s AND owner_id = %s RETURNING *",
-            (Jsonb(draft), next_version, widget_id, owner_id),
+            (Jsonb(draft), next_version, release_id, next_epoch, widget_id, owner_id),
         ).fetchone()
         connection.execute(
             "INSERT INTO widget_config_versions (id, widget_id, version, config, published_by) "
@@ -259,23 +331,71 @@ def rollback_widget_version(
         ).fetchone()
         if not target:
             raise LookupError(f"Version {version} not found")
+        # Re-validate every linked document is still approved L0_PUBLIC before rolling back live release.
+        linked = connection.execute(
+            "SELECT d.id, d.content_version, d.policy_version, d.classification, "
+            "d.public_approved, d.lifecycle_state, d.state, d.deleted_at, d.retrieval_enabled "
+            "FROM widget_documents wd JOIN documents d ON d.id = wd.document_id "
+            "WHERE wd.widget_id = %s AND d.owner_id = %s",
+            (widget_id, owner_id),
+        ).fetchall()
+        approved_manifest: list[dict] = []
+        for doc in linked:
+            if (
+                doc.get("deleted_at") is not None
+                or doc.get("lifecycle_state") != "active"
+                or doc.get("state") != "ready"
+                or not doc.get("retrieval_enabled")
+                or doc.get("classification") != "L0_PUBLIC"
+                or not doc.get("public_approved")
+            ):
+                raise ValueError(
+                    "Cannot rollback widget: every linked document must be active, ready, "
+                    "classified L0_PUBLIC, and explicitly approved for public exposure"
+                )
+            approved_manifest.append({
+                "document_id": str(doc["id"]),
+                "content_version": int(doc.get("content_version") or 1),
+                "policy_version": int(doc.get("policy_version") or 1),
+            })
+
         cfg = target["config"]
-        if existing.get("status") == "archived":
-            return None
         next_version = int(existing["published_version"] or 0) + 1
+        next_epoch = int(existing.get("security_epoch") or 1) + 1
+        release_id = uuid4()
+        tenant_id = existing.get("tenant_id") or owner_id
+        connection.execute(
+            "INSERT INTO widget_releases ("
+            "id, tenant_id, widget_id, version, security_epoch, config, "
+            "system_instructions, approved_documents, published_by"
+            ") VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            (
+                release_id,
+                tenant_id,
+                widget_id,
+                next_version,
+                next_epoch,
+                Jsonb(cfg),
+                existing.get("system_instructions") or "",
+                Jsonb(approved_manifest),
+                owner_id,
+            ),
+        )
         if also_update_draft:
             row = connection.execute(
                 "UPDATE widgets SET draft_config = %s, published_config = %s, "
-                "published_version = %s, published_at = now(), status = 'published', updated_at = now() "
+                "published_version = %s, published_at = now(), active_release_id = %s, "
+                "security_epoch = %s, status = 'published', updated_at = now() "
                 "WHERE id = %s AND owner_id = %s RETURNING *",
-                (Jsonb(cfg), Jsonb(cfg), next_version, widget_id, owner_id),
+                (Jsonb(cfg), Jsonb(cfg), next_version, release_id, next_epoch, widget_id, owner_id),
             ).fetchone()
         else:
             row = connection.execute(
                 "UPDATE widgets SET published_config = %s, published_version = %s, "
-                "published_at = now(), status = 'published', updated_at = now() "
+                "published_at = now(), active_release_id = %s, security_epoch = %s, "
+                "status = 'published', updated_at = now() "
                 "WHERE id = %s AND owner_id = %s RETURNING *",
-                (Jsonb(cfg), next_version, widget_id, owner_id),
+                (Jsonb(cfg), next_version, release_id, next_epoch, widget_id, owner_id),
             ).fetchone()
         connection.execute(
             "INSERT INTO widget_config_versions (id, widget_id, version, config, published_by) "
@@ -334,7 +454,10 @@ def delete_widget(owner_id: UUID, widget_id: UUID, *, permanent: bool = False) -
             return None, False
         public_id = str(existing["public_id"])
         if permanent:
-            # Explicit cleanup of widget-owned threads/messages (also covered by FK cascade).
+            # Break circular FK references (widgets.active_release_id / widget_sessions.release_id -> widget_releases)
+            # before deleting widget (which cascades into widget_releases).
+            connection.execute("UPDATE widgets SET active_release_id = NULL WHERE id = %s AND owner_id = %s", (widget_id, owner_id))
+            connection.execute("UPDATE widget_sessions SET release_id = NULL WHERE widget_id = %s", (widget_id,))
             connection.execute("DELETE FROM chat_threads WHERE widget_id = %s AND source = 'widget'", (widget_id,))
             connection.execute("DELETE FROM widgets WHERE id = %s AND owner_id = %s", (widget_id, owner_id))
         else:
@@ -478,9 +601,9 @@ def get_public_widget_record(public_id: str) -> dict | None:
     """Fetch widget runtime record + active origins for public bootstrap & CSP."""
     with pool().connection() as connection:
         row = connection.execute(
-            "SELECT id, owner_id, public_id, status, is_enabled, revoked_at, "
-            "published_config, published_version, published_at, allow_localhost_dev, "
-            "rate_limit_rpm, retrieval_k, system_instructions "
+            "SELECT id, owner_id, tenant_id, public_id, status, is_enabled, revoked_at, "
+            "published_config, published_version, published_at, active_release_id, security_epoch, "
+            "allow_localhost_dev, rate_limit_rpm, retrieval_k "
             "FROM widgets WHERE public_id = %s",
             (public_id,),
         ).fetchone()
@@ -495,20 +618,42 @@ def get_public_widget_record(public_id: str) -> dict | None:
 
 
 def get_active_widget_document_ids(widget_id: UUID, owner_id: UUID) -> list[UUID]:
-    """Pre-filter linked documents to ready, non-trashed, retrieval-enabled rows owned by widget owner.
+    """Return ONLY approved L0_PUBLIC document IDs pinned in the active immutable widget release (F01).
 
-    Prevents a trashed/disabled/pending document from triggering a 409 outage for all visitors.
+    Draft edits to `widget_documents` NEVER alter live anonymous visitor access.
     """
     with pool().connection() as connection:
-        rows = connection.execute(
-            "SELECT d.id FROM widget_documents wd "
-            "JOIN documents d ON d.id = wd.document_id "
-            "WHERE wd.widget_id = %s AND d.owner_id = %s "
-            "AND d.state = 'ready' AND d.deleted_at IS NULL AND d.retrieval_enabled = true "
-            "ORDER BY wd.created_at ASC",
+        rel = connection.execute(
+            "SELECT r.approved_documents FROM widgets w "
+            "JOIN widget_releases r ON r.id = w.active_release_id "
+            "WHERE w.id = %s AND w.owner_id = %s AND w.status = 'published' "
+            "AND w.is_enabled = true AND w.revoked_at IS NULL",
             (widget_id, owner_id),
+        ).fetchone()
+        if not rel or not rel.get("approved_documents"):
+            return []
+        pinned: dict[UUID, tuple[int, int]] = {}
+        for item in rel["approved_documents"]:
+            try:
+                doc_id = UUID(str(item["document_id"]))
+                pinned[doc_id] = (int(item.get("content_version") or 1), int(item.get("policy_version") or 1))
+            except Exception:
+                continue
+        if not pinned:
+            return []
+        rows = connection.execute(
+            "SELECT id, content_version, policy_version FROM documents "
+            "WHERE id = ANY(%s) AND owner_id = %s "
+            "AND state = 'ready' AND deleted_at IS NULL AND lifecycle_state = 'active' "
+            "AND retrieval_enabled = true AND classification = 'L0_PUBLIC' AND public_approved = true",
+            (list(pinned.keys()), owner_id),
         ).fetchall()
-        return [row["id"] for row in rows]
+        authorized: list[UUID] = []
+        for row in rows:
+            expected_cv, expected_pv = pinned[row["id"]]
+            if int(row["content_version"]) == expected_cv and int(row["policy_version"]) == expected_pv:
+                authorized.append(row["id"])
+        return authorized
 
 
 def create_visitor_session(
@@ -519,23 +664,38 @@ def create_visitor_session(
     ip_hash: str,
     config_version: int,
     ttl_sec: int,
+    release_id: UUID | None = None,
+    security_epoch: int = 1,
 ) -> tuple[dict, str]:
     raw_token, token_hash = generate_session_token()
     session_id = uuid4()
     thread_id = uuid4()
     expires_at = datetime.now(timezone.utc) + timedelta(seconds=ttl_sec)
     with pool().connection() as connection:
+        tenant_id = ensure_personal_tenant(connection, owner_id)
         connection.execute(
-            "INSERT INTO chat_threads (id, owner_id, title, is_pinned, source, widget_id) "
-            "VALUES (%s, %s, %s, false, 'widget', %s)",
-            (thread_id, owner_id, f"Widget visitor ({parent_origin})"[:120], widget_id),
+            "INSERT INTO chat_threads (id, tenant_id, owner_id, title, is_pinned, source, widget_id) "
+            "VALUES (%s, %s, %s, %s, false, 'widget', %s)",
+            (thread_id, tenant_id, owner_id, f"Widget visitor ({parent_origin})"[:120], widget_id),
         )
         row = connection.execute(
             "INSERT INTO widget_sessions ("
-            "id, widget_id, thread_id, token_hash, parent_origin, ip_hash, config_version, expires_at"
-            ") VALUES (%s, %s, %s, %s, %s, %s, %s, %s) "
-            "RETURNING id, widget_id, thread_id, parent_origin, config_version, expires_at, created_at",
-            (session_id, widget_id, thread_id, token_hash, parent_origin, ip_hash, config_version, expires_at),
+            "id, widget_id, thread_id, token_hash, parent_origin, ip_hash, config_version, "
+            "release_id, security_epoch, expires_at"
+            ") VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+            "RETURNING id, widget_id, thread_id, parent_origin, config_version, release_id, security_epoch, expires_at, created_at",
+            (
+                session_id,
+                widget_id,
+                thread_id,
+                token_hash,
+                parent_origin,
+                ip_hash,
+                config_version,
+                release_id,
+                int(security_epoch or 1),
+                expires_at,
+            ),
         ).fetchone()
         return row, raw_token
 
@@ -552,13 +712,17 @@ def resolve_valid_session(raw_token: str) -> tuple[dict | None, str]:
     with pool().connection() as connection:
         row = connection.execute(
             "SELECT s.id AS session_id, s.widget_id, s.thread_id, s.parent_origin, "
-            "s.config_version AS session_config_version, s.is_active, s.revoked_at AS session_revoked_at, "
+            "s.config_version AS session_config_version, s.release_id AS session_release_id, "
+            "s.security_epoch AS session_security_epoch, s.is_active, s.revoked_at AS session_revoked_at, "
             "s.expires_at, "
-            "w.owner_id, w.public_id, w.status, w.is_enabled, w.revoked_at AS widget_revoked_at, "
+            "w.owner_id, w.tenant_id, w.public_id, w.status, w.is_enabled, w.revoked_at AS widget_revoked_at, "
             "w.published_config, w.published_version, w.allow_localhost_dev, w.rate_limit_rpm, "
-            "w.retrieval_k, w.system_instructions "
+            "w.retrieval_k, w.active_release_id, "
+            "COALESCE(r.system_instructions, '') AS system_instructions, "
+            "COALESCE(r.security_epoch, w.security_epoch) AS security_epoch "
             "FROM widget_sessions s "
             "JOIN widgets w ON w.id = s.widget_id "
+            "LEFT JOIN widget_releases r ON r.id = w.active_release_id "
             "WHERE s.token_hash = %s",
             (token_hash,),
         ).fetchone()
@@ -598,7 +762,7 @@ def resolve_valid_session(raw_token: str) -> tuple[dict | None, str]:
 def get_session_messages(thread_id: UUID, *, limit: int = 80) -> list[dict]:
     with pool().connection() as connection:
         rows = connection.execute(
-            "SELECT id, ordinal, role, content, error, sources, created_at "
+            "SELECT id, ordinal, role, content, error, sources, source_provenance, provenance_verified, created_at "
             "FROM chat_messages WHERE thread_id = %s ORDER BY ordinal DESC LIMIT %s",
             (thread_id, max(1, min(200, limit))),
         ).fetchall()
@@ -609,7 +773,7 @@ def get_session_messages(thread_id: UUID, *, limit: int = 80) -> list[dict]:
 def get_recent_session_messages(thread_id: UUID, *, limit: int = 10) -> list[dict]:
     with pool().connection() as connection:
         rows = connection.execute(
-            "SELECT ordinal, role, content, mode, error "
+            "SELECT ordinal, role, content, mode, error, source_provenance, provenance_verified "
             "FROM chat_messages WHERE thread_id = %s ORDER BY ordinal DESC LIMIT %s",
             (thread_id, max(1, min(30, limit))),
         ).fetchall()
@@ -624,8 +788,10 @@ def append_session_message(
     content: str,
     error: str = "",
     sources: list | None = None,
+    source_provenance: list | None = None,
 ) -> dict:
     msg_id = uuid4()
+    prov = list(source_provenance or [])
     with pool().connection() as connection:
         connection.execute("SELECT id FROM chat_threads WHERE id = %s FOR UPDATE", (thread_id,))
         next_ord = connection.execute(
@@ -633,10 +799,11 @@ def append_session_message(
             (thread_id,),
         ).fetchone()["next_ord"]
         row = connection.execute(
-            "INSERT INTO chat_messages (id, thread_id, ordinal, role, content, mode, error, sources) "
-            "VALUES (%s, %s, %s, %s, %s, 'answers', %s, %s) "
-            "RETURNING id, ordinal, role, content, error, sources, created_at",
-            (msg_id, thread_id, next_ord, role, content, error, Jsonb(sources or [])),
+            "INSERT INTO chat_messages ("
+            "id, thread_id, ordinal, role, content, mode, error, sources, source_provenance, provenance_verified"
+            ") VALUES (%s, %s, %s, %s, %s, 'answers', %s, %s, %s, %s) "
+            "RETURNING id, ordinal, role, content, error, sources, source_provenance, provenance_verified, created_at",
+            (msg_id, thread_id, next_ord, role, content, error, Jsonb(sources or []), Jsonb(prov), bool(prov)),
         ).fetchone()
         connection.execute("UPDATE chat_threads SET updated_at = now() WHERE id = %s", (thread_id,))
         return row
@@ -646,10 +813,11 @@ def reset_visitor_conversation(session_id: UUID, widget_id: UUID, owner_id: UUID
     """Attach a brand-new `source='widget'` thread to the session without deleting old audit records."""
     new_thread_id = uuid4()
     with pool().connection() as connection:
+        tenant_id = ensure_personal_tenant(connection, owner_id)
         connection.execute(
-            "INSERT INTO chat_threads (id, owner_id, title, is_pinned, source, widget_id) "
-            "VALUES (%s, %s, %s, false, 'widget', %s)",
-            (new_thread_id, owner_id, f"Widget visitor ({parent_origin})"[:120], widget_id),
+            "INSERT INTO chat_threads (id, tenant_id, owner_id, title, is_pinned, source, widget_id) "
+            "VALUES (%s, %s, %s, %s, false, 'widget', %s)",
+            (new_thread_id, tenant_id, owner_id, f"Widget visitor ({parent_origin})"[:120], widget_id),
         )
         connection.execute(
             "UPDATE widget_sessions SET thread_id = %s, last_seen_at = now() WHERE id = %s",

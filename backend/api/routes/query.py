@@ -13,15 +13,30 @@ router = APIRouter(prefix="/v1", tags=["query"], dependencies=protected)
 def retrieve_endpoint(user: CurrentUser, body: RetrievalRequest):
     with acquire_slot("retrieve"):
         _, standalone_query, _, _ = load_and_prepare_context(
-            user.user_id, body.question, body.thread_id
+            user.user_id,
+            body.question,
+            body.thread_id,
+            authorized_doc_versions=None,
+            strict_provenance=False,
         )
         return retrieve_chunks(
-            user.user_id, standalone_query, body.document_ids, body.k, apply_cutoff=False
+            user.user_id,
+            standalone_query,
+            body.document_ids,
+            body.k,
+            apply_cutoff=False,
+            public_only=False,
+            expand_context=False,
         )
 
 
 @router.post("/answers", response_model=AnswerResponse)
 def answer_endpoint(user: CurrentUser, body: RetrievalRequest):
+    from core.config import get_settings
+    from fastapi import HTTPException
+
+    if get_settings().generation_kill_switch:
+        raise HTTPException(503, "Answer generation is temporarily paused")
     with acquire_slot("answer"):
         return run_rag_answer(
             user.user_id,
@@ -29,4 +44,5 @@ def answer_endpoint(user: CurrentUser, body: RetrievalRequest):
             body.document_ids,
             body.k,
             thread_id=body.thread_id,
+            public_channel=False,
         )

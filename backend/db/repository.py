@@ -11,6 +11,24 @@ from db.pool import pool
 # Documents & Jobs (strictly scoped by owner_id)
 # ---------------------------------------------------------------------------
 
+def ensure_personal_tenant(connection, owner_id: UUID) -> UUID:
+    """Guarantee a personal tenant + admin membership exist before tenant_id FK inserts (migration 005)."""
+    slug = f"personal-{str(owner_id).replace('-', '')}"
+    connection.execute(
+        "INSERT INTO tenants (id, slug, name, kind) "
+        "VALUES (%s, %s, 'Personal workspace', 'personal') "
+        "ON CONFLICT (id) DO NOTHING",
+        (owner_id, slug),
+    )
+    connection.execute(
+        "INSERT INTO tenant_memberships (tenant_id, user_id, role, clearance, status) "
+        "VALUES (%s, %s, 'admin', 'L2_CONFIDENTIAL', 'active') "
+        "ON CONFLICT (tenant_id, user_id) DO NOTHING",
+        (owner_id, owner_id),
+    )
+    return owner_id
+
+
 def register_document(
     owner_id: UUID,
     name,
@@ -26,13 +44,14 @@ def register_document(
     job_id = uuid4()
     # The job row is the durable outbox: both records commit, or neither does.
     with pool().connection() as connection:
+        tenant_id = ensure_personal_tenant(connection, owner_id)
         connection.execute(
-            "INSERT INTO documents (id,owner_id,name,source_type,source_ref,options,storage_mode,storage_parts) "
-            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
-            (document_id, owner_id, name, source_type, source_ref, Jsonb(options), storage_mode, Jsonb(storage_parts or [])),
+            "INSERT INTO documents (id,tenant_id,owner_id,name,source_type,source_ref,options,storage_mode,storage_parts) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+            (document_id, tenant_id, owner_id, name, source_type, source_ref, Jsonb(options), storage_mode, Jsonb(storage_parts or [])),
         )
         connection.execute(
-            "INSERT INTO jobs (id,document_id) VALUES (%s,%s)", (job_id, document_id)
+            "INSERT INTO jobs (id,tenant_id,document_id) VALUES (%s,%s,%s)", (job_id, tenant_id, document_id)
         )
     return {"document_id": document_id, "job_id": job_id, "status_url": f"/v1/jobs/{job_id}"}
 
@@ -60,22 +79,31 @@ def list_documents(
     *,
     include_deleted: bool = False,
     only_deleted: bool = False,
+    search: str | None = None,
 ):
+    params: list = [owner_id]
     if only_deleted:
-        where = "WHERE owner_id=%s AND deleted_at IS NOT NULL"
+        clauses = ["owner_id=%s", "deleted_at IS NOT NULL"]
         order = "ORDER BY deleted_at DESC"
     elif include_deleted:
-        where = "WHERE owner_id=%s"
+        clauses = ["owner_id=%s"]
         order = "ORDER BY created_at DESC"
     else:
-        where = "WHERE owner_id=%s AND deleted_at IS NULL"
+        clauses = ["owner_id=%s", "deleted_at IS NULL"]
         order = "ORDER BY created_at DESC"
+    clean_search = (search or "").strip()
+    if clean_search:
+        clauses.append("name ILIKE %s")
+        params.append(f"%{clean_search}%")
+    params.extend([limit, offset])
+    where = "WHERE " + " AND ".join(clauses)
     with pool().connection() as connection:
         return connection.execute(
             "SELECT id,name,source_type,state,cloud_public_id,storage_mode,storage_parts,chunk_count,"
-            "retrieval_enabled,deleted_at,created_at "
+            "retrieval_enabled,classification,public_approved,lifecycle_state,content_version,policy_version,"
+            "screening_status,deleted_at,created_at "
             f"FROM documents {where} {order} LIMIT %s OFFSET %s",
-            (owner_id, limit, offset),
+            tuple(params),
         ).fetchall()
 
 
@@ -92,8 +120,10 @@ def job_status(owner_id: UUID, job_id: UUID):
 def document_status(owner_id: UUID, document_id: UUID):
     with pool().connection() as connection:
         return connection.execute(
-            "SELECT id,owner_id,name,source_type,source_ref,state,options,cloud_public_id,"
-            "storage_mode,storage_parts,chunk_count,retrieval_enabled,deleted_at,created_at "
+            "SELECT id,owner_id,tenant_id,name,source_type,source_ref,state,options,cloud_public_id,"
+            "storage_mode,storage_parts,chunk_count,retrieval_enabled,classification,public_approved,"
+            "lifecycle_state,content_version,policy_version,screening_status,quarantine_reason,"
+            "deleted_at,created_at "
             "FROM documents WHERE id=%s AND owner_id=%s",
             (document_id, owner_id),
         ).fetchone()
@@ -105,6 +135,7 @@ def get_document_chunks(owner_id: UUID, document_id: UUID):
             "SELECT c.ordinal, c.content, c.metadata "
             "FROM chunks c JOIN documents d ON d.id = c.document_id "
             "WHERE c.document_id=%s AND d.owner_id=%s "
+            "AND d.deleted_at IS NULL AND d.lifecycle_state='active' "
             "ORDER BY c.ordinal ASC",
             (document_id, owner_id),
         ).fetchall()
@@ -112,26 +143,77 @@ def get_document_chunks(owner_id: UUID, document_id: UUID):
 
 def set_document_retrieval(owner_id: UUID, document_id: UUID, enabled: bool):
     with pool().connection() as connection:
-        return connection.execute(
-            "UPDATE documents SET retrieval_enabled=%s "
-            "WHERE id=%s AND owner_id=%s AND deleted_at IS NULL "
+        row = connection.execute(
+            "UPDATE documents SET retrieval_enabled=%s, policy_version=policy_version+1 "
+            "WHERE id=%s AND owner_id=%s AND deleted_at IS NULL AND lifecycle_state='active' "
             "RETURNING id,name,source_type,state,cloud_public_id,storage_mode,storage_parts,chunk_count,"
-            "retrieval_enabled,deleted_at,created_at",
+            "retrieval_enabled,classification,public_approved,content_version,policy_version,deleted_at,created_at",
             (enabled, document_id, owner_id),
         ).fetchone()
+        if row:
+            connection.execute(
+                "UPDATE chunks SET policy_version=%s WHERE document_id=%s",
+                (row["policy_version"], document_id),
+            )
+        return row
+
+
+def set_document_classification(
+    owner_id: UUID,
+    document_id: UUID,
+    *,
+    classification: str,
+    public_approved: bool,
+):
+    """Trusted server-side classification & L0 public-approval update; bumps policy_version (F01/F06)."""
+    clean_class = (classification or "").strip().upper()
+    if clean_class not in {"L0_PUBLIC", "L1_INTERNAL", "L2_CONFIDENTIAL"}:
+        raise ValueError("Only L0_PUBLIC, L1_INTERNAL, or L2_CONFIDENTIAL are supported for launch")
+    if public_approved and clean_class != "L0_PUBLIC":
+        raise ValueError("Only L0_PUBLIC documents can be approved for public widget exposure")
+    with pool().connection() as connection:
+        row = connection.execute(
+            "UPDATE documents SET "
+            "classification=%s, public_approved=%s, "
+            "public_approved_by=CASE WHEN %s THEN %s ELSE NULL END, "
+            "public_approved_at=CASE WHEN %s THEN now() ELSE NULL END, "
+            "policy_version=policy_version+1 "
+            "WHERE id=%s AND owner_id=%s AND deleted_at IS NULL AND lifecycle_state='active' "
+            "RETURNING id,name,classification,public_approved,content_version,policy_version,retrieval_enabled",
+            (
+                clean_class,
+                public_approved,
+                public_approved,
+                owner_id,
+                public_approved,
+                document_id,
+                owner_id,
+            ),
+        ).fetchone()
+        if row:
+            connection.execute(
+                "UPDATE chunks SET classification=%s, policy_version=%s WHERE document_id=%s",
+                (clean_class, row["policy_version"], document_id),
+            )
+        return row
 
 
 def soft_delete_document(owner_id: UUID, document_id: UUID):
-    """Move a document to Trash and immediately exclude it from retrieval & dispatch."""
+    """Move a document to Trash (tombstoned) and immediately exclude it from retrieval & dispatch."""
     with pool().connection() as connection:
         row = connection.execute(
-            "UPDATE documents SET deleted_at=now(), retrieval_enabled=false "
+            "UPDATE documents SET deleted_at=now(), lifecycle_state='tombstoned', "
+            "retrieval_enabled=false, public_approved=false, policy_version=policy_version+1 "
             "WHERE id=%s AND owner_id=%s AND deleted_at IS NULL "
-            "RETURNING id,name,deleted_at,retrieval_enabled",
+            "RETURNING id,name,deleted_at,retrieval_enabled,policy_version",
             (document_id, owner_id),
         ).fetchone()
         if not row:
             return None
+        connection.execute(
+            "UPDATE chunks SET policy_version=%s WHERE document_id=%s",
+            (row["policy_version"], document_id),
+        )
         connection.execute(
             "UPDATE jobs SET state='failed', error='Document moved to trash', updated_at=now() "
             "WHERE document_id=%s AND state='queued'",
@@ -141,23 +223,35 @@ def soft_delete_document(owner_id: UUID, document_id: UUID):
 
 
 def restore_document(owner_id: UUID, document_id: UUID):
-    """Restore a trashed document back to active inventory."""
+    """Restore a trashed document back to active inventory (never auto-re-approves public exposure)."""
     with pool().connection() as connection:
-        return connection.execute(
+        row = connection.execute(
             "UPDATE documents "
-            "SET deleted_at=NULL, retrieval_enabled=(state='ready') "
+            "SET deleted_at=NULL, lifecycle_state='active', retrieval_enabled=(state='ready'), "
+            "public_approved=false, policy_version=policy_version+1 "
             "WHERE id=%s AND owner_id=%s AND deleted_at IS NOT NULL "
             "RETURNING id,name,source_type,state,cloud_public_id,storage_mode,storage_parts,chunk_count,"
-            "retrieval_enabled,deleted_at,created_at",
+            "retrieval_enabled,classification,public_approved,policy_version,deleted_at,created_at",
             (document_id, owner_id),
         ).fetchone()
+        if row:
+            connection.execute(
+                "UPDATE chunks SET policy_version=%s WHERE document_id=%s",
+                (row["policy_version"], document_id),
+            )
+        return row
 
 
 def permanently_delete_document(owner_id: UUID, document_id: UUID, *, require_trashed: bool = True):
-    """Hard-delete a document plus ALL chunks (embeddings) and jobs atomically."""
+    """Tombstone-first durable delete: enqueue cleanup manifest BEFORE removing document rows (F07).
+
+    Keeps Cloudinary public IDs and storage_parts inside `deletion_jobs` so failed external
+    deletes are never lost and can be retried reliably.
+    """
     with pool().connection() as connection:
         doc = connection.execute(
-            "SELECT id, source_type, source_ref, cloud_public_id, storage_mode, storage_parts, deleted_at "
+            "SELECT id, tenant_id, owner_id, source_type, source_ref, cloud_public_id, "
+            "storage_mode, storage_parts, deleted_at, lifecycle_state "
             "FROM documents WHERE id=%s AND owner_id=%s FOR UPDATE",
             (document_id, owner_id),
         ).fetchone()
@@ -165,12 +259,57 @@ def permanently_delete_document(owner_id: UUID, document_id: UUID, *, require_tr
             return None, "not_found"
         if require_trashed and doc["deleted_at"] is None:
             return doc, "not_trashed"
+        # Step 1: Commit tombstone state first so concurrent workers/queries deny immediately.
+        connection.execute(
+            "UPDATE documents SET deleted_at=COALESCE(deleted_at, now()), "
+            "lifecycle_state='tombstoned', retrieval_enabled=false, public_approved=false, "
+            "policy_version=policy_version+1 WHERE id=%s AND owner_id=%s",
+            (document_id, owner_id),
+        )
+        # Step 2: Persist durable cleanup manifest BEFORE deleting metadata/chunks.
+        deletion_job_id = uuid4()
+        tenant_id = doc.get("tenant_id") or owner_id
+        from psycopg.types.json import Jsonb
+        connection.execute(
+            "INSERT INTO deletion_jobs ("
+            "id, tenant_id, document_id, owner_id, source_type, source_ref, "
+            "cloud_public_id, storage_parts, state, updated_at"
+            ") VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'in_progress',now())",
+            (
+                deletion_job_id,
+                tenant_id,
+                document_id,
+                owner_id,
+                doc["source_type"],
+                doc.get("source_ref"),
+                doc.get("cloud_public_id"),
+                Jsonb(list(doc.get("storage_parts") or [])),
+            ),
+        )
+        # Step 3: Remove chunks and jobs atomically while retaining deletion_jobs manifest.
         deleted_chunks = connection.execute(
             "DELETE FROM chunks WHERE document_id=%s", (document_id,)
         ).rowcount
         connection.execute("DELETE FROM jobs WHERE document_id=%s", (document_id,))
         connection.execute("DELETE FROM documents WHERE id=%s AND owner_id=%s", (document_id, owner_id))
-        return {**doc, "deleted_chunks": deleted_chunks}, "deleted"
+        return {**doc, "deleted_chunks": deleted_chunks, "deletion_job_id": deletion_job_id}, "deleted"
+
+
+def mark_deletion_job_result(deletion_job_id: UUID, *, succeeded: bool, error: str | None = None) -> None:
+    """Update durable cleanup outbox status after external object-store deletion attempt (F07)."""
+    with pool().connection() as connection:
+        if succeeded:
+            connection.execute(
+                "UPDATE deletion_jobs SET state='completed', completed_at=now(), updated_at=now(), "
+                "attempts=attempts+1, last_error=NULL WHERE id=%s",
+                (deletion_job_id,),
+            )
+        else:
+            connection.execute(
+                "UPDATE deletion_jobs SET state='failed', updated_at=now(), attempts=attempts+1, "
+                "last_error=%s, available_at=now()+interval '5 minutes' WHERE id=%s",
+                ((error or "external_cleanup_failed")[:500], deletion_job_id),
+            )
 
 
 def retry_job(owner_id: UUID, job_id: UUID):
@@ -187,6 +326,7 @@ def retry_job(owner_id: UUID, job_id: UUID):
                 return False
             connection.execute(
                 "UPDATE jobs SET state='queued',stage='queued',attempts=0,progress=0,error=NULL,"
+                "progress_detail='{}'::jsonb,stage_started_at=NULL,heartbeat_at=NULL,"
                 "available_at=now(),dispatched_at=NULL,updated_at=now() WHERE id=%s",
                 (job_id,),
             )
@@ -199,17 +339,55 @@ def retry_job(owner_id: UUID, job_id: UUID):
         return False
 
 
-def _verify_ready_documents(connection, owner_id: UUID, document_ids) -> None:
-    ready = connection.execute(
-        "SELECT id FROM documents "
-        "WHERE id=ANY(%s) AND owner_id=%s AND state='ready' "
-        "AND deleted_at IS NULL AND retrieval_enabled=true",
-        (document_ids, owner_id),
-    ).fetchall()
+_LAUNCH_CLASSIFICATIONS = ("L0_PUBLIC", "L1_INTERNAL", "L2_CONFIDENTIAL")
+
+
+def _verify_ready_documents(
+    connection,
+    owner_id: UUID,
+    document_ids,
+    *,
+    public_only: bool = False,
+) -> None:
+    if public_only:
+        ready = connection.execute(
+            "SELECT id FROM documents "
+            "WHERE id=ANY(%s) AND owner_id=%s AND state='ready' "
+            "AND deleted_at IS NULL AND lifecycle_state='active' AND retrieval_enabled=true "
+            "AND classification='L0_PUBLIC' AND public_approved=true",
+            (document_ids, owner_id),
+        ).fetchall()
+    else:
+        ready = connection.execute(
+            "SELECT id FROM documents "
+            "WHERE id=ANY(%s) AND owner_id=%s AND state='ready' "
+            "AND deleted_at IS NULL AND lifecycle_state='active' AND retrieval_enabled=true "
+            "AND classification=ANY(%s)",
+            (document_ids, owner_id, list(_LAUNCH_CLASSIFICATIONS)),
+        ).fetchall()
     if {row["id"] for row in ready} != set(document_ids):
         raise ValueError(
-            "All requested documents must belong to you, be finished, not in trash, and enabled for retrieval"
+            "All requested documents must belong to you, be finished, active, "
+            "not in trash, enabled for retrieval, and permitted for this channel"
         )
+
+
+def get_document_versions_map(owner_id: UUID, document_ids) -> dict[str, tuple[int, int]]:
+    """Return `{str(doc_id): (content_version, policy_version)}` for currently retrievable docs (F04)."""
+    if not document_ids:
+        return {}
+    with pool().connection() as connection:
+        rows = connection.execute(
+            "SELECT id, content_version, policy_version FROM documents "
+            "WHERE id=ANY(%s) AND owner_id=%s AND state='ready' "
+            "AND deleted_at IS NULL AND lifecycle_state='active' AND retrieval_enabled=true "
+            "AND classification=ANY(%s)",
+            (list(document_ids), owner_id, list(_LAUNCH_CLASSIFICATIONS)),
+        ).fetchall()
+        return {
+            str(r["id"]): (int(r["content_version"]), int(r["policy_version"]))
+            for r in rows
+        }
 
 
 def search_chunks(
@@ -220,81 +398,140 @@ def search_chunks(
     *,
     query_text: str | None = None,
     embedding_model: str | None = None,
+    public_only: bool = False,
 ):
-    """Owner-isolated vector (or hybrid pgvector + Postgres FTS RRF) chunk retrieval."""
+    """Owner/tenant-isolated hybrid retrieval: pgvector HNSW + GIN/Okapi BM25 + RRF (k=60, F05)."""
     if embedding_model is None:
         from rag_pipeline.Indexing import EMBEDDING_MODEL_NAME
         embedding_model = EMBEDDING_MODEL_NAME
+    class_filter = "AND d.classification='L0_PUBLIC' AND d.public_approved=true " if public_only else "AND d.classification=ANY(%s) "
     with pool().connection() as connection:
-        _verify_ready_documents(connection, owner_id, document_ids)
+        _verify_ready_documents(connection, owner_id, document_ids, public_only=public_only)
         clean_q = (query_text or "").strip()
-        if clean_q:
-            pool_k = max(k * 3, 12)
+        if not clean_q:
+            params = [str(vector), document_ids, embedding_model, k, owner_id]
+            if not public_only:
+                params.append(list(_LAUNCH_CLASSIFICATIONS))
             return connection.execute(
-                "WITH dense AS ("
-                "  SELECT document_id, ordinal, embedding <=> %s::vector AS distance, "
-                "         ROW_NUMBER() OVER (ORDER BY embedding <=> %s::vector ASC) AS rnk "
+                "WITH topk AS ("
+                "  SELECT document_id, ordinal, embedding <=> %s::vector AS distance "
                 "  FROM chunks WHERE document_id=ANY(%s) AND embedding_model=%s "
-                "  ORDER BY distance ASC LIMIT %s"
-                "), lexical AS ("
-                "  SELECT document_id, ordinal, "
-                "         ts_rank_cd(to_tsvector('english', content), websearch_to_tsquery('english', %s)) AS kw_score, "
-                "         ROW_NUMBER() OVER ("
-                "           ORDER BY ts_rank_cd(to_tsvector('english', content), websearch_to_tsquery('english', %s)) DESC"
-                "         ) AS rnk "
-                "  FROM chunks WHERE document_id=ANY(%s) AND embedding_model=%s "
-                "    AND to_tsvector('english', content) @@ websearch_to_tsquery('english', %s) "
-                "  LIMIT %s"
-                "), fused AS ("
-                "  SELECT COALESCE(d.document_id, l.document_id) AS document_id, "
-                "         COALESCE(d.ordinal, l.ordinal) AS ordinal, "
-                "         COALESCE(d.distance, 1.0) AS distance, "
-                "         COALESCE(l.kw_score, 0.0) AS kw_score, "
-                "         COALESCE(1.0 / (60.0 + d.rnk), 0.0) + COALESCE(1.0 / (60.0 + l.rnk), 0.0) AS rrf_score "
-                "  FROM dense d FULL OUTER JOIN lexical l "
-                "    ON d.document_id = l.document_id AND d.ordinal = l.ordinal "
-                "  ORDER BY rrf_score DESC, distance ASC LIMIT %s"
+                "  ORDER BY distance LIMIT %s"
                 ") "
-                "SELECT c.document_id, c.ordinal, c.content, c.metadata, "
-                "       (c.embedding <=> %s::vector) AS distance, f.kw_score, f.rrf_score "
-                "FROM fused f "
-                "JOIN chunks c ON c.document_id = f.document_id AND c.ordinal = f.ordinal "
-                "ORDER BY f.rrf_score DESC, distance ASC",
-                (
-                    str(vector), str(vector), document_ids, embedding_model, pool_k,
-                    clean_q, clean_q, document_ids, embedding_model, clean_q, pool_k,
-                    k,
-                    str(vector),
-                ),
+                "SELECT c.document_id, c.ordinal, c.content, c.metadata, t.distance, "
+                "       d.classification, d.content_version, d.policy_version "
+                "FROM topk t "
+                "JOIN chunks c ON c.document_id = t.document_id AND c.ordinal = t.ordinal "
+                "JOIN documents d ON d.id = c.document_id "
+                "WHERE d.owner_id=%s AND d.state='ready' AND d.deleted_at IS NULL "
+                f"AND d.lifecycle_state='active' AND d.retrieval_enabled=true {class_filter}"
+                "ORDER BY t.distance ASC",
+                tuple(params),
             ).fetchall()
-        return connection.execute(
+
+        from core.rrf import DEFAULT_RRF_K, reciprocal_rank_fusion
+        from services.bm25_search import rank_bm25_chunks
+
+        pool_k = max(k * 5, 25)
+        bm25_pool_limit = max(pool_k * 4, 100)
+
+        # 1. Dense semantic ranking via pgvector HNSW cosine distance.
+        dense_params: list = [str(vector), document_ids, embedding_model, pool_k, owner_id]
+        if not public_only:
+            dense_params.append(list(_LAUNCH_CLASSIFICATIONS))
+        dense_rows = connection.execute(
             "WITH topk AS ("
             "  SELECT document_id, ordinal, embedding <=> %s::vector AS distance "
             "  FROM chunks WHERE document_id=ANY(%s) AND embedding_model=%s "
-            "  ORDER BY distance LIMIT %s"
+            "  ORDER BY distance ASC LIMIT %s"
             ") "
-            "SELECT c.document_id, c.ordinal, c.content, c.metadata, t.distance "
+            "SELECT c.document_id, c.ordinal, c.content, c.metadata, t.distance, "
+            "       d.classification, d.content_version, d.policy_version "
             "FROM topk t "
             "JOIN chunks c ON c.document_id = t.document_id AND c.ordinal = t.ordinal "
+            "JOIN documents d ON d.id = c.document_id "
+            "WHERE d.owner_id=%s AND d.state='ready' AND d.deleted_at IS NULL "
+            f"AND d.lifecycle_state='active' AND d.retrieval_enabled=true {class_filter}"
             "ORDER BY t.distance ASC",
-            (str(vector), document_ids, embedding_model, k),
+            tuple(dense_params),
         ).fetchall()
 
+        # 2. Fast Postgres GIN pre-filter for Okapi BM25 scoring (scales to large corpora).
+        lex_params: list = [clean_q, str(vector), document_ids, embedding_model, owner_id]
+        if not public_only:
+            lex_params.append(list(_LAUNCH_CLASSIFICATIONS))
+        lex_params.append(bm25_pool_limit)
+        lexical_candidates = connection.execute(
+            "WITH query_or AS ("
+            "  SELECT string_agg(quote_literal(lex), ' | ')::tsquery AS q "
+            "  FROM ("
+            "    SELECT lex FROM unnest(tsvector_to_array(to_tsvector('english', %s))) WITH ORDINALITY AS t(lex, ord) "
+            "    ORDER BY ord LIMIT 24"
+            "  ) capped"
+            ") "
+            "SELECT c.document_id, c.ordinal, c.content, c.metadata, "
+            "       (c.embedding <=> %s::vector) AS distance, "
+            "       d.classification, d.content_version, d.policy_version "
+            "FROM chunks c "
+            "JOIN documents d ON d.id = c.document_id "
+            "CROSS JOIN query_or "
+            "WHERE c.document_id=ANY(%s) AND c.embedding_model=%s "
+            "  AND d.owner_id=%s AND d.state='ready' AND d.deleted_at IS NULL "
+            f"  AND d.lifecycle_state='active' AND d.retrieval_enabled=true {class_filter}"
+            "  AND query_or.q IS NOT NULL AND c.search_tsv @@ query_or.q "
+            "LIMIT %s",
+            tuple(lex_params),
+        ).fetchall()
 
-def get_chunks_by_ranges(owner_id: UUID, doc_ordinal_ranges: list[tuple[UUID, int, int]]) -> list[dict]:
-    """Fetch contiguous chunk windows for heading-run and adjacent-context expansion."""
+        # Deduplicate pool across dense + GIN candidates so BM25 computes IDF over the union.
+        bm25_pool_map: dict[tuple[str, int], dict] = {}
+        for row in dense_rows:
+            bm25_pool_map[(str(row["document_id"]), int(row["ordinal"]))] = row
+        for row in lexical_candidates:
+            key = (str(row["document_id"]), int(row["ordinal"]))
+            if key not in bm25_pool_map:
+                bm25_pool_map[key] = row
+
+        bm25_rows = rank_bm25_chunks(clean_q, list(bm25_pool_map.values()), limit=pool_k)
+
+        # 3. Fuse Dense + Okapi BM25 rankings using textbook Reciprocal Rank Fusion (k=60).
+        return reciprocal_rank_fusion(
+            [dense_rows, bm25_rows],
+            k=DEFAULT_RRF_K,
+            limit=k,
+            list_names=("dense", "bm25"),
+        )
+
+
+def get_chunks_by_ranges(
+    owner_id: UUID,
+    doc_ordinal_ranges: list[tuple[UUID, int, int]],
+    *,
+    embedding_model: str | None = None,
+    public_only: bool = False,
+) -> list[dict]:
+    """Fetch contiguous chunk windows using identical lifecycle, model, and classification predicates (F05)."""
     if not doc_ordinal_ranges:
         return []
+    if embedding_model is None:
+        from rag_pipeline.Indexing import EMBEDDING_MODEL_NAME
+        embedding_model = EMBEDDING_MODEL_NAME
     clauses = []
-    params: list = [owner_id]
+    params: list = [owner_id, embedding_model]
+    class_filter = "AND d.classification='L0_PUBLIC' AND d.public_approved=true " if public_only else "AND d.classification=ANY(%s) "
+    if not public_only:
+        params.append(list(_LAUNCH_CLASSIFICATIONS))
     for doc_id, lo, hi in doc_ordinal_ranges:
         clauses.append("(c.document_id=%s AND c.ordinal BETWEEN %s AND %s)")
         params.extend([doc_id, max(0, int(lo)), int(hi)])
     with pool().connection() as connection:
         return connection.execute(
-            "SELECT c.document_id, c.ordinal, c.content, c.metadata, 0.0::float AS distance "
+            "SELECT c.document_id, c.ordinal, c.content, c.metadata, 0.0::float AS distance, "
+            "       d.classification, d.content_version, d.policy_version "
             "FROM chunks c JOIN documents d ON d.id = c.document_id "
-            f"WHERE d.owner_id=%s AND d.deleted_at IS NULL AND d.retrieval_enabled=true "
+            "WHERE d.owner_id=%s AND d.state='ready' AND d.deleted_at IS NULL "
+            "AND d.lifecycle_state='active' AND d.retrieval_enabled=true "
+            f"AND c.embedding_model=%s {class_filter}"
             f"AND ({' OR '.join(clauses)}) "
             "ORDER BY c.document_id, c.ordinal ASC",
             tuple(params),
@@ -306,22 +543,35 @@ def get_all_document_chunks_if_small(
     document_ids,
     *,
     max_total_chars: int = 16000,
+    embedding_model: str | None = None,
+    public_only: bool = False,
 ) -> list[dict] | None:
-    """Return every chunk in ordinal order when selected docs fit comfortably in context."""
+    """Return every chunk in ordinal order with unified lifecycle/classification/model predicates (F05)."""
+    if embedding_model is None:
+        from rag_pipeline.Indexing import EMBEDDING_MODEL_NAME
+        embedding_model = EMBEDDING_MODEL_NAME
+    class_filter = "AND d.classification='L0_PUBLIC' AND d.public_approved=true " if public_only else "AND d.classification=ANY(%s) "
     with pool().connection() as connection:
-        _verify_ready_documents(connection, owner_id, document_ids)
+        _verify_ready_documents(connection, owner_id, document_ids, public_only=public_only)
         total = connection.execute(
             "SELECT COALESCE(SUM(length(content)), 0)::int AS total_chars "
-            "FROM chunks WHERE document_id=ANY(%s)",
-            (document_ids,),
+            "FROM chunks WHERE document_id=ANY(%s) AND embedding_model=%s",
+            (document_ids, embedding_model),
         ).fetchone()["total_chars"]
         if total == 0 or total > max_total_chars:
             return None
+        params: list = [document_ids, owner_id, embedding_model]
+        if not public_only:
+            params.append(list(_LAUNCH_CLASSIFICATIONS))
         return connection.execute(
-            "SELECT c.document_id, c.ordinal, c.content, c.metadata, 0.0::float AS distance "
-            "FROM chunks c WHERE c.document_id=ANY(%s) "
+            "SELECT c.document_id, c.ordinal, c.content, c.metadata, 0.0::float AS distance, "
+            "       d.classification, d.content_version, d.policy_version "
+            "FROM chunks c JOIN documents d ON d.id = c.document_id "
+            "WHERE c.document_id=ANY(%s) AND d.owner_id=%s AND d.state='ready' "
+            "AND d.deleted_at IS NULL AND d.lifecycle_state='active' AND d.retrieval_enabled=true "
+            f"AND c.embedding_model=%s {class_filter}"
             "ORDER BY c.document_id, c.ordinal ASC",
-            (document_ids,),
+            tuple(params),
         ).fetchall()
 
 
@@ -348,10 +598,12 @@ def create_chat_thread(owner_id: UUID, title: str = "New chat", thread_id: UUID 
     thread_id = thread_id or uuid4()
     clean_title = (title or "New chat").strip()[:120] or "New chat"
     with pool().connection() as connection:
+        tenant_id = ensure_personal_tenant(connection, owner_id)
         return connection.execute(
-            "INSERT INTO chat_threads (id, owner_id, title, is_pinned, source) VALUES (%s, %s, %s, false, 'studio') "
+            "INSERT INTO chat_threads (id, tenant_id, owner_id, title, is_pinned, source) "
+            "VALUES (%s, %s, %s, %s, false, 'studio') "
             "RETURNING id, title, is_pinned, created_at, updated_at, 0::int AS message_count",
-            (thread_id, owner_id, clean_title),
+            (thread_id, tenant_id, owner_id, clean_title),
         ).fetchone()
 
 
@@ -402,23 +654,27 @@ def duplicate_chat_thread(owner_id: UUID, thread_id: UUID):
         if not orig:
             return None
         new_title = f"Copy of {orig['title']}"[:120]
+        tenant_id = ensure_personal_tenant(connection, owner_id)
         created = connection.execute(
-            "INSERT INTO chat_threads (id, owner_id, title, is_pinned, source) VALUES (%s, %s, %s, false, 'studio') "
+            "INSERT INTO chat_threads (id, tenant_id, owner_id, title, is_pinned, source) "
+            "VALUES (%s, %s, %s, %s, false, 'studio') "
             "RETURNING id, title, is_pinned, created_at, updated_at",
-            (new_thread_id, owner_id, new_title),
+            (new_thread_id, tenant_id, owner_id, new_title),
         ).fetchone()
         messages = connection.execute(
-            "SELECT ordinal, role, content, mode, error, feedback, sources "
+            "SELECT ordinal, role, content, mode, error, feedback, sources, source_provenance, provenance_verified "
             "FROM chat_messages WHERE thread_id=%s ORDER BY ordinal ASC",
             (thread_id,),
         ).fetchall()
         for msg in messages:
             connection.execute(
-                "INSERT INTO chat_messages (id, thread_id, ordinal, role, content, mode, error, feedback, sources) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                "INSERT INTO chat_messages ("
+                "id, thread_id, ordinal, role, content, mode, error, feedback, sources, source_provenance, provenance_verified"
+                ") VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
                 (
                     uuid4(), new_thread_id, msg["ordinal"], msg["role"], msg["content"],
                     msg["mode"], msg["error"], msg["feedback"], Jsonb(msg["sources"] or []),
+                    Jsonb(msg.get("source_provenance") or []), bool(msg.get("provenance_verified")),
                 ),
             )
         return {**created, "message_count": len(messages)}
@@ -434,7 +690,8 @@ def get_chat_thread_with_messages(owner_id: UUID, thread_id: UUID):
         if not thread:
             return None
         messages = connection.execute(
-            "SELECT id, thread_id, ordinal, role, content, mode, error, feedback, sources, created_at "
+            "SELECT id, thread_id, ordinal, role, content, mode, error, feedback, sources, "
+            "source_provenance, provenance_verified, created_at "
             "FROM chat_messages WHERE thread_id=%s ORDER BY ordinal ASC",
             (thread_id,),
         ).fetchall()
@@ -451,7 +708,7 @@ def get_recent_chat_messages(owner_id: UUID, thread_id: UUID, *, limit: int = 8)
         if not thread:
             return None
         rows = connection.execute(
-            "SELECT ordinal, role, content, mode, error "
+            "SELECT ordinal, role, content, mode, error, source_provenance, provenance_verified "
             "FROM chat_messages WHERE thread_id=%s "
             "ORDER BY ordinal DESC LIMIT %s",
             (thread_id, max(1, min(30, limit))),
@@ -469,10 +726,12 @@ def append_chat_message(
     mode: str = "answers",
     error: str = "",
     sources: list | None = None,
+    source_provenance: list | None = None,
     message_id: UUID | None = None,
     auto_title: str | None = None,
 ):
     message_id = message_id or uuid4()
+    prov = list(source_provenance or [])
     with pool().connection() as connection:
         exists = connection.execute(
             "SELECT id, title FROM chat_threads WHERE id=%s AND owner_id=%s AND source='studio' FOR UPDATE",
@@ -485,10 +744,12 @@ def append_chat_message(
             (thread_id,),
         ).fetchone()["next_ord"]
         row = connection.execute(
-            "INSERT INTO chat_messages (id, thread_id, ordinal, role, content, mode, error, sources) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) "
-            "RETURNING id, thread_id, ordinal, role, content, mode, error, feedback, sources, created_at",
-            (message_id, thread_id, next_ord, role, content, mode, error, Jsonb(sources or [])),
+            "INSERT INTO chat_messages ("
+            "id, thread_id, ordinal, role, content, mode, error, sources, source_provenance, provenance_verified"
+            ") VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+            "RETURNING id, thread_id, ordinal, role, content, mode, error, feedback, sources, "
+            "source_provenance, provenance_verified, created_at",
+            (message_id, thread_id, next_ord, role, content, mode, error, Jsonb(sources or []), Jsonb(prov), bool(prov)),
         ).fetchone()
         if auto_title and exists["title"] == "New chat":
             connection.execute(
@@ -565,3 +826,60 @@ def rewind_chat_thread(owner_id: UUID, thread_id: UUID, *, from_ordinal: int, in
             (thread_id, owner_id),
         )
         return {"thread_id": thread_id, "removed": removed}
+
+
+# ---------------------------------------------------------------------------
+# DB-Backed Idempotency Keys (migration 008 / F09 / T11)
+# ---------------------------------------------------------------------------
+
+def begin_idempotency_key(tenant_id: UUID, scope: str, idempotency_key: str, request_hash: str) -> tuple[str, dict | None]:
+    """Atomically acquire an idempotency slot.
+
+    Returns `(status, cached_body)` where `status` is `'acquired'`, `'replay'`, `'in_progress'`, or `'conflict'`.
+    """
+    with pool().connection() as connection:
+        ensure_personal_tenant(connection, tenant_id)
+        connection.execute(
+            "DELETE FROM idempotency_keys WHERE expires_at <= now() "
+            "AND tenant_id = %s AND scope = %s AND idempotency_key = %s",
+            (tenant_id, scope, idempotency_key),
+        )
+        inserted = connection.execute(
+            "INSERT INTO idempotency_keys (tenant_id, scope, idempotency_key, request_hash, state) "
+            "VALUES (%s, %s, %s, %s, 'in_progress') "
+            "ON CONFLICT (tenant_id, scope, idempotency_key) DO NOTHING "
+            "RETURNING state",
+            (tenant_id, scope, idempotency_key, request_hash),
+        ).fetchone()
+        if inserted:
+            return "acquired", None
+        existing = connection.execute(
+            "SELECT request_hash, state, response_body FROM idempotency_keys "
+            "WHERE tenant_id = %s AND scope = %s AND idempotency_key = %s",
+            (tenant_id, scope, idempotency_key),
+        ).fetchone()
+        if not existing:
+            return "acquired", None
+        if existing["request_hash"] != request_hash:
+            return "conflict", None
+        if existing["state"] == "completed":
+            return "replay", existing.get("response_body")
+        return "in_progress", None
+
+
+def complete_idempotency_key(tenant_id: UUID, scope: str, idempotency_key: str, status_code: int, body: dict) -> None:
+    with pool().connection() as connection:
+        connection.execute(
+            "UPDATE idempotency_keys SET state='completed', response_status=%s, response_body=%s "
+            "WHERE tenant_id=%s AND scope=%s AND idempotency_key=%s",
+            (status_code, Jsonb(body), tenant_id, scope, idempotency_key),
+        )
+
+
+def fail_idempotency_key(tenant_id: UUID, scope: str, idempotency_key: str) -> None:
+    with pool().connection() as connection:
+        connection.execute(
+            "DELETE FROM idempotency_keys "
+            "WHERE tenant_id=%s AND scope=%s AND idempotency_key=%s AND state='in_progress'",
+            (tenant_id, scope, idempotency_key),
+        )

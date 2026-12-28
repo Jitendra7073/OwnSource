@@ -73,6 +73,19 @@ class RateLimitResult:
     remaining: int
     retry_after: int
     reset_after: int
+    backend_unavailable: bool = False
+
+
+_FAIL_CLOSED_TIERS = frozenset({
+    "expensive",
+    "widget_message",
+    "widget_session",
+    "widget_rpm",
+    "owner_rpm",
+    "session_msg",
+    "ip_msg",
+    "widget_sess",
+})
 
 
 class RateLimiterBackend(Protocol):
@@ -154,7 +167,12 @@ class InMemoryTokenBucket:
 
 
 class RedisTokenBucket:
-    """Atomic distributed Token Bucket using Redis Lua with in-memory fallback."""
+    """Atomic distributed Token Bucket using Redis Lua.
+
+    Fails closed (returns `backend_unavailable=True`) on expensive/anonymous generation
+    tiers when Redis is unavailable so multi-replica deployments never silently multiply
+    their spend or abuse budgets (F09 / T10).
+    """
 
     def __init__(
         self,
@@ -162,6 +180,8 @@ class RedisTokenBucket:
         *,
         fallback: InMemoryTokenBucket,
         key_prefix: str = "rag:rl",
+        fail_closed_tiers: frozenset[str] = _FAIL_CLOSED_TIERS,
+        fail_closed_on_error: bool = True,
     ) -> None:
         from redis import Redis
 
@@ -174,6 +194,8 @@ class RedisTokenBucket:
         self._script = self._client.register_script(_REDIS_TOKEN_BUCKET_LUA)
         self._fallback = fallback
         self._key_prefix = key_prefix
+        self._fail_closed_tiers = fail_closed_tiers
+        self._fail_closed_on_error = fail_closed_on_error
 
     def consume(self, key: str, rule: RateLimitRule) -> RateLimitResult:
         if rule.capacity <= 0 or rule.refill_per_sec <= 0:
@@ -192,7 +214,16 @@ class RedisTokenBucket:
                 reset_after=max(0, int(reset_after)),
             )
         except Exception:
-            # Keep rate limiting active locally if Redis briefly hiccups.
+            if self._fail_closed_on_error and rule.name in self._fail_closed_tiers:
+                return RateLimitResult(
+                    allowed=False,
+                    limit=rule.capacity,
+                    remaining=0,
+                    retry_after=5,
+                    reset_after=5,
+                    backend_unavailable=True,
+                )
+            # Low-cost authenticated/health endpoints keep bounded local limiting during brief blips.
             return self._fallback.consume(key, rule)
 
     def close(self) -> None:
@@ -293,7 +324,11 @@ def build_limiter(settings: Settings) -> RateLimiterBackend:
         bucket_ttl_sec=settings.rate_limit_bucket_ttl_sec,
     )
     if settings.rate_limit_backend == "redis":
-        return RedisTokenBucket(settings.redis_url, fallback=local)
+        return RedisTokenBucket(
+            settings.redis_url,
+            fallback=local,
+            fail_closed_on_error=settings.rate_limit_fail_closed_expensive,
+        )
     return local
 
 
@@ -335,6 +370,12 @@ class TokenBucketRateLimitMiddleware(BaseHTTPMiddleware):
         }
         if not result.allowed:
             rate_headers["Retry-After"] = str(result.retry_after)
+            if result.backend_unavailable:
+                return JSONResponse(
+                    status_code=503,
+                    content={"detail": "Rate-limit service unavailable; retry shortly"},
+                    headers=rate_headers,
+                )
             return JSONResponse(
                 status_code=429,
                 content={"detail": "Rate limit exceeded; retry shortly"},

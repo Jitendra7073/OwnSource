@@ -9,6 +9,7 @@ import jwt
 from jwt import PyJWKClient
 
 from core.config import get_settings
+from core.session_store import revocation_store
 
 
 @dataclass(frozen=True)
@@ -54,6 +55,7 @@ def verify_supabase_token(token: str) -> AuthenticatedUser:
                 algorithms=[alg],
                 audience="authenticated",
                 issuer=issuer,
+                options={"require": ["exp", "sub"]},
             )
         elif alg == "HS256":
             if not settings.supabase_jwt_secret:
@@ -64,6 +66,7 @@ def verify_supabase_token(token: str) -> AuthenticatedUser:
                 algorithms=["HS256"],
                 audience="authenticated",
                 issuer=issuer,
+                options={"require": ["exp", "sub"]},
             )
         else:
             raise HTTPException(401, f"Unsupported token signing algorithm: {alg or 'unknown'}")
@@ -93,13 +96,17 @@ def verify_supabase_token(token: str) -> AuthenticatedUser:
     )
     avatar_url = str(user_meta.get("avatar_url") or user_meta.get("picture") or "")
     provider = str(app_meta.get("provider") or "email")
+    session_id = str(claims.get("session_id") or "")
+    # F11: Reject immediately if this session ID or raw access token was revoked on logout.
+    if revocation_store.is_revoked(token) or (session_id and revocation_store.is_revoked(f"sid:{session_id}")):
+        raise HTTPException(401, "Session has been revoked; please sign in again")
     return AuthenticatedUser(
         user_id=user_id,
         email=str(claims.get("email") or ""),
         display_name=display_name,
         avatar_url=avatar_url,
         provider=provider,
-        session_id=str(claims.get("session_id") or ""),
+        session_id=session_id,
         role=str(claims.get("role") or "authenticated"),
         expires_at=int(claims.get("exp") or 0),
     )

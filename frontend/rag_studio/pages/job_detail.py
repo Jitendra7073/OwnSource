@@ -10,7 +10,7 @@ from rag_studio.state import AppState
 
 
 def _stage_pill(label: str, percent: str, idx: int) -> rx.Component:
-    done = AppState.active_job.step_index >= idx
+    done = (AppState.active_job.step_index > idx) | (AppState.active_job.state == "succeeded")
     current = AppState.active_job.step_index == idx
     return rx.vstack(
         rx.box(
@@ -62,7 +62,7 @@ def job_detail_page() -> rx.Component:
     body = rx.vstack(
         page_header(
             "Ingestion Job Tracker",
-            "Stage weights reflect pipeline milestones. Once stored on Cloudinary, retries resume without re-uploading.",
+            "Live worker activity and completed work. Overall percentages mark milestones, not a time estimate.",
             breadcrumb=breadcrumb,
             actions=rx.hstack(
                 rx.button(
@@ -148,14 +148,32 @@ def job_detail_page() -> rx.Component:
                     align="center",
                 ),
                 rx.progress(value=job.progress, max=100, size="3", color_scheme="orange", width="100%"),
+                rx.vstack(
+                    rx.hstack(
+                        rx.text(job.activity, size="3", weight="bold"),
+                        rx.spacer(),
+                        rx.text(f"Elapsed: {job.elapsed}", size="2", color=rx.color("gray", 10)),
+                        width="100%", wrap="wrap",
+                    ),
+                    rx.text(job.detail, size="2", color=rx.color("gray", 11)),
+                    rx.cond(job.work_count != "", rx.text(job.work_count, size="3", weight="bold")),
+                    rx.cond(
+                        job.state == "running",
+                        rx.text(f"This stage: {job.stage_elapsed} · Worker heartbeat: {job.heartbeat_age}", size="1", color=rx.color("gray", 10)),
+                    ),
+                    spacing="2", width="100%", align="start",
+                ),
                 rx.grid(
                     _stage_pill("Queued", "0%", 0),
-                    _stage_pill("Storing", "5%", 1),
-                    _stage_pill("Parsing", "10%", 2),
-                    _stage_pill("Chunking", "35%", 3),
-                    _stage_pill("Embedding", "40–90%", 4),
-                    _stage_pill("Complete", "100%", 5),
-                    columns=rx.breakpoints(initial="3", md="6"),
+                    _stage_pill("Starting", "1%", 1),
+                    _stage_pill("Storing", "5%", 2),
+                    _stage_pill("Parsing", "10–32%", 3),
+                    _stage_pill("Screening", "33%", 4),
+                    _stage_pill("Chunking", "35%", 5),
+                    _stage_pill("Embedding", "40–90%", 6),
+                    _stage_pill("Saving index", "95%", 7),
+                    _stage_pill("Complete", "100%", 8),
+                    columns=rx.breakpoints(initial="3", md="5"),
                     spacing="3",
                     width="100%",
                     padding_top="8px",
