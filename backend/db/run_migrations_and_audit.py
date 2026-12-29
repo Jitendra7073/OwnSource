@@ -1,4 +1,4 @@
-"""Apply ordered SQL migrations (001-008) and run verify_security_grants.sql without requiring psql.
+"""Apply ordered SQL migrations and run verify_security_grants.sql without requiring psql.
 
 Usage (from backend/):
     python -m db.run_migrations_and_audit
@@ -76,8 +76,8 @@ def run_audit(database_url: str) -> int:
                     r for r in rows
                     if r.get("grantee") == "anon"
                     and r.get("table_name") in {
-                        "deletion_jobs", "security_audit_events", "widget_releases",
-                        "idempotency_keys", "tenant_budgets", "usage_ledger",
+                        "deletion_jobs", "widget_releases",
+                        "idempotency_keys", "bulk_operations", "bulk_operation_items",
                     }
                 ]
                 if bad_anon:
@@ -97,7 +97,7 @@ def main() -> int:
         return 2
 
     if not args.audit_only:
-        print("=== Applying ordered migrations (001-008) ===")
+        print("=== Applying ordered migrations ===")
         migrate_mod.main()
         print("Migrations finished successfully.")
 

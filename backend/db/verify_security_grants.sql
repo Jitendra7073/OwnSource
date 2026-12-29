@@ -24,9 +24,9 @@ WHERE schemaname = 'public'
   AND tablename IN (
       'documents', 'jobs', 'chunks', 'chat_threads', 'chat_messages',
       'widgets', 'widget_config_versions', 'widget_documents', 'widget_origins', 'widget_sessions',
-      'tenants', 'tenant_memberships', 'tenant_groups', 'tenant_group_members', 'resource_grants',
-      'deletion_jobs', 'security_audit_events', 'widget_releases',
-      'idempotency_keys', 'tenant_budgets', 'usage_ledger'
+      'tenants', 'tenant_memberships',
+      'deletion_jobs', 'widget_releases',
+      'idempotency_keys', 'document_assets', 'bulk_operations', 'bulk_operation_items'
   )
 ORDER BY tablename;
 
@@ -42,9 +42,9 @@ WHERE table_schema = 'public'
   AND table_name IN (
       'documents', 'jobs', 'chunks', 'chat_threads', 'chat_messages',
       'widgets', 'widget_config_versions', 'widget_documents', 'widget_origins', 'widget_sessions',
-      'tenants', 'tenant_memberships', 'tenant_groups', 'tenant_group_members', 'resource_grants',
-      'deletion_jobs', 'security_audit_events', 'widget_releases',
-      'idempotency_keys', 'tenant_budgets', 'usage_ledger'
+      'tenants', 'tenant_memberships',
+      'deletion_jobs', 'widget_releases',
+      'idempotency_keys', 'document_assets', 'bulk_operations', 'bulk_operation_items'
   )
 GROUP BY table_schema, table_name, grantee
 ORDER BY table_name, grantee;

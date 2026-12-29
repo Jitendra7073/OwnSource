@@ -153,10 +153,6 @@ Answer now.
     )
 
 
-def build_context(documents):
-    return " ".join(document.page_content for document in documents)
-
-
 def build_final_prompt(prompt, context, question, history="No prior conversation.", guidance="None."):
     return prompt.invoke({
         "guidance": escape_prompt_delimiters(guidance or "None."),

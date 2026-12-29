@@ -20,12 +20,6 @@ MAX_EMBEDDING_TOKENS = 220
 _MINILM_CONTENT_TOKEN_CEILING = 250
 
 
-def load_transcript(video_id):
-    """Backward-compatible flat transcript string loader."""
-    transcript_list = YouTubeTranscriptApi().fetch(video_id)
-    return " ".join(chunk.text for chunk in transcript_list)
-
-
 def load_transcript_documents(video_id, *, window_chars: int = 750) -> list[Document]:
     """Load YouTube transcript grouped into timestamped Documents so citations keep `start`/`end`."""
     transcript_list = YouTubeTranscriptApi().fetch(video_id)

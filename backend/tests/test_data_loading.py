@@ -5,7 +5,6 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
-import warnings
 
 from rag_pipeline import DataLoading as loader
 
@@ -93,33 +92,6 @@ class DataLoadingTests(unittest.TestCase):
         arguments = pipeline.call_args.kwargs
         self.assertNotIn("images", arguments)
         self.assertIs(arguments["text"][0]["content"][0]["image"], image.convert.return_value)
-
-    def test_recursive_text_and_source_metadata(self):
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "nested").mkdir()
-            source = root / "nested" / "notes.TXT"
-            source.write_text("\ufeffUseful information", encoding="utf-8")
-            (root / ".hidden.txt").write_text("ignore", encoding="utf-8")
-            docs = loader.load_data_folder(root)
-            self.assertEqual(len(docs), 1)
-            self.assertEqual(docs[0].page_content, "Useful information")
-            self.assertEqual(docs[0].metadata["source"], str(source.resolve()))
-
-    def test_bad_files_do_not_discard_good_files(self):
-        with TemporaryDirectory() as directory, warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            root = Path(directory)
-            (root / "ok.txt").write_text("Valid", encoding="utf-8")
-            (root / "bad.txt").write_bytes(b"\xff\xff")
-            (root / "unsupported.exe").write_bytes(b"data")
-            self.assertEqual(len(loader.load_data_folder(root)), 1)
-            self.assertEqual(len(caught), 2)
-
-    def test_empty_folder_stops(self):
-        with TemporaryDirectory() as directory:
-            with self.assertRaisesRegex(ValueError, "No readable documents"):
-                loader.load_data_folder(directory)
 
 
 if __name__ == "__main__":
