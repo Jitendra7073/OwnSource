@@ -29,6 +29,43 @@ _VALID_STRATEGIES = {"auto", "fast", "hi_res", "ocr_only"}
 _WS_RE = re.compile(r"\s+")
 _PAGE_NUMBER_LINE_RE = re.compile(r"^(?:page\s+)?\d+(?:\s*(?:of|/)\s*\d+)?$", re.IGNORECASE)
 _FURNITURE_CATEGORIES = {"Header", "Footer", "PageBreak"}
+_LINEBREAK_HYPHEN_RE = re.compile(r"\b([A-Za-z]{2,})-[ \t\r\n]+([a-z]{2,})\b")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+# Keep hyphens (remove only the stray wrap space) for unambiguous compound modifiers.
+_COMPOUND_PREFIXES = frozenset({
+    "all", "cross", "domain", "end", "few", "fine", "full", "half", "knowledge",
+    "long", "multi", "non", "open", "post", "pre", "question", "real", "self",
+    "semi", "task", "well", "zero",
+})
+
+
+def _fix_hyphen_break(match: re.Match[str]) -> str:
+    left, right = match.group(1), match.group(2)
+    if left.lower() in _COMPOUND_PREFIXES:
+        return f"{left}-{right}"
+    return f"{left}{right}"
+
+
+def clean_extracted_text(text: str, *, dehyphenate: bool = True) -> str:
+    """Normalize control/soft-hyphen artifacts, fix PDF line-break hyphens, and drop adjacent duplicate sentences."""
+    if not text:
+        return ""
+    cleaned = text.replace("\x00", "").replace("\ufeff", "").replace("\u00ad", "")
+    if dehyphenate:
+        cleaned = _LINEBREAK_HYPHEN_RE.sub(_fix_hyphen_break, cleaned)
+    # Deduplicate consecutive identical sentences produced by some two-column PDF extractors.
+    parts = _SENTENCE_SPLIT_RE.split(cleaned)
+    if len(parts) > 1:
+        deduped: list[str] = []
+        prev_norm = ""
+        for part in parts:
+            norm = _WS_RE.sub(" ", part).strip().casefold()
+            if len(norm) >= 20 and norm == prev_norm:
+                continue
+            deduped.append(part)
+            prev_norm = norm
+        cleaned = " ".join(deduped)
+    return cleaned.strip()
 
 
 def _partition_strategy() -> str:
@@ -77,6 +114,12 @@ def describe_image(image):
     return result[0]["generated_text"].strip()
 
 
+def _ocr_languages() -> list[str]:
+    raw = os.getenv("OCR_LANGUAGES", "eng")
+    langs = [item.strip() for item in raw.split(",") if item.strip()]
+    return langs or ["eng"]
+
+
 def _partition_file(source: Path, *, process_images: bool = False):
     """Partition a local file into typed Unstructured elements."""
     from unstructured.partition.auto import partition
@@ -87,6 +130,7 @@ def _partition_file(source: Path, *, process_images: bool = False):
         "strategy": strategy,
         "infer_table_structure": True,
         "include_page_breaks": False,
+        "languages": _ocr_languages(),
     }
     if process_images and source.suffix.lower() == ".pdf":
         kwargs["extract_images_in_pdf"] = True
@@ -118,7 +162,10 @@ def _elements_to_documents(elements, base_metadata: dict) -> list[Document]:
         category = str(getattr(el, "category", "") or "")
         if category == "PageBreak":
             continue
-        text = str(getattr(el, "text", "") or "").strip()
+        raw_text = str(getattr(el, "text", "") or "").strip()
+        if not raw_text:
+            continue
+        text = clean_extracted_text(raw_text, dehyphenate=(category not in {"Table", "Formula"}))
         if not text:
             continue
         norm = _WS_RE.sub(" ", text).casefold()
@@ -142,7 +189,10 @@ def _elements_to_documents(elements, base_metadata: dict) -> list[Document]:
         if text_as_html:
             meta["text_as_html"] = str(text_as_html)
         if hasattr(el, "to_dict"):
-            meta["unstructured_element"] = el.to_dict()
+            el_dict = el.to_dict()
+            if isinstance(el_dict, dict):
+                el_dict["text"] = text
+            meta["unstructured_element"] = el_dict
 
         documents.append(Document(page_content=text, metadata=meta))
     return documents
@@ -205,6 +255,235 @@ def _image_documents(image, metadata, *, include_ocr):
     return documents
 
 
+def _pdf_has_scanned_pages(path: Path) -> bool:
+    """Fast PyMuPDF check: enable OCR in Docling only if at least one page lacks a real text layer."""
+    try:
+        import fitz
+
+        with fitz.open(str(path)) as pdf:
+            for page in pdf:
+                if len((page.get_text("text") or "").strip()) < 40:
+                    return True
+        return False
+    except Exception:
+        return True
+
+
+def _repair_pdf_with_pymupdf(path: Path) -> Path | None:
+    """Re-serialize a malformed PDF stream into a temp file before retrying fallback parsing."""
+    import tempfile
+
+    try:
+        import fitz
+
+        fd, tmp_name = tempfile.mkstemp(suffix=".pdf")
+        os.close(fd)
+        repaired = Path(tmp_name)
+        with fitz.open(str(path)) as pdf:
+            pdf.save(str(repaired), garbage=4, deflate=True)
+        return repaired
+    except Exception:
+        return None
+
+
+def _parse_pdf_with_docling_single_pass(
+    path: Path,
+    base_metadata: dict,
+    *,
+    extract_assets: bool,
+    min_dimension_px: int,
+    max_assets: int,
+    max_asset_bytes: int,
+    page_offset: int = 0,
+):
+    """Single-pass Docling parse returning reading-order text/table Documents AND extracted visuals."""
+    from docling.datamodel.base_models import InputFormat
+    from docling.datamodel.pipeline_options import PdfPipelineOptions
+    from docling.document_converter import DocumentConverter, PdfFormatOption
+    from docling_core.types.doc import PictureItem, SectionHeaderItem, TableItem, TitleItem
+
+    needs_ocr = _pdf_has_scanned_pages(path)
+    pipeline_opts = PdfPipelineOptions()
+    pipeline_opts.do_table_structure = True
+    pipeline_opts.do_ocr = needs_ocr
+    pipeline_opts.generate_picture_images = bool(extract_assets)
+    pipeline_opts.images_scale = 2.0
+
+    converter = DocumentConverter(
+        format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=pipeline_opts)}
+    )
+    result = converter.convert(str(path))
+    doc = result.document
+
+    documents: list[Document] = []
+    extracted_assets = []
+    add_asset = None
+    if extract_assets:
+        from services.asset_extractor import _make_asset_collector
+
+        extracted_assets, add_asset = _make_asset_collector(
+            is_standalone=False,
+            min_dimension_px=min_dimension_px,
+            max_assets=max_assets,
+            max_asset_bytes=max_asset_bytes,
+            page_offset=page_offset,
+        )
+
+    for item, _level in doc.iterate_items():
+        page_no = None
+        bbox = None
+        prov_list = getattr(item, "prov", None) or []
+        if prov_list:
+            prov = prov_list[0]
+            raw_page = getattr(prov, "page_no", None)
+            if raw_page is not None:
+                try:
+                    page_no = int(raw_page)
+                except (TypeError, ValueError):
+                    page_no = None
+            raw_bbox = getattr(prov, "bbox", None)
+            if raw_bbox is not None:
+                try:
+                    bbox = [
+                        round(float(raw_bbox.l), 1),
+                        round(float(raw_bbox.t), 1),
+                        round(float(raw_bbox.r), 1),
+                        round(float(raw_bbox.b), 1),
+                    ]
+                except Exception:
+                    bbox = None
+
+        if isinstance(item, PictureItem):
+            if add_asset is not None:
+                try:
+                    pil_img = item.get_image(doc)
+                except Exception:
+                    pil_img = None
+                if pil_img is not None:
+                    cap_hint = ""
+                    try:
+                        cap_text = item.caption_text(doc)
+                        if cap_text:
+                            cap_hint = str(cap_text).strip()
+                    except Exception:
+                        pass
+                    add_asset(
+                        pil_image=pil_img,
+                        page=page_no,
+                        bbox=bbox,
+                        source_extractor="docling",
+                        caption_hint=cap_hint,
+                    )
+            continue
+
+        if isinstance(item, TableItem):
+            table_md = ""
+            table_html = ""
+            try:
+                table_md = str(item.export_to_markdown(doc=doc) or "").strip()
+            except Exception:
+                pass
+            try:
+                table_html = str(item.export_to_html(doc=doc) or "").strip()
+            except Exception:
+                pass
+            content = table_md or table_html
+            if not content:
+                continue
+            meta = {**base_metadata, "category": "Table"}
+            if page_no is not None:
+                meta["page"] = page_no
+            if table_html:
+                meta["text_as_html"] = table_html
+            documents.append(Document(page_content=content, metadata=meta))
+            continue
+
+        raw_text = str(getattr(item, "text", "") or "").strip()
+        if not raw_text:
+            continue
+        cleaned = clean_extracted_text(raw_text, dehyphenate=True)
+        if not cleaned:
+            continue
+        category = "Title" if isinstance(item, (SectionHeaderItem, TitleItem)) else "NarrativeText"
+        meta = {**base_metadata, "category": category}
+        if page_no is not None:
+            meta["page"] = page_no
+        documents.append(Document(page_content=cleaned, metadata=meta))
+
+    return documents, extracted_assets
+
+
+def load_pdf_single_pass(
+    file_path,
+    *,
+    extract_assets: bool = False,
+    min_dimension_px: int = 48,
+    max_assets: int = 50,
+    max_asset_bytes: int = 5 * 1024 * 1024,
+    page_offset: int = 0,
+    on_progress=None,
+):
+    """Parse a PDF ONCE with Docling (text + tables + headings + picture crops); Unstructured fallback."""
+    path = Path(file_path).resolve(strict=True)
+
+    def notify(message, fraction=0, **counts):
+        if on_progress is not None:
+            on_progress(message, fraction, **counts)
+
+    metadata = {
+        "source": str(path),
+        "filename": path.name,
+        "format": ".pdf",
+    }
+
+    notify("Analyzing PDF layout, tables, and visuals in a single pass.", 0.05)
+    started = perf_counter()
+    try:
+        docs, assets = _parse_pdf_with_docling_single_pass(
+            path,
+            metadata,
+            extract_assets=extract_assets,
+            min_dimension_px=min_dimension_px,
+            max_assets=max_assets,
+            max_asset_bytes=max_asset_bytes,
+            page_offset=page_offset,
+        )
+        if docs or assets:
+            print(
+                f"  Docling single-pass extracted {len(docs)} text/table block(s) and "
+                f"{len(assets)} visual(s) in {perf_counter() - started:.1f}s.",
+                flush=True,
+            )
+            notify("Document elements and visuals extracted", 1)
+            return docs, assets
+    except Exception as exc:
+        print(f"  Docling single-pass failed ({type(exc).__name__}: {exc}); falling back to Unstructured.", flush=True)
+
+    # Fallback: repair PDF stream via PyMuPDF if possible, then run Unstructured (+ asset fallback).
+    repaired_path = _repair_pdf_with_pymupdf(path)
+    target_path = repaired_path or path
+    try:
+        docs = load_local_file(target_path, process_images=False, on_progress=on_progress)
+        assets = []
+        if extract_assets:
+            from services.asset_extractor import extract_document_assets
+
+            assets = extract_document_assets(
+                target_path,
+                min_dimension_px=min_dimension_px,
+                max_assets=max_assets,
+                max_asset_bytes=max_asset_bytes,
+                page_offset=page_offset,
+            )
+        return docs, assets
+    finally:
+        if repaired_path is not None:
+            try:
+                repaired_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def load_local_file(file_path, *, process_images=False, on_progress=None):
     """Return LangChain Documents with typed Unstructured element metadata for one local file."""
     path = Path(file_path).resolve(strict=True)
@@ -228,7 +507,9 @@ def load_local_file(file_path, *, process_images=False, on_progress=None):
 
     if suffix in TEXT_FORMATS:
         notify("Reading document text")
-        text = path.read_text(encoding="utf-8-sig").strip()
+        raw_text = path.read_text(encoding="utf-8-sig").strip()
+        is_prose = suffix in {".txt", ".log"}
+        text = clean_extracted_text(raw_text, dehyphenate=is_prose)
         notify("Document text extracted", 1)
         return [Document(page_content=text, metadata=metadata)] if text else []
 

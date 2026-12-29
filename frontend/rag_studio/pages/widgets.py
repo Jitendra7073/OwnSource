@@ -429,6 +429,8 @@ def _appearance_tab() -> rx.Component:
             ),
             rx.grid(
                 _switch_row("Show source citations", WidgetState.show_citations, lambda v: WidgetState.set_field_and_preview("show_citations", v)),
+                _switch_row("Show images & diagrams", WidgetState.show_images, lambda v: WidgetState.set_field_and_preview("show_images", v)),
+                _switch_row("Show message actions", WidgetState.show_message_actions, lambda v: WidgetState.set_field_and_preview("show_message_actions", v)),
                 _switch_row("Show branding footer", WidgetState.show_branding, lambda v: WidgetState.set_field_and_preview("show_branding", v)),
                 columns=rx.breakpoints(initial="1", sm="2"),
                 spacing="3",
@@ -582,6 +584,107 @@ def _behavior_tab() -> rx.Component:
 # Tab 4: Knowledge Base
 # ---------------------------------------------------------------------------
 
+def _doc_classification_select(doc: WidgetDocOption) -> rx.Component:
+    is_busy = (WidgetState.busy_doc_id == doc.id) | WidgetState.bulk_classifying
+    return rx.select.root(
+        rx.select.trigger(
+            size="1",
+            variant="soft",
+            color_scheme=rx.cond(
+                doc.public_approved,
+                "green",
+                rx.cond(doc.classification == "L2_CONFIDENTIAL", "red", "gray"),
+            ),
+            min_width="132px",
+        ),
+        rx.select.content(
+            rx.select.item("L0 Public", value="L0_PUBLIC", disabled=doc.state != "ready"),
+            rx.select.item("L1 Internal", value="L1_INTERNAL"),
+            rx.select.item("L2 Confidential", value="L2_CONFIDENTIAL"),
+        ),
+        value=doc.classification,
+        on_change=lambda val: WidgetState.set_doc_classification(doc.id, val),
+        disabled=is_busy,
+        size="1",
+    )
+
+
+def _bulk_doc_toolbar(*, is_new: bool = False) -> rx.Component:
+    selected_count = WidgetState.new_selected_doc_ids.length() if is_new else WidgetState.selected_doc_ids.length()
+    total_count = WidgetState.new_available_docs.length() if is_new else WidgetState.available_docs.length()
+    return rx.hstack(
+        rx.hstack(
+            rx.badge(
+                f"{selected_count} / {total_count} selected",
+                size="1",
+                variant="soft",
+                color_scheme=rx.cond(selected_count > 0, "orange", "gray"),
+            ),
+            rx.button(
+                "Select all",
+                size="1",
+                variant="ghost",
+                color_scheme="gray",
+                disabled=WidgetState.bulk_classifying,
+                on_click=lambda: WidgetState.select_all_docs(is_new),
+            ),
+            rx.button(
+                "Clear",
+                size="1",
+                variant="ghost",
+                color_scheme="gray",
+                disabled=(selected_count == 0) | WidgetState.bulk_classifying,
+                on_click=lambda: WidgetState.clear_selected_docs(is_new),
+            ),
+            spacing="2",
+            align="center",
+            wrap="wrap",
+        ),
+        rx.spacer(),
+        rx.hstack(
+            rx.button(
+                "Set L0 Public",
+                size="1",
+                variant="soft",
+                color_scheme="green",
+                loading=WidgetState.bulk_classifying,
+                disabled=(selected_count == 0) | WidgetState.bulk_classifying,
+                on_click=lambda: WidgetState.bulk_set_selected_classification("L0_PUBLIC", is_new),
+                title="Classify all selected ready documents as L0_PUBLIC and approve for public widgets",
+            ),
+            rx.button(
+                "Set L1",
+                size="1",
+                variant="soft",
+                color_scheme="gray",
+                disabled=(selected_count == 0) | WidgetState.bulk_classifying,
+                on_click=lambda: WidgetState.bulk_set_selected_classification("L1_INTERNAL", is_new),
+                title="Set all selected documents to L1_INTERNAL (private)",
+            ),
+            rx.button(
+                "Set L2",
+                size="1",
+                variant="soft",
+                color_scheme="red",
+                disabled=(selected_count == 0) | WidgetState.bulk_classifying,
+                on_click=lambda: WidgetState.bulk_set_selected_classification("L2_CONFIDENTIAL", is_new),
+                title="Set all selected documents to L2_CONFIDENTIAL (private)",
+            ),
+            spacing="2",
+            align="center",
+            wrap="wrap",
+        ),
+        width="100%",
+        align="center",
+        wrap="wrap",
+        gap="8px",
+        padding="8px 10px",
+        border_radius="10px",
+        border=f"1px solid {rx.color('gray', 4)}",
+        background=rx.color("gray", 2),
+    )
+
+
 def _doc_row(doc: WidgetDocOption) -> rx.Component:
     return rx.hstack(
         rx.checkbox(
@@ -596,17 +699,19 @@ def _doc_row(doc: WidgetDocOption) -> rx.Component:
                 rx.text(f"{doc.source_type} · {doc.chunk_count} chunks · {doc.state}", size="1", color=rx.color("gray", 10)),
                 rx.cond(
                     doc.public_approved,
-                    rx.badge("L0 Public Approved", size="1", variant="soft", color_scheme="green"),
-                    rx.badge(doc.classification, size="1", variant="surface", color_scheme="gray"),
+                    rx.badge("Public Approved", size="1", variant="soft", color_scheme="green"),
+                    rx.badge("Private", size="1", variant="surface", color_scheme="gray"),
                 ),
                 spacing="2",
                 align="center",
+                wrap="wrap",
             ),
             spacing="0",
             align="start",
             min_width="0",
             flex="1",
         ),
+        _doc_classification_select(doc),
         width="100%",
         align="center",
         spacing="3",
@@ -650,11 +755,21 @@ def _knowledge_tab() -> rx.Component:
         ),
         _section_card(
             "Connected Documents",
+            rx.text(
+                "Select one or more documents and switch their level (L0 Public, L1 Internal, L2 Confidential). Only active, ready L0 Public documents can be published in a widget.",
+                size="1",
+                color=rx.color("gray", 10),
+            ),
             rx.cond(
                 WidgetState.available_docs.length() > 0,
-                rx.grid(
-                    rx.foreach(WidgetState.available_docs, _doc_row),
-                    columns=rx.breakpoints(initial="1", md="2"),
+                rx.vstack(
+                    _bulk_doc_toolbar(is_new=False),
+                    rx.grid(
+                        rx.foreach(WidgetState.available_docs, _doc_row),
+                        columns=rx.breakpoints(initial="1", md="2"),
+                        spacing="2",
+                        width="100%",
+                    ),
                     spacing="2",
                     width="100%",
                 ),
@@ -1386,17 +1501,19 @@ def _new_doc_row(doc: WidgetDocOption) -> rx.Component:
                 rx.text(f"{doc.source_type} · {doc.chunk_count} chunks · {doc.state}", size="1", color=rx.color("gray", 10)),
                 rx.cond(
                     doc.public_approved,
-                    rx.badge("L0 Public Approved", size="1", variant="soft", color_scheme="green"),
-                    rx.badge(doc.classification, size="1", variant="surface", color_scheme="gray"),
+                    rx.badge("Public Approved", size="1", variant="soft", color_scheme="green"),
+                    rx.badge("Private", size="1", variant="surface", color_scheme="gray"),
                 ),
                 spacing="2",
                 align="center",
+                wrap="wrap",
             ),
             spacing="0",
             align="start",
             min_width="0",
             flex="1",
         ),
+        _doc_classification_select(doc),
         width="100%",
         align="center",
         spacing="3",
@@ -1464,11 +1581,21 @@ def widget_new_page() -> rx.Component:
         ),
         _section_card(
             "Initial Knowledge Base Documents",
+            rx.text(
+                "Select one or more documents and choose their level (L0 Public, L1 Internal, L2 Confidential).",
+                size="1",
+                color=rx.color("gray", 10),
+            ),
             rx.cond(
                 WidgetState.new_available_docs.length() > 0,
-                rx.grid(
-                    rx.foreach(WidgetState.new_available_docs, _new_doc_row),
-                    columns=rx.breakpoints(initial="1", md="2"),
+                rx.vstack(
+                    _bulk_doc_toolbar(is_new=True),
+                    rx.grid(
+                        rx.foreach(WidgetState.new_available_docs, _new_doc_row),
+                        columns=rx.breakpoints(initial="1", md="2"),
+                        spacing="2",
+                        width="100%",
+                    ),
                     spacing="2",
                     width="100%",
                 ),

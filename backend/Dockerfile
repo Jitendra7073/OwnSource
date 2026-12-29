@@ -1,6 +1,6 @@
 FROM python:3.12-slim
 WORKDIR /app
-ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 HF_HOME=/models
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 HF_HOME=/models UNSTRUCTURED_DISABLE_NOTICE=1
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libglib2.0-0 libgomp1 libmagic1 poppler-utils tesseract-ocr libgl1 \
     && rm -rf /var/lib/apt/lists/*
@@ -8,6 +8,8 @@ COPY requirements.txt /app/requirements.txt
 # Install CPU-only PyTorch/torchvision in their own cached layer (avoids ~2+ GB CUDA/NVIDIA wheels).
 RUN pip install --no-cache-dir torch==2.16.0 torchvision==0.29.2 --index-url https://download.pytorch.org/whl/cpu
 RUN pip install --no-cache-dir -r requirements.txt
+# Pre-install spaCy English model as root so non-root USER rag never hits en_core_web_sm.install.lock PermissionError.
+RUN python -c "import spacy.cli; spacy.cli.download('en_core_web_sm')"
 COPY . /app
 ENV PYTHONPATH=/app
 RUN useradd --uid 10001 --create-home rag && mkdir -p /storage /models && chown -R rag:rag /storage /models /app

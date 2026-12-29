@@ -220,6 +220,10 @@ def _render_frame_html(*, mode: str, bootstrap_payload: dict, widget_base: str) 
         )
     )
     data_attr = _safe_json_attr(bootstrap_payload)
+    _, css_etag = _load_static_file("widget.css")
+    _, js_etag = _load_static_file("widget.js")
+    css_ver = css_etag.strip('"')
+    js_ver = js_etag.strip('"')
     # Zero inline scripts — CSP `script-src 'self'` strictly enforced!
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -230,11 +234,11 @@ def _render_frame_html(*, mode: str, bootstrap_payload: dict, widget_base: str) 
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Roboto:wght@400;500;700&display=swap" />
-  <link rel="stylesheet" href="{widget_base}/widget/v1/widget.css" />
+  <link rel="stylesheet" href="{widget_base}/widget/v1/widget.css?v={css_ver}" />
 </head>
 <body data-rag-mode="{html.escape(mode, quote=True)}" data-rag-bootstrap="{data_attr}">
   <div id="rag-widget-root"></div>
-  <script src="{widget_base}/widget/v1/widget.js" defer></script>
+  <script src="{widget_base}/widget/v1/widget.js?v={js_ver}" defer></script>
 </body>
 </html>
 """
@@ -569,6 +573,9 @@ def send_visitor_message(
     thread_id = bundle["thread_id"]
     k = int(bundle.get("retrieval_k") or 4)
     system_instructions = bundle.get("system_instructions") or ""
+    pub_cfg = to_public_widget_config(bundle.get("published_config"))
+    pub_appearance = pub_cfg.get("appearance") if isinstance(pub_cfg, dict) else {}
+    show_images = bool(pub_appearance.get("show_images", True)) if isinstance(pub_appearance, dict) else True
     clean_idem = (idempotency_key or "").strip()[:128]
     idem_scope = f"widget_msg:{bundle['session_id']}"
     idem_hash = request_payload_hash(body.message)
@@ -619,6 +626,7 @@ def send_visitor_message(
                 ):
                     if event_name == "done" and isinstance(payload, dict):
                         safe_sources = payload.get("sources") or []
+                        safe_assets = (payload.get("assets") or []) if show_images else []
                         answer_text = payload.get("answer") or ""
                         saved = widget_repository.append_session_message(
                             thread_id,
@@ -633,9 +641,15 @@ def send_visitor_message(
                                 "id": str(saved["id"]),
                                 "answer": answer_text,
                                 "sources": safe_sources,
+                                "assets": safe_assets,
                                 "intent": payload.get("intent", "needs_rag"),
                             },
                         )
+                    elif event_name == "meta" and isinstance(payload, dict):
+                        meta_payload = dict(payload)
+                        if not show_images:
+                            meta_payload["assets"] = []
+                        yield _sse_event(event_name, meta_payload)
                     elif event_name == "error" and isinstance(payload, dict):
                         err_msg = payload.get("detail") or "Something went wrong. Please retry."
                         widget_repository.append_session_message(
@@ -706,17 +720,20 @@ def send_visitor_message(
 
             if result.get("blocked"):
                 safe_sources: list[dict] = []
+                safe_assets: list[dict] = []
                 answer_text = str(result.get("answer") or "")
                 saved_prov: list[dict] = []
             else:
                 validation = validate_output_text(str(result.get("answer") or ""), public_channel=True)
                 if not validation.allowed:
                     safe_sources = []
+                    safe_assets = []
                     answer_text = validation.text
                     saved_prov = []
                 else:
                     answer_text = validation.text
                     safe_sources = sanitize_public_sources(result.get("sources") or [])
+                    safe_assets = (result.get("assets") or []) if show_images else []
                     saved_prov = list(result.get("source_provenance") or [])
 
             saved = widget_repository.append_session_message(
@@ -730,6 +747,7 @@ def send_visitor_message(
                 "id": str(saved["id"]),
                 "answer": answer_text,
                 "sources": safe_sources,
+                "assets": safe_assets,
                 "intent": result.get("intent", "needs_rag"),
             }
             if idem_acquired:

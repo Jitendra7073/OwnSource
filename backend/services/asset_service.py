@@ -13,13 +13,16 @@ from services.storage import sign_asset_url
 logger = logging.getLogger(__name__)
 
 _VISUAL_INTENT_RE = re.compile(
-    r"\b("
+    r"(?:"
+    r"\b(?:"
     r"image|images|img|logo|logos|icon|icons|diagram|diagrams|chart|charts|"
     r"graph|graphs|plot|plots|figure|figures|fig\.?\s*\d+|screenshot|screenshots|"
     r"photo|photos|picture|pictures|pic|pics|visual|visuals|illustration|illustrations|"
-    r"flowchart|architecture|schematic|blueprint|signature|stamp|scan|scans|infographic|"
-    r"drawing|mockup|wireframe|banner|cover|thumbnail|slide"
-    r")\b",
+    r"flowchart|schematic|blueprint|infographic|drawing|mockup|wireframe|thumbnail|"
+    r"chitra|tasveer|naksha"
+    r")\b"
+    r"|चित्र|तस्वीर|आकृति|डायग्राम|ग्राफ|ग्राफ़"
+    r")",
     re.IGNORECASE,
 )
 
@@ -31,7 +34,11 @@ _EXHAUSTIVE_VISUAL_RE = re.compile(
     re.IGNORECASE,
 )
 
-_PAGE_REF_RE = re.compile(r"\bpage\s*(\d{1,4})\b", re.IGNORECASE)
+_PAGE_REF_RE = re.compile(r"(?:\b(?:page|pg\.?|p\.)\s*(\d{1,4})\b|पृष्ठ\s*(\d{1,4}))", re.IGNORECASE)
+_FIG_REF_RE = re.compile(
+    r"(?:\b(?:fig(?:ure)?\.?|diagram|chart|image|chitra)\s*(\d{1,3})\b|चित्र(?:\s*संख्या)?\s*(\d{1,3}))",
+    re.IGNORECASE,
+)
 MAX_RETURNED_ASSETS = 12
 
 
@@ -45,7 +52,8 @@ def is_exhaustive_visual_query(query: str) -> bool:
 
 def extract_requested_pages(query: str) -> list[int]:
     pages: list[int] = []
-    for raw in _PAGE_REF_RE.findall(query or ""):
+    for match in _PAGE_REF_RE.findall(query or ""):
+        raw = match[0] or match[1] if isinstance(match, tuple) else match
         try:
             p = int(raw)
         except ValueError:
@@ -53,6 +61,31 @@ def extract_requested_pages(query: str) -> list[int]:
         if 1 <= p <= 500 and p not in pages:
             pages.append(p)
     return pages[:10]
+
+
+def extract_requested_figures(query: str) -> list[int]:
+    figs: list[int] = []
+    for match in _FIG_REF_RE.findall(query or ""):
+        raw = match[0] or match[1] if isinstance(match, tuple) else match
+        try:
+            num = int(raw)
+        except ValueError:
+            continue
+        if 1 <= num <= 200 and num not in figs:
+            figs.append(num)
+    return figs[:10]
+
+
+def _asset_matches_figure(row: dict, fig_nums: list[int]) -> bool:
+    if not fig_nums:
+        return False
+    haystack = " ".join(
+        str(row.get(k) or "") for k in ("title", "description", "visible_text")
+    )
+    for num in fig_nums:
+        if re.search(rf"\b(?:fig(?:ure)?\.?|diagram|chart)\s*{num}\b", haystack, re.IGNORECASE):
+            return True
+    return False
 
 
 def _extract_pages(row: dict) -> list[int]:
@@ -127,12 +160,21 @@ def collect_and_sign_assets(
     *,
     public_only: bool = False,
     limit: int = MAX_RETURNED_ASSETS,
+    raw_query: str = "",
 ) -> list[dict]:
-    """Collect matching visual assets from chunks + fallback lookups and return freshly signed items."""
+    """Attach matching visual assets ONLY when the query asks for visuals, honoring explicit figure/page refs."""
     if not document_ids:
         return []
 
+    combined_query = f"{query or ''}\n{raw_query or ''}".strip()
+    exhaustive = is_exhaustive_visual_query(combined_query)
+    visual = exhaustive or is_visual_query(combined_query)
+    if not visual:
+        return []
+
     max_items = max(1, min(MAX_RETURNED_ASSETS, int(limit)))
+    req_pages = extract_requested_pages(combined_query)
+    req_figs = extract_requested_figures(combined_query)
     ordered_rows: list[dict] = []
     seen_ids: set[str] = set()
 
@@ -146,7 +188,52 @@ def collect_and_sign_assets(
             if len(ordered_rows) >= max_items:
                 return
 
-    # 1) Direct asset references attached to retrieved chunks.
+    # 1) Exhaustive visual query ("show all images/diagrams/logos...").
+    if exhaustive and hasattr(repository, "list_assets_for_documents"):
+        _append_rows(
+            repository.list_assets_for_documents(
+                owner_id, document_ids, public_only=public_only, limit=max_items
+            )
+        )
+        return [sign_asset_row(owner_id, r) for r in ordered_rows[:max_items]]
+
+    # 2) Explicit figure reference ("Figure 2", "Fig. 3", "चित्र संख्या 3"):
+    #    prefer exact figure caption/title match (or caption chunks pointing to that figure's page).
+    if req_figs:
+        if hasattr(repository, "list_assets_for_documents"):
+            all_rows = repository.list_assets_for_documents(
+                owner_id, document_ids, public_only=public_only, limit=100
+            )
+            exact_fig_rows = [r for r in all_rows if _asset_matches_figure(r, req_figs)]
+            _append_rows(exact_fig_rows)
+            # Also match via retrieved caption chunks mentioning "Fig. N" / "Figure N" on a known page.
+            if not ordered_rows and sources and hasattr(repository, "get_assets_for_pages"):
+                fig_pages: list[tuple[UUID, int]] = []
+                for src in sources:
+                    text = str(src.get("content") or "")
+                    meta = src.get("metadata") or {}
+                    if src.get("document_id") is None or not isinstance(meta, dict) or meta.get("page") is None:
+                        continue
+                    if any(re.search(rf"\b(?:fig(?:ure)?\.?|diagram|chart)\s*{n}\b", text, re.IGNORECASE) for n in req_figs):
+                        try:
+                            pair = (UUID(str(src["document_id"])), int(meta["page"]))
+                            if pair not in fig_pages:
+                                fig_pages.append(pair)
+                        except (ValueError, TypeError):
+                            pass
+                if fig_pages:
+                    _append_rows(
+                        repository.get_assets_for_pages(
+                            owner_id, fig_pages[:10], public_only=public_only, limit=max_items
+                        )
+                    )
+            # Fallback to 1-indexed figure ordering ONLY when an exact page/title match wasn't found.
+            if not ordered_rows:
+                idx_rows = [r for r in all_rows if (int(r.get("asset_index") or 0) + 1) in req_figs]
+                _append_rows(idx_rows)
+        return [sign_asset_row(owner_id, r) for r in ordered_rows[:max_items]]
+
+    # 3) Direct asset references attached to retrieved chunks.
     chunk_asset_ids: list[UUID] = []
     chunk_doc_pages: set[tuple[UUID, int]] = set()
     for src in sources or []:
@@ -170,38 +257,30 @@ def collect_and_sign_assets(
     if chunk_asset_ids and hasattr(repository, "get_assets_by_ids"):
         _append_rows(repository.get_assets_by_ids(owner_id, chunk_asset_ids, public_only=public_only))
 
-    # 2) Fallback: explicit exhaustive visual query ("show all images/diagrams/logos...").
-    if len(ordered_rows) < max_items and is_exhaustive_visual_query(query):
-        if hasattr(repository, "list_assets_for_documents"):
-            _append_rows(
-                repository.list_assets_for_documents(
-                    owner_id, document_ids, public_only=public_only, limit=max_items
-                )
+    # 4) Explicit page reference ("page 3", "p. 3").
+    if len(ordered_rows) < max_items and req_pages and hasattr(repository, "get_assets_for_pages"):
+        page_pairs = [(d_id, p) for p in req_pages for d_id in document_ids]
+        _append_rows(
+            repository.get_assets_for_pages(
+                owner_id, page_pairs[:20], public_only=public_only, limit=max_items
             )
+        )
 
-    # 3) Fallback: visual-intent query matching explicit page references or retrieved chunk pages.
-    if len(ordered_rows) < max_items and is_visual_query(query):
-        req_pages = extract_requested_pages(query)
-        target_pairs = list(chunk_doc_pages)
-        for p in req_pages:
-            for d_id in document_ids:
-                pair = (d_id, p)
-                if pair not in target_pairs:
-                    target_pairs.append(pair)
-        if target_pairs and hasattr(repository, "get_assets_for_pages"):
-            _append_rows(
-                repository.get_assets_for_pages(
-                    owner_id, target_pairs[:20], public_only=public_only, limit=max_items
-                )
+    # 5) Page match from retrieved chunks (only when no explicit page/figure constraint failed).
+    if not ordered_rows and not req_pages and chunk_doc_pages and hasattr(repository, "get_assets_for_pages"):
+        _append_rows(
+            repository.get_assets_for_pages(
+                owner_id, list(chunk_doc_pages)[:20], public_only=public_only, limit=max_items
             )
-        # Last fallback: if user clearly asked for an image/visual and nothing matched yet,
-        # surface up to `max_items` assets from the selected documents (only when <= max_items total or no direct hit).
-        if not ordered_rows and hasattr(repository, "list_assets_for_documents"):
-            _append_rows(
-                repository.list_assets_for_documents(
-                    owner_id, document_ids, public_only=public_only, limit=min(6, max_items)
-                )
+        )
+
+    # 6) Generic visual fallback (e.g. "show me the logo") when no explicit page/figure was given.
+    if not ordered_rows and not req_pages and hasattr(repository, "list_assets_for_documents"):
+        _append_rows(
+            repository.list_assets_for_documents(
+                owner_id, document_ids, public_only=public_only, limit=min(6, max_items)
             )
+        )
 
     return [sign_asset_row(owner_id, r) for r in ordered_rows[:max_items]]
 

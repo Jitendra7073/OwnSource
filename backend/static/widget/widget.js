@@ -162,6 +162,35 @@
     ],
     chevronDown: [["polyline", { points: "6 9 12 15 18 9" }]],
     chevronRight: [["polyline", { points: "9 18 15 12 9 6" }]],
+    copy: [
+      ["rect", { x: "9", y: "9", width: "13", height: "13", rx: "2", ry: "2" }],
+      ["path", { d: "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" }],
+    ],
+    checkCheck: [
+      ["path", { d: "M18 6 7 17l-5-5" }],
+      ["path", { d: "m22 10-7.5 7.5L13 16" }],
+    ],
+    pencil: [
+      ["path", { d: "M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" }],
+      ["path", { d: "m15 5 4 4" }],
+    ],
+    thumbsUp: [
+      ["path", { d: "M7 10v12" }],
+      ["path", { d: "M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z" }],
+    ],
+    thumbsDown: [
+      ["path", { d: "M17 14V2" }],
+      ["path", { d: "M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22a3.13 3.13 0 0 1-3-3.88Z" }],
+    ],
+    ellipsis: [
+      ["circle", { cx: "12", cy: "12", r: "1" }],
+      ["circle", { cx: "19", cy: "12", r: "1" }],
+      ["circle", { cx: "5", cy: "12", r: "1" }],
+    ],
+    bookOpen: [
+      ["path", { d: "M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z" }],
+      ["path", { d: "M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z" }],
+    ],
   };
 
   // ---------------------------------------------------------------------------
@@ -311,15 +340,23 @@
     errorBanner: "",
     lastFailedPrompt: "",
     citationsOpen: Object.create(null),
+    feedback: Object.create(null),
+    copiedId: "",
+    menuOpenId: "",
+    editingId: "",
+    editingText: "",
     autoOpened: false,
   };
+  var copiedTimer = null;
 
   if (isPreview) {
+    var previewNow = new Date().toISOString();
     state.messages = [
       {
         id: "preview-u1",
         role: "user",
         content: "What topics can you help me with?",
+        created_at: previewNow,
         sources: [],
       },
       {
@@ -327,6 +364,8 @@
         role: "assistant",
         content:
           "I answer questions directly from your **connected knowledge base** with inline source citations.\n\n- Instant grounded answers\n- Multi-turn follow-up understanding\n- Safe Markdown & code formatting",
+        created_at: previewNow,
+        mode: "answers",
         sources: [
           { source: "Getting Started Guide.pdf", ordinal: 2, page: "3", snippet: "Connect your documents and publish your widget to embed instant answers on any website." },
         ],
@@ -444,47 +483,351 @@
     }
   }
 
+  function formatDayDivider(rawTs) {
+    if (!rawTs) return { key: "", label: "" };
+    var d = new Date(rawTs);
+    if (isNaN(d.getTime())) {
+      d = new Date(String(rawTs).replace(" ", "T").replace(" UTC", "Z"));
+    }
+    if (isNaN(d.getTime())) return { key: "", label: "" };
+
+    var now = new Date();
+    var startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    var startMsg = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    var diffDays = Math.round((startMsg - startToday) / 86400000);
+    var dayLabel;
+    if (diffDays === 0) dayLabel = "Today";
+    else if (diffDays === -1) dayLabel = "Yesterday";
+    else if (diffDays === 1) dayLabel = "Tomorrow";
+    else if (d.getFullYear() === now.getFullYear()) {
+      dayLabel = d.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
+    } else {
+      dayLabel = d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+    }
+    var h = d.getHours();
+    var m = d.getMinutes();
+    var ampm = h < 12 ? "AM" : "PM";
+    var h12 = h % 12 || 12;
+    var timeLabel = h12 + ":" + (m < 10 ? "0" + m : m) + " " + ampm;
+    var key = d.getFullYear() + "-" + (d.getMonth() + 1) + "-" + d.getDate();
+    return { key: key, label: dayLabel + " " + timeLabel };
+  }
+
+  function copyWithFeedback(msgId, text) {
+    var repaint = function () {
+      if (msgId === "__conv__") render();
+      else renderMessages();
+    };
+    var done = function () {
+      state.copiedId = msgId;
+      if (copiedTimer) clearTimeout(copiedTimer);
+      repaint();
+      copiedTimer = setTimeout(function () {
+        if (state.copiedId === msgId) {
+          state.copiedId = "";
+          repaint();
+        }
+      }, 1800);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(String(text || "")).then(done).catch(done);
+    } else {
+      try {
+        var ta = document.createElement("textarea");
+        ta.value = String(text || "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+      } catch (_) {}
+      done();
+    }
+  }
+
+  document.addEventListener("click", function (ev) {
+    if (!state.menuOpenId) return;
+    if (ev.target && ev.target.closest && ev.target.closest(".wgt-more-wrap")) return;
+    state.menuOpenId = "";
+    renderMessages();
+  });
+
+  document.addEventListener("keydown", function (ev) {
+    if (ev.key === "Escape" && state.menuOpenId) {
+      state.menuOpenId = "";
+      renderMessages();
+    }
+  });
+
+  function renderAssets(msg) {
+    var a = cfgAppearance();
+    if (a.show_images === false || !Array.isArray(msg.assets) || !msg.assets.length) return null;
+    var wrap = document.createElement("div");
+    wrap.className = "wgt-assets";
+    var rendered = 0;
+    for (var idx = 0; idx < msg.assets.length; idx++) {
+      var asset = msg.assets[idx];
+      if (!asset || typeof asset !== "object" || asset.unavailable) continue;
+      var imgUrl = safeUrl(asset.url || asset.image_url || "");
+      if (!imgUrl) continue;
+      var card = document.createElement("a");
+      card.className = "wgt-asset-card";
+      card.href = imgUrl;
+      card.target = "_blank";
+      card.rel = "noopener noreferrer";
+      var img = document.createElement("img");
+      img.className = "wgt-asset-img";
+      img.src = imgUrl;
+      img.alt = String(asset.title || "Document visual");
+      img.loading = "lazy";
+      card.appendChild(img);
+      var capText = String(asset.title || "Document visual");
+      var pg = asset.page || asset.page_number;
+      if (pg) capText += " (p. " + pg + ")";
+      var cap = document.createElement("div");
+      cap.className = "wgt-asset-caption";
+      cap.textContent = capText;
+      card.appendChild(cap);
+      wrap.appendChild(card);
+      rendered++;
+    }
+    return rendered ? wrap : null;
+  }
+
+  function formatConversationTxt() {
+    var lines = [];
+    var a = cfgAppearance();
+    var beh = cfgBehavior();
+    if (beh.show_welcome_message !== false && a.welcome_message) {
+      lines.push("Assistant:\n" + String(a.welcome_message).trim());
+    }
+    for (var i = 0; i < state.messages.length; i++) {
+      var m = state.messages[i];
+      if (!m || m.pending || m.error) continue;
+      var body = String(m.content || "").trim();
+      if (!body) continue;
+      var label = m.role === "user" ? "User:" : "Assistant:";
+      lines.push(label + "\n" + body);
+    }
+    return lines.join("\n\n");
+  }
+
+  function copyConversationTxt() {
+    var txt = formatConversationTxt();
+    if (!txt) return;
+    copyWithFeedback("__conv__", txt);
+  }
+
   function renderCitations(msg) {
     var a = cfgAppearance();
     if (a.show_citations === false || !msg.sources || !msg.sources.length) return null;
+    if (!state.citationsOpen[msg.id]) return null;
     var wrap = document.createElement("div");
     wrap.className = "wgt-citations";
-    var isOpen = Boolean(state.citationsOpen[msg.id]);
+    var list = document.createElement("div");
+    list.className = "wgt-cite-list";
+    for (var i = 0; i < msg.sources.length; i++) {
+      var src = msg.sources[i];
+      var item = document.createElement("div");
+      item.className = "wgt-cite-item";
+      var name = document.createElement("div");
+      name.className = "wgt-cite-name";
+      name.textContent = (src.source || "Document") + (src.page ? " · p. " + src.page : "");
+      item.appendChild(name);
+      if (src.snippet) {
+        var snip = document.createElement("div");
+        snip.className = "wgt-cite-snippet";
+        snip.textContent = src.snippet;
+        item.appendChild(snip);
+      }
+      list.appendChild(item);
+    }
+    wrap.appendChild(list);
+    return wrap;
+  }
 
-    var toggle = document.createElement("button");
-    toggle.type = "button";
-    toggle.className = "wgt-cite-toggle";
-    toggle.setAttribute("aria-expanded", isOpen ? "true" : "false");
-    toggle.appendChild(createSvg(isOpen ? ICONS.chevronDown : ICONS.chevronRight, 13));
-    toggle.appendChild(document.createTextNode(msg.sources.length + (msg.sources.length === 1 ? " source" : " sources")));
-    toggle.addEventListener("click", function () {
-      state.citationsOpen[msg.id] = !state.citationsOpen[msg.id];
+  function renderDayDivider(label) {
+    var div = document.createElement("div");
+    div.className = "wgt-day-divider";
+    var leftLine = document.createElement("span");
+    leftLine.className = "wgt-day-line wgt-day-line-left";
+    var txt = document.createElement("span");
+    txt.className = "wgt-day-label";
+    txt.textContent = label;
+    var rightLine = document.createElement("span");
+    rightLine.className = "wgt-day-line wgt-day-line-right";
+    div.appendChild(leftLine);
+    div.appendChild(txt);
+    div.appendChild(rightLine);
+    return div;
+  }
+
+  function renderUserActions(msg) {
+    var bar = document.createElement("div");
+    bar.className = "wgt-actions wgt-actions-user";
+    var isCopied = state.copiedId === msg.id;
+
+    var copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "wgt-act-btn" + (isCopied ? " is-copied" : "");
+    copyBtn.title = isCopied ? "Copied" : "Copy question";
+    copyBtn.setAttribute("aria-label", copyBtn.title);
+    copyBtn.appendChild(createSvg(isCopied ? ICONS.checkCheck : ICONS.copy, 13));
+    copyBtn.addEventListener("click", function () { copyWithFeedback(msg.id, msg.content); });
+    bar.appendChild(copyBtn);
+
+    var editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "wgt-act-btn";
+    editBtn.title = "Edit & re-run";
+    editBtn.setAttribute("aria-label", "Edit & re-run");
+    editBtn.appendChild(createSvg(ICONS.pencil, 13));
+    editBtn.addEventListener("click", function () {
+      state.editingId = msg.id;
+      state.editingText = msg.content || "";
       renderMessages();
     });
-    wrap.appendChild(toggle);
+    bar.appendChild(editBtn);
+
+    return bar;
+  }
+
+  function renderAssistantActions(msg, msgIdx, formattedTime) {
+    var bar = document.createElement("div");
+    bar.className = "wgt-actions wgt-actions-assistant";
+    var isCopied = state.copiedId === msg.id;
+    var fb = state.feedback[msg.id] || "";
+
+    var copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "wgt-act-btn" + (isCopied ? " is-copied" : "");
+    copyBtn.title = isCopied ? "Copied" : "Copy answer";
+    copyBtn.setAttribute("aria-label", copyBtn.title);
+    copyBtn.appendChild(createSvg(isCopied ? ICONS.checkCheck : ICONS.copy, 13));
+    copyBtn.addEventListener("click", function () { copyWithFeedback(msg.id, msg.content); });
+    bar.appendChild(copyBtn);
+
+    var upBtn = document.createElement("button");
+    upBtn.type = "button";
+    upBtn.className = "wgt-act-btn" + (fb === "up" ? " is-up" : "");
+    upBtn.title = "Helpful";
+    upBtn.setAttribute("aria-label", "Helpful");
+    upBtn.appendChild(createSvg(ICONS.thumbsUp, 13));
+    upBtn.addEventListener("click", function () {
+      state.feedback[msg.id] = state.feedback[msg.id] === "up" ? "" : "up";
+      renderMessages();
+    });
+    bar.appendChild(upBtn);
+
+    var downBtn = document.createElement("button");
+    downBtn.type = "button";
+    downBtn.className = "wgt-act-btn" + (fb === "down" ? " is-down" : "");
+    downBtn.title = "Needs improvement";
+    downBtn.setAttribute("aria-label", "Needs improvement");
+    downBtn.appendChild(createSvg(ICONS.thumbsDown, 13));
+    downBtn.addEventListener("click", function () {
+      state.feedback[msg.id] = state.feedback[msg.id] === "down" ? "" : "down";
+      renderMessages();
+    });
+    bar.appendChild(downBtn);
+
+    var moreWrap = document.createElement("div");
+    moreWrap.className = "wgt-more-wrap";
+    var isOpen = state.menuOpenId === msg.id;
+
+    var moreBtn = document.createElement("button");
+    moreBtn.type = "button";
+    moreBtn.className = "wgt-act-btn" + (isOpen ? " is-active" : "");
+    moreBtn.title = "More actions";
+    moreBtn.setAttribute("aria-label", "More actions");
+    moreBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+    moreBtn.appendChild(createSvg(ICONS.ellipsis, 14));
+    moreBtn.addEventListener("click", function (ev) {
+      ev.stopPropagation();
+      state.menuOpenId = isOpen ? "" : msg.id;
+      renderMessages();
+    });
+    moreWrap.appendChild(moreBtn);
 
     if (isOpen) {
-      var list = document.createElement("div");
-      list.className = "wgt-cite-list";
-      for (var i = 0; i < msg.sources.length; i++) {
-        var src = msg.sources[i];
-        var item = document.createElement("div");
-        item.className = "wgt-cite-item";
-        var name = document.createElement("div");
-        name.className = "wgt-cite-name";
-        name.textContent = (src.source || "Document") + (src.page ? " · p. " + src.page : "");
-        item.appendChild(name);
-        if (src.snippet) {
-          var snip = document.createElement("div");
-          snip.className = "wgt-cite-snippet";
-          snip.textContent = src.snippet;
-          item.appendChild(snip);
-        }
-        list.appendChild(item);
+      var menu = document.createElement("div");
+      menu.className = "wgt-more-menu";
+      menu.setAttribute("role", "menu");
+
+      var meta = document.createElement("div");
+      meta.className = "wgt-menu-meta";
+
+      var modeRow = document.createElement("div");
+      modeRow.className = "wgt-menu-row";
+      var modeLbl = document.createElement("span");
+      modeLbl.className = "wgt-menu-key";
+      modeLbl.textContent = "Mode";
+      var modeBadge = document.createElement("span");
+      modeBadge.className = "wgt-menu-badge";
+      modeBadge.textContent = msg.mode === "retrieve" ? "Source Search" : "Smart Answer";
+      modeRow.appendChild(modeLbl);
+      modeRow.appendChild(modeBadge);
+      meta.appendChild(modeRow);
+
+      if (formattedTime) {
+        var timeRow = document.createElement("div");
+        timeRow.className = "wgt-menu-row";
+        var timeLbl = document.createElement("span");
+        timeLbl.className = "wgt-menu-key";
+        timeLbl.textContent = "Time";
+        var timeVal = document.createElement("span");
+        timeVal.className = "wgt-menu-val";
+        timeVal.textContent = formattedTime;
+        timeRow.appendChild(timeLbl);
+        timeRow.appendChild(timeVal);
+        meta.appendChild(timeRow);
       }
-      wrap.appendChild(list);
+      menu.appendChild(meta);
+
+      var sep = document.createElement("div");
+      sep.className = "wgt-menu-sep";
+      menu.appendChild(sep);
+
+      var retryItem = document.createElement("button");
+      retryItem.type = "button";
+      retryItem.className = "wgt-menu-item";
+      retryItem.disabled = state.sending;
+      retryItem.appendChild(createSvg(ICONS.refresh, 13));
+      retryItem.appendChild(document.createTextNode("Retry"));
+      retryItem.addEventListener("click", function () {
+        state.menuOpenId = "";
+        var q = "";
+        for (var j = msgIdx - 1; j >= 0; j--) {
+          if (state.messages[j].role === "user") { q = state.messages[j].content; break; }
+        }
+        if (!q || isPreview) { renderMessages(); return; }
+        state.messages = state.messages.slice(0, msgIdx);
+        submitMessage(q);
+      });
+      menu.appendChild(retryItem);
+
+      var a = cfgAppearance();
+      if (a.show_citations !== false && msg.sources && msg.sources.length) {
+        var citeItem = document.createElement("button");
+        citeItem.type = "button";
+        citeItem.className = "wgt-menu-item";
+        var cOpen = Boolean(state.citationsOpen[msg.id]);
+        var n = msg.sources.length;
+        citeItem.appendChild(createSvg(ICONS.bookOpen, 13));
+        citeItem.appendChild(document.createTextNode(cOpen ? "Hide " + n + (n === 1 ? " source" : " sources") : n + (n === 1 ? " source" : " sources")));
+        citeItem.addEventListener("click", function () {
+          state.menuOpenId = "";
+          state.citationsOpen[msg.id] = !cOpen;
+          renderMessages();
+        });
+        menu.appendChild(citeItem);
+      }
+      moreWrap.appendChild(menu);
     }
-    return wrap;
+
+    bar.appendChild(moreWrap);
+    return bar;
   }
 
   function renderMessages() {
@@ -513,11 +856,66 @@
     }
 
     var hasUserMessage = state.messages.some(function (m) { return m.role === "user"; });
+    var lastDayKey = "";
 
     for (var i = 0; i < state.messages.length; i++) {
       var msg = state.messages[i];
+      var divInfo = formatDayDivider(msg.created_at);
+      if (divInfo.key && divInfo.key !== lastDayKey) {
+        messagesEl.appendChild(renderDayDivider(divInfo.label));
+        lastDayKey = divInfo.key;
+      }
+
       var row = document.createElement("div");
       row.className = "wgt-msg " + (msg.role === "user" ? "wgt-msg-user" : "wgt-msg-assistant") + (msg.error ? " wgt-msg-error" : "");
+
+      if (msg.role === "user" && state.editingId === msg.id) {
+        var edBox = document.createElement("div");
+        edBox.className = "wgt-edit-box";
+        var edTa = document.createElement("textarea");
+        edTa.className = "wgt-edit-ta";
+        edTa.rows = 3;
+        edTa.value = state.editingText;
+        edTa.addEventListener("input", function (ev) { state.editingText = ev.target.value; });
+        var edBtns = document.createElement("div");
+        edBtns.className = "wgt-edit-btns";
+        var cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "wgt-retry-btn";
+        cancelBtn.textContent = "Cancel";
+        cancelBtn.addEventListener("click", function () {
+          state.editingId = "";
+          state.editingText = "";
+          renderMessages();
+        });
+        var saveBtn = document.createElement("button");
+        saveBtn.type = "button";
+        saveBtn.className = "wgt-edit-save-btn";
+        saveBtn.textContent = "Save & re-run";
+        (function (idx, mid) {
+          saveBtn.addEventListener("click", function () {
+            var nextText = String(state.editingText || "").trim();
+            if (!nextText) return;
+            state.editingId = "";
+            state.editingText = "";
+            if (isPreview) {
+              state.messages[idx].content = nextText;
+              renderMessages();
+              return;
+            }
+            state.messages = state.messages.slice(0, idx);
+            submitMessage(nextText);
+          });
+        })(i, msg.id);
+        edBtns.appendChild(cancelBtn);
+        edBtns.appendChild(saveBtn);
+        edBox.appendChild(edTa);
+        edBox.appendChild(edBtns);
+        row.appendChild(edBox);
+        messagesEl.appendChild(row);
+        continue;
+      }
+
       var bubble = document.createElement("div");
       bubble.className = "wgt-bubble";
 
@@ -539,8 +937,19 @@
 
       row.appendChild(bubble);
 
+      var assetsEl = renderAssets(msg);
+      if (assetsEl) row.appendChild(assetsEl);
+
       var cites = renderCitations(msg);
       if (cites) row.appendChild(cites);
+
+      if (a.show_message_actions !== false && !msg.pending && !msg.error) {
+        if (msg.role === "user") {
+          row.appendChild(renderUserActions(msg));
+        } else if (msg.content) {
+          row.appendChild(renderAssistantActions(msg, i, divInfo.label));
+        }
+      }
 
       if (msg.error && state.lastFailedPrompt && i === state.messages.length - 1 && !isPreview) {
         var retry = document.createElement("button");
@@ -574,11 +983,14 @@
           btn.textContent = label;
           btn.addEventListener("click", function () {
             if (isPreview) {
-              state.messages.push({ id: "pu-" + Date.now(), role: "user", content: label, sources: [] });
+              var pNow = new Date().toISOString();
+              state.messages.push({ id: "pu-" + Date.now(), role: "user", content: label, created_at: pNow, sources: [] });
               state.messages.push({
                 id: "pa-" + Date.now(),
                 role: "assistant",
                 content: "This is a **live preview**. Publish your widget to answer using your real RAG knowledge base.",
+                created_at: pNow,
+                mode: "answers",
                 sources: [],
               });
               renderMessages();
@@ -661,6 +1073,16 @@
 
     var actions = document.createElement("div");
     actions.className = "wgt-header-actions";
+
+    var copyConvBtn = document.createElement("button");
+    copyConvBtn.type = "button";
+    copyConvBtn.className = "wgt-icon-btn";
+    var convCopied = state.copiedId === "__conv__";
+    copyConvBtn.title = convCopied ? "Conversation copied" : "Copy conversation (.txt)";
+    copyConvBtn.setAttribute("aria-label", copyConvBtn.title);
+    copyConvBtn.appendChild(createSvg(convCopied ? ICONS.checkCheck : ICONS.copy, 15));
+    copyConvBtn.addEventListener("click", copyConversationTxt);
+    actions.appendChild(copyConvBtn);
 
     if (!isPreview) {
       var resetBtn = document.createElement("button");
@@ -882,11 +1304,14 @@
 
   function submitMessage(text) {
     if (isPreview) {
-      state.messages.push({ id: "pu-" + Date.now(), role: "user", content: text, sources: [] });
+      var pvNow = new Date().toISOString();
+      state.messages.push({ id: "pu-" + Date.now(), role: "user", content: text, created_at: pvNow, sources: [] });
       state.messages.push({
         id: "pa-" + Date.now(),
         role: "assistant",
         content: "Live preview reply: once published, questions are answered directly from your linked documents.",
+        created_at: pvNow,
+        mode: "answers",
         sources: [],
       });
       renderMessages();
@@ -899,8 +1324,9 @@
     stickToBottom = true;
     if (sendBtnEl) sendBtnEl.disabled = true;
 
-    state.messages.push({ id: "u-" + Date.now(), role: "user", content: text, sources: [] });
-    var botMsg = { id: "a-" + Date.now(), role: "assistant", content: "", sources: [], pending: true };
+    var nowIso = new Date().toISOString();
+    state.messages.push({ id: "u-" + Date.now(), role: "user", content: text, created_at: nowIso, sources: [] });
+    var botMsg = { id: "a-" + Date.now(), role: "assistant", content: "", created_at: nowIso, mode: "answers", sources: [], pending: true };
     state.messages.push(botMsg);
     renderMessages();
 
@@ -942,6 +1368,7 @@
           botMsg.id = data.id || botMsg.id;
           botMsg.content = data.answer || "";
           botMsg.sources = data.sources || [];
+          botMsg.assets = data.assets || [];
         });
       });
     }).catch(function (err) {
@@ -1009,6 +1436,7 @@
         botMsg.pending = true;
       } else if (eventName === "meta") {
         if (Array.isArray(payload.sources)) botMsg.sources = payload.sources;
+        if (Array.isArray(payload.assets)) botMsg.assets = payload.assets;
       } else if (eventName === "token") {
         botMsg.pending = false;
         botMsg.content += payload.text || "";
@@ -1018,6 +1446,7 @@
         if (payload.id) botMsg.id = payload.id;
         if (typeof payload.answer === "string") botMsg.content = payload.answer;
         if (Array.isArray(payload.sources)) botMsg.sources = payload.sources;
+        if (Array.isArray(payload.assets)) botMsg.assets = payload.assets;
       } else if (eventName === "error") {
         botMsg.pending = false;
         botMsg.error = payload.detail || "Response generation failed.";

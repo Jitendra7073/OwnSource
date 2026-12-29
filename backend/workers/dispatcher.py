@@ -52,6 +52,51 @@ def dispatch_once():
             connection.execute("UPDATE jobs SET dispatched_at=now() WHERE id=%s", (job["id"],))
 
 
+def dispatch_enrichment_once():
+    """Recover stale enrichment leases and deliver pending documents to the isolated `enrich` queue."""
+    with pool().connection() as connection:
+        stale_docs = connection.execute(
+            "SELECT id FROM documents "
+            "WHERE asset_enrichment_state='running' AND asset_enrichment_heartbeat_at < now()-interval '5 minutes' "
+            "ORDER BY asset_enrichment_heartbeat_at FOR UPDATE SKIP LOCKED"
+        ).fetchall()
+        for row in stale_docs:
+            acquired = connection.execute(
+                "SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0)) AS acquired",
+                (f"enrich:{row['id']}",),
+            ).fetchone()["acquired"]
+            if not acquired:
+                continue
+            connection.execute(
+                "UPDATE documents SET "
+                "asset_enrichment_state=CASE WHEN asset_enrichment_attempts>=3 THEN 'failed' ELSE 'pending' END, "
+                "asset_enrichment_error='Enrichment worker heartbeat expired', "
+                "asset_enrichment_available_at=now(), asset_enrichment_dispatched_at=NULL "
+                "WHERE id=%s AND asset_enrichment_state='running' AND asset_enrichment_heartbeat_at < now()-interval '5 minutes'",
+                (row["id"],),
+            )
+
+        due_docs = connection.execute(
+            "SELECT id FROM documents "
+            "WHERE asset_enrichment_state='pending' AND deleted_at IS NULL AND lifecycle_state='active' "
+            "AND asset_enrichment_available_at<=now() "
+            "AND (asset_enrichment_dispatched_at IS NULL OR asset_enrichment_dispatched_at<now()-interval '60 seconds') "
+            "ORDER BY created_at LIMIT 20 FOR UPDATE SKIP LOCKED"
+        ).fetchall()
+        for row in due_docs:
+            celery_app.send_task(
+                "rag.enrich_assets",
+                args=[str(row["id"])],
+                queue="enrich",
+                retry=False,
+                expires=120,
+            )
+            connection.execute(
+                "UPDATE documents SET asset_enrichment_dispatched_at=now() WHERE id=%s",
+                (row["id"],),
+            )
+
+
 def main():
     from workers.bulk_deletion_worker import has_active_bulk_work, run_bulk_worker_tick
     from workers.deletion_worker import process_due_deletion_jobs
@@ -63,6 +108,11 @@ def main():
             dispatch_once()
         except Exception:
             logger.exception("Dispatch failed; durable jobs will be retried")
+
+        try:
+            dispatch_enrichment_once()
+        except Exception:
+            logger.exception("Asset enrichment dispatch failed; pending documents will be retried")
 
         bulk_busy = False
         try:

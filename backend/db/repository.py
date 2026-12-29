@@ -271,7 +271,7 @@ def document_status(owner_id: UUID, document_id: UUID):
             "SELECT id,owner_id,tenant_id,name,source_type,source_ref,state,options,cloud_public_id,"
             "storage_mode,storage_parts,chunk_count,retrieval_enabled,classification,public_approved,"
             "lifecycle_state,content_version,policy_version,screening_status,quarantine_reason,"
-            "deleted_at,created_at "
+            "asset_enrichment_state,asset_enrichment_error,deleted_at,created_at "
             "FROM documents WHERE id=%s AND owner_id=%s",
             (document_id, owner_id),
         ).fetchone()
@@ -635,18 +635,28 @@ def search_chunks(
             tuple(dense_params),
         ).fetchall()
 
-        # 2. Fast Postgres GIN pre-filter for Okapi BM25 scoring (scales to large corpora).
-        lex_params: list = [clean_q, str(vector), document_ids, embedding_model, owner_id]
+        # 2. Fast Postgres GIN pre-filter combining English stemming, multilingual 'simple',
+        #    and index-accelerated pg_trgm word-similarity typo matching (scales to large corpora).
+        lex_params: list = [
+            clean_q,
+            clean_q,
+            str(vector),
+            document_ids,
+            embedding_model,
+            owner_id,
+        ]
         if not public_only:
             lex_params.append(list(_LAUNCH_CLASSIFICATIONS))
-        lex_params.append(bm25_pool_limit)
+        lex_params.extend([clean_q, clean_q, clean_q, clean_q, bm25_pool_limit])
         lexical_candidates = connection.execute(
             "WITH query_or AS ("
-            "  SELECT string_agg(quote_literal(lex), ' | ')::tsquery AS q "
-            "  FROM ("
-            "    SELECT lex FROM unnest(tsvector_to_array(to_tsvector('english', %s))) WITH ORDINALITY AS t(lex, ord) "
-            "    ORDER BY ord LIMIT 24"
-            "  ) capped"
+            "  SELECT "
+            "    (SELECT string_agg(quote_literal(lex), ' | ')::tsquery "
+            "     FROM (SELECT lex FROM unnest(tsvector_to_array(to_tsvector('english', %s))) "
+            "           WITH ORDINALITY AS t(lex, ord) ORDER BY ord LIMIT 24) en) AS q_en, "
+            "    (SELECT string_agg(quote_literal(lex), ' | ')::tsquery "
+            "     FROM (SELECT lex FROM unnest(tsvector_to_array(to_tsvector('simple', %s))) "
+            "           WITH ORDINALITY AS t(lex, ord) ORDER BY ord LIMIT 24) sm) AS q_sm"
             ") "
             "SELECT c.document_id, c.ordinal, c.content, c.metadata, "
             "       (c.embedding <=> %s::vector) AS distance, "
@@ -657,7 +667,16 @@ def search_chunks(
             "WHERE c.document_id=ANY(%s) AND c.embedding_model=%s "
             "  AND d.owner_id=%s AND d.state='ready' AND d.deleted_at IS NULL "
             f"  AND d.lifecycle_state='active' AND d.retrieval_enabled=true {class_filter}"
-            "  AND query_or.q IS NOT NULL AND c.search_tsv @@ query_or.q "
+            "  AND ("
+            "    (query_or.q_en IS NOT NULL AND c.search_tsv @@ query_or.q_en) "
+            "    OR (query_or.q_sm IS NOT NULL AND c.search_tsv_simple @@ query_or.q_sm) "
+            "    OR (length(%s) BETWEEN 5 AND 80 AND %s <%% c.content)"
+            "  ) "
+            "ORDER BY ("
+            "  COALESCE(ts_rank_cd(c.search_tsv, query_or.q_en), 0.0) + "
+            "  COALESCE(ts_rank_cd(c.search_tsv_simple, query_or.q_sm), 0.0) + "
+            "  CASE WHEN length(%s) BETWEEN 5 AND 80 THEN COALESCE(word_similarity(%s, c.content), 0.0) ELSE 0.0 END"
+            ") DESC "
             "LIMIT %s",
             tuple(lex_params),
         ).fetchall()
@@ -674,12 +693,25 @@ def search_chunks(
         bm25_rows = rank_bm25_chunks(clean_q, list(bm25_pool_map.values()), limit=pool_k)
 
         # 3. Fuse Dense + Okapi BM25 rankings using textbook Reciprocal Rank Fusion (k=60).
-        return reciprocal_rank_fusion(
+        fused = reciprocal_rank_fusion(
             [dense_rows, bm25_rows],
             k=DEFAULT_RRF_K,
-            limit=k,
+            limit=max(k * 3, 15),
             list_names=("dense", "bm25"),
         )
+        # Keep bibliography/reference-list chunks below body content unless the user asks about them.
+        import re as _re
+        asks_refs = bool(_re.search(
+            r"\b(reference|references|bibliography|citation|citations|cite|cited|arxiv|works cited|doi|url|link|links)\b",
+            clean_q,
+            _re.IGNORECASE,
+        ))
+        if not asks_refs and len(fused) > k:
+            _bib_re = _re.compile(r"^\s*(references|bibliography|works cited|citations)\s*$", _re.IGNORECASE)
+            primary = [r for r in fused if not _bib_re.match(str((r.get("metadata") or {}).get("section") or ""))]
+            secondary = [r for r in fused if _bib_re.match(str((r.get("metadata") or {}).get("section") or ""))]
+            return (primary + secondary)[:k]
+        return fused[:k]
 
 
 def get_chunks_by_ranges(
@@ -1118,6 +1150,8 @@ def get_assets_for_pages(
     if not doc_page_pairs:
         return []
     doc_ids = list({pair[0] for pair in doc_page_pairs})
+    target_pages_int = sorted({int(p) for _, p in doc_page_pairs})
+    target_pages_str = [str(p) for p in target_pages_int]
     target_set = {(str(d), int(p)) for d, p in doc_page_pairs}
     public_clause = (
         "AND d.classification = 'L0_PUBLIC' AND d.public_approved = true "
@@ -1125,6 +1159,7 @@ def get_assets_for_pages(
         if public_only
         else ""
     )
+    sql_limit = max(1, min(100, int(limit) * 4))
     with pool().connection() as connection:
         rows = connection.execute(
             "SELECT a.id, a.document_id, d.name AS document_name, a.asset_index, a.asset_type, "
@@ -1136,9 +1171,13 @@ def get_assets_for_pages(
             "WHERE a.document_id = ANY(%s) AND a.owner_id = %s AND d.owner_id = %s "
             "AND d.deleted_at IS NULL AND d.lifecycle_state = 'active' AND d.retrieval_enabled = true "
             "AND a.storage_status = 'stored' AND a.is_retrievable = true "
+            "AND (a.page = ANY(%s) OR EXISTS ("
+            "  SELECT 1 FROM jsonb_array_elements(COALESCE(a.occurrences, '[]'::jsonb)) occ "
+            "  WHERE (occ->>'page') = ANY(%s)"
+            ")) "
             f"{public_clause}"
-            "ORDER BY COALESCE(a.page, 0) ASC, a.asset_index ASC",
-            (doc_ids, owner_id, owner_id),
+            "ORDER BY COALESCE(a.page, 0) ASC, a.asset_index ASC LIMIT %s",
+            (doc_ids, owner_id, owner_id, target_pages_int, target_pages_str, sql_limit),
         ).fetchall()
     matched = []
     for r in rows:

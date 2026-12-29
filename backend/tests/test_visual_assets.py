@@ -213,9 +213,35 @@ class AssetServiceAndStorageTests(unittest.TestCase):
     def test_visual_query_helpers(self):
         self.assertTrue(asset_service.is_visual_query("Give me the QubicleX Logo image"))
         self.assertTrue(asset_service.is_visual_query("show the architecture diagram on page 3"))
+        self.assertTrue(asset_service.is_visual_query("चित्र संख्या 3 दिखाइए"))
         self.assertFalse(asset_service.is_visual_query("What is the pricing tier?"))
+        self.assertFalse(asset_service.is_visual_query("Explain the system architecture of microservices"))
         self.assertTrue(asset_service.is_exhaustive_visual_query("Show all images in this PDF"))
-        self.assertEqual(asset_service.extract_requested_pages("check page 2 and Page 11"), [2, 11])
+        self.assertEqual(asset_service.extract_requested_pages("check page 2, p. 5 and Page 11"), [2, 5, 11])
+        self.assertEqual(asset_service.extract_requested_figures("In Figure 2 and चित्र संख्या 3"), [2, 3])
+
+    def test_collect_and_sign_skips_unsolicited_and_matches_exact_figure(self):
+        doc_id, owner_id = uuid4(), uuid4()
+        assets = [
+            {"id": uuid4(), "document_id": doc_id, "asset_index": 0, "title": "Overview tree", "description": "", "visible_text": "", "page": 2, "occurrences": [], "storage_backend": "local", "storage_key": "k1"},
+            {"id": uuid4(), "document_id": doc_id, "asset_index": 1, "title": "RAG workflow", "description": "", "visible_text": "", "page": 3, "occurrences": [], "storage_backend": "local", "storage_key": "k2"},
+        ]
+        with patch.object(asset_service.repository, "list_assets_for_documents", return_value=assets), patch.object(
+            asset_service, "sign_asset_url", return_value={"url": "https://example/img", "download_url": "https://example/img"}
+        ):
+            self.assertEqual(
+                asset_service.collect_and_sign_assets(
+                    owner_id,
+                    "What is the full form of RAG?",
+                    [{"document_id": doc_id, "ordinal": 10, "metadata": {"asset_id": str(assets[0]["id"]), "page": 2}}],
+                    [doc_id],
+                ),
+                [],
+            )
+            fig2 = asset_service.collect_and_sign_assets(owner_id, "In Figure 2, what color is used?", [], [doc_id])
+            self.assertEqual([a["page"] for a in fig2], [3])
+            missing_fig = asset_service.collect_and_sign_assets(owner_id, "Show Figure 99", [], [doc_id])
+            self.assertEqual(missing_fig, [])
 
     def test_storable_asset_refs_strip_expiring_urls(self):
         refs = asset_service.build_storable_asset_refs([

@@ -14,9 +14,10 @@ DEFAULT_BM25_B = 0.75
 # (common when scoring compact single documents with ~5–20 chunks).
 DEFAULT_BM25_EPSILON = 0.25
 
-_TOKEN_RE = re.compile(r"[a-z0-9]+")
+# Unicode-aware tokenization preserving Devanagari combining marks alongside Latin/digits.
+_TOKEN_RE = re.compile(r"[\w\u0900-\u097f]+", re.UNICODE)
 
-# Minimal English function/conversational stopword set so filler terms don't distort IDF.
+# Minimal English + Hinglish function/conversational stopword set so filler terms don't distort IDF.
 _STOPWORDS = frozenset({
     "a", "an", "and", "are", "as", "at", "be", "but", "by", "can", "could", "did",
     "do", "does", "for", "from", "get", "give", "had", "has", "have", "he", "her",
@@ -26,12 +27,43 @@ _STOPWORDS = frozenset({
     "them", "then", "there", "these", "they", "this", "those", "to", "us", "was",
     "we", "were", "what", "when", "where", "which", "who", "whom", "why", "will",
     "with", "would", "you", "your",
+    # Common Hinglish / romanized Hindi filler words
+    "agar", "aur", "batao", "chahiye", "hai", "hain", "hota", "hote", "hoti", "ka",
+    "kab", "kahan", "kaise", "kaun", "ke", "ki", "kitna", "kitne", "ko", "kya",
+    "kyun", "liye", "mein", "nahi", "nahin", "par", "se", "tha", "the", "thi",
+    "toh", "wala", "wale", "ye", "yeh", "woh",
 })
 
 
+def _light_normalize(tok: str) -> str:
+    """Lightweight suffix normalization so Porter-stemmed GIN hits match BM25 scoring."""
+    if not tok.isascii() or len(tok) <= 4 or tok.isdigit():
+        return tok
+    if tok.endswith("ies") and len(tok) > 5:
+        return tok[:-3] + "y"
+    if tok.endswith("ing") and len(tok) > 6:
+        return tok[:-3]
+    if tok.endswith("es") and len(tok) > 5 and tok[-3] in "sxzho":
+        return tok[:-2]
+    if tok.endswith("ed") and len(tok) > 5:
+        return tok[:-2]
+    if tok.endswith("s") and not tok.endswith("ss"):
+        return tok[:-1]
+    return tok
+
+
 def tokenize_bm25(text: str) -> list[str]:
-    """Lowercase alphanumeric tokenization with lightweight stopword removal."""
-    return [tok for tok in _TOKEN_RE.findall((text or "").lower()) if tok not in _STOPWORDS and len(tok) > 1]
+    """Unicode-aware lowercase tokenization with stopword removal and light normalization."""
+    tokens: list[str] = []
+    for raw in _TOKEN_RE.findall((text or "").lower()):
+        if raw in _STOPWORDS:
+            continue
+        if len(raw) <= 1 and not raw.isdigit():
+            continue
+        norm = _light_normalize(raw)
+        if norm and norm not in _STOPWORDS:
+            tokens.append(norm)
+    return tokens
 
 
 def _chunk_index_text(row: dict) -> str:

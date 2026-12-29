@@ -25,7 +25,7 @@ class YouTubeRequest(IngestionOptions):
 class RetrievalRequest(BaseModel):
     question: str = Field(min_length=1, max_length=4000)
     document_ids: list[UUID] = Field(min_length=1, max_length=50)
-    k: int = Field(default=4, ge=1, le=12)
+    k: int = Field(default=5, ge=1, le=12)
     thread_id: UUID | None = None
 
     @model_validator(mode="after")
@@ -165,6 +165,11 @@ class SourceChunk(BaseModel):
     content: str
     metadata: dict
     distance: float
+    bm25_score: float | None = None
+    rrf_score: float | None = None
+    dense_rank: int | None = None
+    bm25_rank: int | None = None
+    rerank_score: float | None = None
 
 
 class AssetItem(BaseModel):

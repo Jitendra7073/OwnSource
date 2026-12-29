@@ -167,8 +167,13 @@ def ingest(job_id):
 
 def run_ingestion(job, document):
     from langchain_core.documents import Document
-    from rag_pipeline.DataLoading import load_local_file
-    from rag_pipeline.Indexing import EMBEDDING_MODEL_NAME, chunk_documents, load_transcript_documents
+    from rag_pipeline.DataLoading import load_local_file, load_pdf_single_pass
+    from rag_pipeline.Indexing import (
+        EMBEDDING_MODEL_NAME,
+        chunk_documents,
+        load_transcript_documents,
+        split_document_for_embedding,
+    )
 
     job_id = job["id"]
     def report(stage, percent, **detail):
@@ -224,7 +229,7 @@ def run_ingestion(job, document):
                 type(exc).__name__,
             )
 
-    def load_tracked_file(path, start=10, end=32):
+    def load_tracked_file(path, start=10, end=32, *, page_offset: int = 0):
         last_report = 0.0
         def parsing_progress(message, fraction, **counts):
             nonlocal last_report
@@ -233,9 +238,35 @@ def run_ingestion(job, document):
                 return
             report("parsing", start + int((end - start) * fraction), message=message, **counts)
             last_report = now
+
+        # PDFs run single-pass Docling (text + tables + headings + visual crops) to avoid
+        # running two heavy CPU layout stacks back-to-back.
+        if Path(path).suffix.lower() == ".pdf":
+            remaining_assets = max(0, settings.max_assets_per_document - len(extracted_assets))
+            parsed_docs, found_assets = load_pdf_single_pass(
+                path,
+                extract_assets=(extract_assets_enabled and remaining_assets > 0),
+                min_dimension_px=settings.min_asset_dimension_px,
+                max_assets=remaining_assets,
+                max_asset_bytes=settings.max_asset_bytes,
+                page_offset=page_offset,
+                on_progress=parsing_progress,
+            )
+            for item in found_assets:
+                if item.sha256 in seen_asset_shas:
+                    continue
+                seen_asset_shas.add(item.sha256)
+                item.asset_index = len(extracted_assets)
+                extracted_assets.append(item)
+                if len(extracted_assets) >= settings.max_assets_per_document:
+                    break
+            return parsed_docs
+
         # Text parsing uses existing flow; skip duplicate SmolVLM description pass because
         # `services.asset_describer` handles all extracted visuals uniformly with fallbacks.
-        return load_local_file(path, process_images=False, on_progress=parsing_progress)
+        parsed_docs = load_local_file(path, process_images=False, on_progress=parsing_progress)
+        _safe_extract_assets(path, page_offset=page_offset)
+        return parsed_docs
 
     report("storing", 5, message="Validating and storing the original document")
     local_staged_to_cleanup: Path | None = None
@@ -264,7 +295,6 @@ def run_ingestion(job, document):
                 raise FileNotFoundError("Staged input file is no longer available for rag_only retry")
             report("parsing", 10)
             docs = load_tracked_file(path)
-            _safe_extract_assets(path)
             rag_only_cleanup_after_publish = path
 
         elif storage_mode == "split" and settings.storage_backend == "cloudinary":
@@ -308,7 +338,6 @@ def run_ingestion(job, document):
                         document["storage_mode"] = "rag_only"
                         report("parsing", 10)
                         docs = load_tracked_file(path)
-                        _safe_extract_assets(path)
                         rag_only_cleanup_after_publish = path
                     else:
                         temp_part_paths.extend(p["path"] for p in raw_parts)
@@ -357,10 +386,14 @@ def run_ingestion(job, document):
                     docs = []
                     total_parts = len(parts_meta)
                     for idx, part in enumerate(parts_meta):
-                        part_docs = load_tracked_file(part["path"], 10 + int(22 * idx / total_parts),
-                                                      10 + int(22 * (idx + 1) / total_parts))
                         p_start = int(part.get("page_start") or 1)
                         p_end = int(part.get("page_end") or p_start)
+                        part_docs = load_tracked_file(
+                            part["path"],
+                            10 + int(22 * idx / total_parts),
+                            10 + int(22 * (idx + 1) / total_parts),
+                            page_offset=max(0, p_start - 1),
+                        )
                         for d in part_docs:
                             d.metadata["part"] = int(part["part"])
                             d.metadata["page_range"] = f"{p_start}-{p_end}"
@@ -370,7 +403,6 @@ def run_ingestion(job, document):
                                 except (TypeError, ValueError):
                                     pass
                         docs.extend(part_docs)
-                        _safe_extract_assets(part["path"], page_offset=max(0, p_start - 1))
                         report("parsing", 10 + int(22 * (idx + 1) / max(1, total_parts)))
             finally:
                 for tp in temp_part_paths:
@@ -396,7 +428,6 @@ def run_ingestion(job, document):
             report("parsing", 10)
             try:
                 docs = load_tracked_file(path)
-                _safe_extract_assets(path)
             finally:
                 if local_staged_to_cleanup is not None:
                     _safe_unlink(local_staged_to_cleanup)
@@ -600,18 +631,67 @@ def run_ingestion(job, document):
 
     report("chunking", 35, message="Loading tokenizer and splitting text into searchable chunks")
     chunks = chunk_documents(docs, options["chunk_size"], options["chunk_overlap"]) if docs else []
-    chunks.extend(asset_docs)
+
+    # Backfill page -> (section, subsection) onto visual assets and split oversized descriptions
+    # so image chunks receive weight-A search_tsv hits and never truncate past the embedder limit.
+    if asset_docs and chunks:
+        page_sections: dict[int, tuple[str, str]] = {}
+        for ch in chunks:
+            ch_meta = ch.metadata or {}
+            pg = ch_meta.get("page")
+            sec = str(ch_meta.get("section") or "").strip()
+            sub = str(ch_meta.get("subsection") or "").strip()
+            if pg is not None and sec:
+                try:
+                    page_sections.setdefault(int(pg), (sec, sub))
+                except (TypeError, ValueError):
+                    pass
+
+        def _nearest_section(page_val) -> tuple[str, str]:
+            if page_val is None or not page_sections:
+                return "", ""
+            try:
+                p = int(page_val)
+            except (TypeError, ValueError):
+                return "", ""
+            if p in page_sections:
+                return page_sections[p]
+            prior = [k for k in page_sections if k <= p]
+            return page_sections[max(prior)] if prior else ("", "")
+
+        for ad in asset_docs:
+            if not ad.metadata.get("section"):
+                sec, sub = _nearest_section(ad.metadata.get("page"))
+                if sec:
+                    ad.metadata["section"] = sec
+                if sub:
+                    ad.metadata["subsection"] = sub
+
+        # Also update `document_assets.section` tuples (index 18 in `asset_rows`).
+        updated_asset_rows = []
+        for row_t in asset_rows:
+            if not row_t[18]:
+                sec, sub = _nearest_section(row_t[16])
+                label = f"{sec} > {sub}" if (sec and sub) else sec
+                if label:
+                    row_t = row_t[:18] + (label[:160],) + row_t[19:]
+            updated_asset_rows.append(row_t)
+        asset_rows = updated_asset_rows
+
+    for ad in asset_docs:
+        chunks.extend(split_document_for_embedding(ad, chunk_size=options["chunk_size"], chunk_overlap=options["chunk_overlap"]))
     if not chunks:
         raise ValueError("No chunks extracted")
     enforce_chunk_ceiling(chunks)
     report("embedding", 40, message="Loading embedding model (first use may download model weights)", completed=0, total=len(chunks), unit="chunks")
     model = embeddings()
     rows = []
+    expected_dim = settings.embedding_dim
     report("embedding", 40, message="Creating searchable vectors", completed=0, total=len(chunks), unit="chunks")
     for offset, batch, vectors in embed_batches(chunks, model):
         for ordinal, chunk, vector in zip(range(offset, offset + len(batch)), batch, vectors, strict=True):
-            if len(vector) != 384:
-                raise ValueError("Embedding dimension differs from database schema")
+            if len(vector) != expected_dim:
+                raise ValueError(f"Embedding dimension {len(vector)} differs from configured schema ({expected_dim})")
             rows.append((
                 document["id"],
                 ordinal,
@@ -670,10 +750,19 @@ def run_ingestion(job, document):
                 ") VALUES (%s,%s,%s,%s,%s::vector,%s,%s,%s,%s,%s)",
                 rows,
             )
+        needs_enrichment = (
+            settings.asset_vision_backend == "gemini"
+            and any(r[23] == "stored" and r[22] in {"metadata_only", "ocr_only"} for r in asset_rows)
+        )
+        enrichment_state = (
+            "pending" if needs_enrichment else ("ready" if asset_rows else "none")
+        )
         connection.execute(
-            "UPDATE documents SET state='ready',chunk_count=%s,screening_status='passed',screening_findings='[]'::jsonb "
+            "UPDATE documents SET state='ready',chunk_count=%s,screening_status='passed',screening_findings='[]'::jsonb,"
+            "asset_enrichment_state=%s,asset_enrichment_attempts=0,asset_enrichment_error=NULL,"
+            "asset_enrichment_dispatched_at=NULL,asset_enrichment_available_at=now() "
             "WHERE id=%s",
-            (len(chunks), document["id"]),
+            (len(chunks), enrichment_state, document["id"]),
         )
         connection.execute("UPDATE jobs SET state='succeeded',stage='complete',progress=100,progress_detail='{}'::jsonb,stage_started_at=now(),updated_at=now() WHERE id=%s", (job_id,))
     if rag_only_cleanup_after_publish is not None:

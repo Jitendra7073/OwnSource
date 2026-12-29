@@ -84,6 +84,8 @@ class AppearanceConfig(BaseModel):
     show_branding: bool = True
     branding_text: str = Field(default="Powered by RAG Studio", max_length=60)
     show_citations: bool = True
+    show_images: bool = True
+    show_message_actions: bool = True
 
     @field_validator(
         "launcher_bg_color",

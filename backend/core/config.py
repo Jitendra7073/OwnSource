@@ -97,6 +97,11 @@ class Settings:
     answer_concurrency: int
     max_retrieval_distance: float
     chat_history_turns: int
+    embedding_model_name: str
+    embedding_dim: int
+    reranker_enabled: bool
+    reranker_model: str
+    reranker_candidate_pool: int
     trust_proxy_headers: bool
     rate_limit_enabled: bool
     rate_limit_backend: str
@@ -166,6 +171,19 @@ class Settings:
             answer_concurrency=int(os.getenv("ANSWER_CONCURRENCY", "2")),
             max_retrieval_distance=float(os.getenv("MAX_RETRIEVAL_DISTANCE", "0.85")),
             chat_history_turns=int(os.getenv("CHAT_HISTORY_TURNS", "8")),
+            embedding_model_name=os.getenv(
+                "EMBEDDING_MODEL_NAME",
+                "sentence-transformers/all-MiniLM-L6-v2",
+            ).strip()
+            or "sentence-transformers/all-MiniLM-L6-v2",
+            embedding_dim=max(64, min(4096, int(os.getenv("EMBEDDING_DIM", "384")))),
+            reranker_enabled=_env_bool("RERANKER_ENABLED", True),
+            reranker_model=os.getenv(
+                "RERANKER_MODEL",
+                "cross-encoder/ms-marco-MiniLM-L-6-v2",
+            ).strip()
+            or "cross-encoder/ms-marco-MiniLM-L-6-v2",
+            reranker_candidate_pool=max(5, min(80, int(os.getenv("RERANKER_CANDIDATE_POOL", "24")))),
             trust_proxy_headers=_env_bool("TRUST_PROXY_HEADERS", False),
             rate_limit_enabled=_env_bool("RATE_LIMIT_ENABLED", True),
             rate_limit_backend=os.getenv("RATE_LIMIT_BACKEND", "memory").strip().lower(),

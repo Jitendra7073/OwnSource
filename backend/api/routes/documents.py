@@ -514,6 +514,7 @@ def get_document_transcript(user: CurrentUser, document_id: UUID, response: Resp
 
 @router.get("/{document_id}/assets", dependencies=protected)
 def get_document_assets(user: CurrentUser, document_id: UUID, response: Response):
+    from services.asset_enrichment import schedule_asset_enrichment, should_schedule_enrichment
     from services.asset_service import sign_asset_row
 
     def _load_assets():
@@ -521,9 +522,14 @@ def get_document_assets(user: CurrentUser, document_id: UUID, response: Response
         if not document or document.get("deleted_at") is not None or document.get("lifecycle_state") in {"tombstoned", "quarantined"}:
             raise HTTPException(404, "Document not found")
         rows = repository.list_document_assets(user.user_id, document_id)
+        enrich_state = str(document.get("asset_enrichment_state") or "none")
+        # Fallback trigger only for standalone API deployments without the dedicated `enricher` worker.
+        if enrich_state not in {"running", "ready"} and should_schedule_enrichment(rows):
+            schedule_asset_enrichment(user.user_id, document_id)
         return {
             "document_id": document_id,
             "asset_count": len(rows),
+            "asset_enrichment_state": enrich_state,
             "assets": [sign_asset_row(user.user_id, row) for row in rows],
         }
 

@@ -205,8 +205,65 @@ class GeneralRetrievalServiceTests(unittest.TestCase):
         rows = [
             {"document_id": "doc1", "ordinal": 2, "content": "## Section Title"},
             {"document_id": "doc1", "ordinal": 7, "content": "Closing note.\n\n## Contact"},
+            {"document_id": "doc1", "ordinal": 10, "content": "D. Embedding"},
+            {"document_id": "doc1", "ordinal": 12, "content": "Intro text.\nHowever, it has drawbacks:"},
+            {"document_id": "doc1", "ordinal": 14, "content": "## Payment Terms\n25% advance."},
         ]
-        self.assertEqual(build_ranges(rows), [("doc1", 2, 3), ("doc1", 7, 8)])
+        self.assertEqual(
+            build_ranges(rows),
+            [("doc1", 2, 3), ("doc1", 7, 8), ("doc1", 10, 11), ("doc1", 12, 13)],
+        )
+
+    def test_format_sources_context_renders_deduped_table_html_without_chunk_noise(self):
+        fmt = self.ns["format_sources_context"]
+        html = "<table><tr><th>Item</th><th>Value</th></tr><tr><td>A</td><td>1</td></tr></table>"
+        rendered = fmt([
+            {"document_id": "d1", "ordinal": 1, "content": "Item Value A 1", "metadata": {"source": "a.pdf", "page": 3, "text_as_html": html}},
+            {"document_id": "d1", "ordinal": 2, "content": "Continuation", "metadata": {"source": "a.pdf", "page": 3, "text_as_html": html}},
+        ])
+        self.assertNotIn("chunk:", rendered)
+        self.assertEqual(rendered.count("<table"), 1)
+        self.assertIn("format: html_table", rendered)
+
+    def test_cutoff_requires_meaningful_bm25_to_bypass_distance(self):
+        keep = self.ns["_passes_retrieval_cutoff"]
+        self.assertFalse(keep({"distance": 0.90, "bm25_score": 0.2}, 0.85))
+        self.assertTrue(keep({"distance": 0.90, "bm25_score": 1.4}, 0.85))
+
+    def test_bm25_unicode_hinglish_and_stemming_parity(self):
+        fake_mod = SimpleNamespace(BM25Okapi=_ReferenceBM25Okapi)
+        with patch.dict("sys.modules", {"rank_bm25": fake_mod}):
+            import importlib
+            import services.bm25_search as bm25_mod
+            importlib.reload(bm25_mod)
+            self.assertEqual(bm25_mod.tokenize_bm25("policy"), bm25_mod.tokenize_bm25("policies"))
+            self.assertIn("3", bm25_mod.tokenize_bm25("Figure 3 overview"))
+            self.assertIn("चित्र", bm25_mod.tokenize_bm25("चित्र संख्या 3 मॉडल"))
+            self.assertNotIn("kya", bm25_mod.tokenize_bm25("kya retrieval policy hai"))
+
+    def test_reranker_reorders_and_falls_back_gracefully(self):
+        from services import reranker
+
+        reranker.reset_reranker_cache()
+        fake_model = MagicMock()
+        fake_model.predict.return_value = [-1.5, 3.2, 0.4]
+        candidates = [
+            {"document_id": "d", "ordinal": 0, "content": "noise", "rrf_score": 0.03, "distance": 0.3},
+            {"document_id": "d", "ordinal": 1, "content": "best", "rrf_score": 0.01, "distance": 0.5},
+            {"document_id": "d", "ordinal": 2, "content": "ok", "rrf_score": 0.02, "distance": 0.4},
+        ]
+        with patch.object(reranker, "_load_cross_encoder", return_value=fake_model):
+            ranked = reranker.rerank_chunks("q", candidates, limit=2)
+        self.assertEqual([r["ordinal"] for r in ranked], [1, 2])
+        self.assertAlmostEqual(ranked[0]["rerank_score"], 3.2)
+
+        with patch.object(reranker, "_load_cross_encoder", return_value=None):
+            fallback = reranker.rerank_chunks("q", candidates, limit=2)
+        self.assertEqual([r["ordinal"] for r in fallback], [0, 1])
+
+        keep = self.ns["_passes_retrieval_cutoff"]
+        self.assertTrue(keep({"distance": 0.95, "bm25_score": 0.0, "rerank_score": 1.2}, 0.85))
+        self.assertFalse(keep({"distance": 0.95, "bm25_score": 0.0, "rerank_score": -1.0}, 0.85))
 
 
 class RepositoryAndUnstructuredContractTests(unittest.TestCase):

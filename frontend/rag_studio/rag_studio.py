@@ -94,6 +94,15 @@ app.add_page(
     meta=page_meta(_CHAT_TITLE, _CHAT_DESC),
     on_load=AppState.on_chat_load,
 )
+app.add_page(
+    chat_page,
+    route="/chat/[thread_id]",
+    title=_CHAT_TITLE,
+    description=_CHAT_DESC,
+    image=FAVICON_URL,
+    meta=page_meta(_CHAT_TITLE, _CHAT_DESC),
+    on_load=AppState.on_chat_load,
+)
 
 # Protected Documents & nested routes — static routes MUST precede dynamic [document_id].
 _DOCS_TITLE = "Knowledge Base · RAG Studio"

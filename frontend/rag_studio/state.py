@@ -17,7 +17,7 @@ from uuid import uuid4
 
 import reflex as rx
 
-from rag_studio.meta import chat_meta, document_meta, job_meta, sync_browser_meta
+from rag_studio.meta import chat_meta, document_meta, job_meta, sync_browser_meta, sync_browser_url
 from rag_studio.api_client import (
     ApiResult,
     DOCUMENT_FORMATS,
@@ -268,6 +268,48 @@ def _fmt_timestamp(raw: object) -> str:
     return str(raw).replace("T", " ").replace("Z", " UTC")[:19]
 
 
+def _format_day_divider(raw_ts: str) -> tuple[str, str]:
+    """Return `(YYYY-MM-DD, 'Today 1:48 PM')` in local time for chat day-group dividers."""
+    raw = (raw_ts or "").strip()
+    if not raw or raw == "—":
+        return "", ""
+    from datetime import datetime, timedelta, timezone
+
+    dt: datetime | None = None
+    norm = raw.replace(" UTC", "+00:00")
+    try:
+        parsed = datetime.fromisoformat(norm.replace("Z", "+00:00"))
+        if parsed.tzinfo is not None:
+            dt = parsed.astimezone()
+        else:
+            # Backend timestamps rendered by `_fmt_timestamp` are UTC strings without tz suffix.
+            dt = parsed.replace(tzinfo=timezone.utc).astimezone()
+    except ValueError:
+        try:
+            parsed = datetime.strptime(raw[:19], "%Y-%m-%d %H:%M:%S")
+            dt = parsed.replace(tzinfo=timezone.utc).astimezone()
+        except ValueError:
+            return "", ""
+
+    today = datetime.now().astimezone().date()
+    msg_date = dt.date()
+    if msg_date == today:
+        day_label = "Today"
+    elif msg_date == today - timedelta(days=1):
+        day_label = "Yesterday"
+    elif msg_date == today + timedelta(days=1):
+        day_label = "Tomorrow"
+    elif msg_date.year == today.year:
+        day_label = f"{dt.strftime('%a, %b')} {dt.day}"
+    else:
+        day_label = f"{dt.strftime('%b')} {dt.day}, {dt.year}"
+
+    hour_12 = dt.hour % 12 or 12
+    ampm = "AM" if dt.hour < 12 else "PM"
+    time_label = f"{hour_12}:{dt.minute:02d} {ampm}"
+    return msg_date.isoformat(), f"{day_label} {time_label}"
+
+
 def _stage_to_step(stage: str, state: str) -> int:
     if state == "succeeded" or stage == "complete":
         return 8
@@ -434,6 +476,8 @@ class ChatMessage:
     role: str = "user"
     content: str = ""
     created_at: str = ""
+    display_time: str = ""
+    date_divider: str = ""
     mode: str = "answers"
     error: str = ""
     feedback: str = ""
@@ -742,6 +786,8 @@ def _clone_message(m: ChatMessage, **overrides) -> ChatMessage:
         role=overrides.get("role", m.role),
         content=overrides.get("content", m.content),
         created_at=overrides.get("created_at", m.created_at),
+        display_time=overrides.get("display_time", m.display_time),
+        date_divider=overrides.get("date_divider", m.date_divider),
         mode=overrides.get("mode", m.mode),
         error=overrides.get("error", m.error),
         feedback=overrides.get("feedback", m.feedback),
@@ -792,6 +838,20 @@ class AppState(rx.State):
     # ------------------------------------------------------------------
     # Dynamic route helpers
     # ------------------------------------------------------------------
+    def _extract_route_thread_id(self) -> str:
+        path = (self.router.url.path or "").strip("/")
+        parts = [p for p in path.split("/") if p]
+        if len(parts) == 2 and parts[0] == "chat":
+            return parts[1].strip()
+        query = self.router.url.query_parameters or {}
+        if "thread_id" in query:
+            return str(query["thread_id"]).strip()
+        return ""
+
+    def _is_on_chat_route(self) -> bool:
+        path = self.router.url.path or "/"
+        return path == "/" or path == "/chat" or path.startswith("/chat/")
+
     def _extract_route_document_id(self) -> str:
         path = (self.router.url.path or "").strip("/")
         parts = [p for p in path.split("/") if p]
@@ -1041,6 +1101,7 @@ class AppState(rx.State):
     renaming_chat: bool = False
     deleting_chat: bool = False
     rewinding_message_id: str = ""
+    copied_message_id: str = ""
 
     # Shared chat-management dialogs (avoids Radix trigger nesting inside rx.foreach)
     rename_chat_open: bool = False
@@ -1053,7 +1114,7 @@ class AppState(rx.State):
 
     chat_input: str = ""
     selected_doc_ids: list[str] = []
-    query_k: int = 4
+    query_k: int = 5
     query_mode: str = "answers"
     scope_panel_open: bool = False
     source_modal_open: bool = False
@@ -1437,6 +1498,20 @@ class AppState(rx.State):
     @rx.var
     def bulk_has_active_operations(self) -> bool:
         return any(op.is_active for op in self.bulk_operations)
+
+    @rx.var
+    def display_messages(self) -> list[ChatMessage]:
+        """Attach formatted time + day-group divider (`Today 1:48 PM`, etc.) on each new day."""
+        result: list[ChatMessage] = []
+        last_day_key = ""
+        for m in self.active_messages:
+            day_key, label = _format_day_divider(m.created_at)
+            divider = ""
+            if day_key and day_key != last_day_key:
+                divider = label
+                last_day_key = day_key
+            result.append(_clone_message(m, date_divider=divider, display_time=label or m.created_at))
+        return result
 
     @rx.var
     def eligible_chat_documents(self) -> list[DocumentItem]:
@@ -1823,19 +1898,28 @@ class AppState(rx.State):
         self.opening_thread_id = thread_id
         yield
         try:
-            async for ev in self.select_thread(thread_id):
-                yield ev
-            if self.router.url.path not in {"/", "/chat"}:
-                yield rx.redirect("/chat")
+            if self._is_on_chat_route():
+                async for ev in self.select_thread(thread_id):
+                    yield ev
+            else:
+                self.active_thread_id = thread_id
+                yield rx.redirect(f"/chat/{thread_id}")
         finally:
             self.opening_thread_id = ""
 
     @rx.event
     async def start_new_chat_and_navigate(self):
         self.close_mobile_nav()
-        async for ev in self.new_chat():
-            yield ev
-        if self.router.url.path not in {"/", "/chat"}:
+        if self._is_on_chat_route():
+            async for ev in self.new_chat():
+                yield ev
+        else:
+            self.active_thread_id = ""
+            self.active_messages = []
+            self.chat_error = ""
+            self.editing_message_id = ""
+            self.chat_input = ""
+            self.query_mode = "answers"
             yield rx.redirect("/chat")
 
     def skip_typewriter(self) -> None:
@@ -1855,6 +1939,17 @@ class AppState(rx.State):
 
     def copy_text(self, text: str, label: str = "Copied"):
         return [rx.set_clipboard(text), rx.toast.success(label, duration=1800)]
+
+    @rx.event(background=True)
+    async def copy_message_text(self, msg_id: str, text: str, label: str = "Copied"):
+        async with self:
+            self.copied_message_id = msg_id
+            yield rx.set_clipboard(text)
+            yield rx.toast.success(label, duration=1800)
+        await asyncio.sleep(1.8)
+        async with self:
+            if self.copied_message_id == msg_id:
+                self.copied_message_id = ""
 
     def open_citation_modal(self, citation: SourceCitation) -> None:
         self.inspected_citation = citation
@@ -3745,6 +3840,15 @@ class AppState(rx.State):
         try:
             res = await self._call_authed(lambda c: c.get_chat_thread(self.active_thread_id))
             if not res.ok:
+                if res.status_code == 404:
+                    self.active_thread_id = ""
+                    self.active_messages = []
+                    self.chat_error = ""
+                    c_title, c_desc = chat_meta("New chat", "")
+                    yield sync_browser_meta(c_title, c_desc)
+                    yield sync_browser_url("/chat")
+                    yield rx.toast.error("Chat not found")
+                    return
                 self.chat_error = res.error
                 return
             if isinstance(res.data, dict):
@@ -3902,14 +4006,16 @@ class AppState(rx.State):
             fetch_chats=True,
             fetch_widgets=True,
         )
-        if self.threads and not self.active_thread_id:
-            non_empty = next((t for t in self.threads if t.message_count > 0), None)
-            target = non_empty or self.threads[0]
-            self.active_thread_id = target.id
+        route_tid = self._extract_route_thread_id()
+        if route_tid:
+            self.active_thread_id = route_tid
             yield
             async for ev in self.load_active_thread_messages():
                 yield ev
         else:
+            self.active_thread_id = ""
+            self.active_messages = []
+            self.chat_error = ""
             c_title, c_desc = chat_meta("New chat", "")
             yield sync_browser_meta(c_title, c_desc)
             yield
@@ -3970,6 +4076,7 @@ class AppState(rx.State):
         self.query_mode = "answers"
         c_title, c_desc = chat_meta("New chat", "")
         yield sync_browser_meta(c_title, c_desc)
+        yield sync_browser_url("/chat")
         if old_id:
             await self._cleanup_unused_empty_threads(keep_thread_id="")
 
@@ -3983,6 +4090,7 @@ class AppState(rx.State):
         self.skip_typing_flag = True
         self.chats_drawer_open = False
         self.opening_thread_id = thread_id
+        yield sync_browser_url(f"/chat/{thread_id}")
         yield
         try:
             if prev_id and prev_id != thread_id:
@@ -4069,11 +4177,15 @@ class AppState(rx.State):
                 yield rx.toast.error(res.error)
                 return
             self.delete_chat_open = False
-            if self.active_thread_id == tid:
+            deleted_active = self.active_thread_id == tid
+            if deleted_active:
                 self.active_thread_id = ""
                 self.active_messages = []
+                c_title, c_desc = chat_meta("New chat", "")
+                yield sync_browser_meta(c_title, c_desc)
+                yield sync_browser_url("/chat")
             yield rx.toast.success("Chat deleted", duration=1800)
-            async for ev in self.load_chat_threads(select_first=True):
+            async for ev in self.load_chat_threads(select_first=False):
                 yield ev
         finally:
             self.deleting_chat = False
@@ -4090,6 +4202,7 @@ class AppState(rx.State):
                 return
             new_thread = _thread_from_dict(res.data)
             self.active_thread_id = new_thread.id
+            yield sync_browser_url(f"/chat/{new_thread.id}")
             yield rx.toast.success("Chat duplicated", duration=1800)
             async for ev in self.load_chat_threads(select_first=False):
                 yield ev
@@ -4340,9 +4453,12 @@ class AppState(rx.State):
             return
         self.is_sending = True
         try:
+            had_thread = bool(self.active_thread_id)
             thread_id = await self._ensure_db_thread()
             if not thread_id:
                 return
+            if not had_thread:
+                yield sync_browser_url(f"/chat/{thread_id}")
             auto_title = q[:48] + ("…" if len(q) > 48 else "")
             saved = await self._call_authed(
                 lambda c: c.append_chat_message(thread_id, role="user", content=q, mode=self.query_mode, auto_title=auto_title)
@@ -4425,6 +4541,21 @@ class AppState(rx.State):
 
         _, data = export_markdown_bytes(self.active_thread_title, self.active_messages)
         return [rx.set_clipboard(data.decode("utf-8")), rx.toast.success("Conversation copied as Markdown")]
+
+    def export_chat_text(self):
+        blocks: list[str] = []
+        for m in self.active_messages:
+            if m.is_typing or m.error:
+                continue
+            body = (m.content or "").strip()
+            if not body:
+                continue
+            label = "User:" if m.role == "user" else "Assistant:"
+            blocks.append(f"{label}\n{body}")
+        text = "\n\n".join(blocks)
+        if not text:
+            return rx.toast.info("No messages to copy yet.")
+        return [rx.set_clipboard(text), rx.toast.success("Conversation copied as plain text (.txt)")]
 
     def export_chat_markdown_file(self):
         from rag_studio.export_utils import export_markdown_bytes

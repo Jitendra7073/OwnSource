@@ -53,6 +53,8 @@ _EDITABLE_FIELDS = frozenset({
     "show_branding",
     "branding_text",
     "show_citations",
+    "show_images",
+    "show_message_actions",
     "position",
     "mobile_fullscreen",
     "default_expanded",
@@ -206,6 +208,8 @@ class WidgetState(rx.State):
     toggling_enabled: bool = False
     adding_origin: bool = False
     busy_origin_id: str = ""
+    busy_doc_id: str = ""
+    bulk_classifying: bool = False
     rolling_back_version: int = 0
     error: str = ""
     notice: str = ""
@@ -284,6 +288,8 @@ class WidgetState(rx.State):
     show_branding: bool = True
     branding_text: str = "Powered by RAG Studio"
     show_citations: bool = True
+    show_images: bool = True
+    show_message_actions: bool = True
 
     # Layout draft config
     position: str = "bottom-right"
@@ -382,6 +388,8 @@ class WidgetState(rx.State):
                 "show_branding": bool(self.show_branding),
                 "branding_text": self.branding_text.strip()[:60],
                 "show_citations": bool(self.show_citations),
+                "show_images": bool(self.show_images),
+                "show_message_actions": bool(self.show_message_actions),
             },
             "layout": {
                 "position": self.position,
@@ -476,6 +484,8 @@ class WidgetState(rx.State):
         self.show_branding = bool(app.get("show_branding", True))
         self.branding_text = str(app.get("branding_text") or "Powered by RAG Studio")
         self.show_citations = bool(app.get("show_citations", True))
+        self.show_images = bool(app.get("show_images", True))
+        self.show_message_actions = bool(app.get("show_message_actions", True))
 
         self.position = str(lay.get("position") or "bottom-right")
         self.offset_x = int(lay.get("offset_x") if lay.get("offset_x") is not None else 20)
@@ -1161,6 +1171,8 @@ class WidgetState(rx.State):
         self.show_branding = True
         self.branding_text = "Powered by RAG Studio"
         self.show_citations = True
+        self.show_images = True
+        self.show_message_actions = True
         self.position = "bottom-right"
         self.offset_x = 20
         self.offset_y = 20
@@ -1193,6 +1205,167 @@ class WidgetState(rx.State):
             current.discard(doc_id)
         self.selected_doc_ids = list(current)
         self._sync_doc_checkboxes()
+
+    def _update_doc_option_classification(self, doc_id: str, new_class: str, new_approved: bool):
+        self.available_docs = [
+            WidgetDocOption(
+                id=d.id,
+                name=d.name,
+                source_type=d.source_type,
+                state=d.state,
+                chunk_count=d.chunk_count,
+                classification=new_class if d.id == doc_id else d.classification,
+                public_approved=new_approved if d.id == doc_id else d.public_approved,
+                selected=d.selected,
+            )
+            for d in self.available_docs
+        ]
+        self.new_available_docs = [
+            WidgetDocOption(
+                id=d.id,
+                name=d.name,
+                source_type=d.source_type,
+                state=d.state,
+                chunk_count=d.chunk_count,
+                classification=new_class if d.id == doc_id else d.classification,
+                public_approved=new_approved if d.id == doc_id else d.public_approved,
+                selected=d.selected,
+            )
+            for d in self.new_available_docs
+        ]
+
+    @rx.event
+    def select_all_docs(self, is_new: bool = False):
+        if is_new:
+            self.new_selected_doc_ids = [d.id for d in self.new_available_docs if d.id]
+            cur = set(self.new_selected_doc_ids)
+            self.new_available_docs = [
+                WidgetDocOption(
+                    id=d.id,
+                    name=d.name,
+                    source_type=d.source_type,
+                    state=d.state,
+                    chunk_count=d.chunk_count,
+                    classification=d.classification,
+                    public_approved=d.public_approved,
+                    selected=d.id in cur,
+                )
+                for d in self.new_available_docs
+            ]
+        else:
+            self.selected_doc_ids = [d.id for d in self.available_docs if d.id]
+            self._sync_doc_checkboxes()
+
+    @rx.event
+    def clear_selected_docs(self, is_new: bool = False):
+        if is_new:
+            self.new_selected_doc_ids = []
+            self.new_available_docs = [
+                WidgetDocOption(
+                    id=d.id,
+                    name=d.name,
+                    source_type=d.source_type,
+                    state=d.state,
+                    chunk_count=d.chunk_count,
+                    classification=d.classification,
+                    public_approved=d.public_approved,
+                    selected=False,
+                )
+                for d in self.new_available_docs
+            ]
+        else:
+            self.selected_doc_ids = []
+            self._sync_doc_checkboxes()
+
+    @rx.event
+    async def set_doc_classification(self, doc_id: str, classification: str):
+        """Explicitly set a document's classification (L0_PUBLIC, L1_INTERNAL, or L2_CONFIDENTIAL)."""
+        clean_class = (classification or "").strip().upper()
+        if not doc_id or clean_class not in {"L0_PUBLIC", "L1_INTERNAL", "L2_CONFIDENTIAL"}:
+            return
+        approve = clean_class == "L0_PUBLIC"
+        self.busy_doc_id = doc_id
+        self.error = ""
+        try:
+            res, _ = await self._call_authed(
+                lambda c: c.update_document_classification(
+                    doc_id,
+                    classification=clean_class,
+                    public_approved=approve,
+                )
+            )
+            if not res.ok or not isinstance(res.data, dict):
+                self.error = res.error or f"Could not set classification to {clean_class}."
+                return
+            new_class = str(res.data.get("classification") or clean_class)
+            new_approved = bool(res.data.get("public_approved"))
+            self._update_doc_option_classification(doc_id, new_class, new_approved)
+            if new_approved:
+                yield rx.toast.success("Set to L0_PUBLIC (approved for public widgets)")
+            else:
+                yield rx.toast.info(f"Set to {new_class} (private)")
+        finally:
+            self.busy_doc_id = ""
+
+    @rx.event
+    async def bulk_set_selected_classification(self, classification: str, is_new: bool = False):
+        """Apply a classification change explicitly to all currently selected documents."""
+        clean_class = (classification or "").strip().upper()
+        if clean_class not in {"L0_PUBLIC", "L1_INTERNAL", "L2_CONFIDENTIAL"}:
+            return
+        target_ids = list(self.new_selected_doc_ids if is_new else self.selected_doc_ids)
+        docs_list = self.new_available_docs if is_new else self.available_docs
+        if not target_ids:
+            yield rx.toast.info("Select at least one document first.")
+            return
+        approve = clean_class == "L0_PUBLIC"
+        docs_by_id = {d.id: d for d in docs_list}
+        self.bulk_classifying = True
+        self.error = ""
+        updated_count = 0
+        skipped_not_ready = 0
+        failed_count = 0
+        try:
+            for doc_id in target_ids:
+                doc = docs_by_id.get(doc_id)
+                if approve and doc and doc.state != "ready":
+                    skipped_not_ready += 1
+                    continue
+                res, _ = await self._call_authed(
+                    lambda c, did=doc_id: c.update_document_classification(
+                        did,
+                        classification=clean_class,
+                        public_approved=approve,
+                    )
+                )
+                if res.ok and isinstance(res.data, dict):
+                    self._update_doc_option_classification(
+                        doc_id,
+                        str(res.data.get("classification") or clean_class),
+                        bool(res.data.get("public_approved")),
+                    )
+                    updated_count += 1
+                else:
+                    failed_count += 1
+                    if not self.error:
+                        self.error = res.error or f"Could not update {doc.name if doc else doc_id}."
+            parts = [f"Updated {updated_count} doc(s) to {clean_class}"]
+            if skipped_not_ready:
+                parts.append(f"skipped {skipped_not_ready} not ready")
+            if failed_count:
+                parts.append(f"{failed_count} failed")
+            if updated_count and not failed_count:
+                yield rx.toast.success(" · ".join(parts))
+            else:
+                yield rx.toast.warning(" · ".join(parts))
+        finally:
+            self.bulk_classifying = False
+
+    @rx.event
+    async def toggle_doc_public_approval(self, doc_id: str, approve: bool):
+        """Explicitly approve a document as L0_PUBLIC or revert it to L1_INTERNAL (F01/P1)."""
+        async for ev in self.set_doc_classification(doc_id, "L0_PUBLIC" if approve else "L1_INTERNAL"):
+            yield ev
 
     # ------------------------------------------------------------------
     # Save Draft, Publish, Rollback, Enable/Disable, Revoke, Delete

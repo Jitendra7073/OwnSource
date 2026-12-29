@@ -55,6 +55,19 @@ def sync_browser_meta(title: str, description: str = DEFAULT_META_DESCRIPTION):
     return rx.call_script(script)
 
 
+def sync_browser_url(path: str):
+    """Update the browser URL bar cleanly without reloading or resetting Reflex state."""
+    clean_path = (path or "/chat").strip()
+    if not clean_path.startswith("/"):
+        clean_path = "/" + clean_path
+    js_path = json.dumps(clean_path)
+    return rx.call_script(
+        f"(function(){{var p={js_path};"
+        "if(window.location.pathname!==p){window.history.replaceState(null,'',p+window.location.search);}"
+        "})();"
+    )
+
+
 def chat_meta(thread_title: str = "", first_user_message: str = "") -> tuple[str, str]:
     clean_title = (thread_title or "").strip()
     if not clean_title or clean_title.lower() == "new chat":

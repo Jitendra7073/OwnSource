@@ -18,6 +18,8 @@ import os
 from pathlib import Path
 import random
 import re
+import subprocess
+import tempfile
 import time
 
 from services.asset_extractor import ExtractedAsset
@@ -215,7 +217,7 @@ def _describe_with_gemini(
         model=model_name,
         vertexai=False,
         temperature=0.0,
-        max_output_tokens=700,
+        max_output_tokens=1500,
     )
 
     last_exc: Exception | None = None
@@ -250,23 +252,70 @@ def _describe_with_gemini(
     return None
 
 
+def _run_tesseract_cli(image_bytes: bytes) -> str:
+    """Direct Tesseract CLI fallback (avoids Unstructured's spaCy model download lock)."""
+    tmp_path: Path | None = None
+    try:
+        from PIL import Image
+
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+            tmp_path = Path(tf.name)
+        with Image.open(BytesIO(image_bytes)) as img:
+            img.convert("RGB").save(tmp_path, format="PNG")
+        langs = "+".join(
+            lang.strip()
+            for lang in (os.getenv("OCR_LANGUAGES") or "eng").split(",")
+            if lang.strip()
+        ) or "eng"
+        proc = subprocess.run(
+            ["tesseract", str(tmp_path), "stdout", "-l", langs],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return (proc.stdout or "").strip()[:1500]
+        logger.warning("Tesseract CLI OCR exited %d: %s", proc.returncode, (proc.stderr or "")[:200])
+    except FileNotFoundError:
+        logger.warning("Tesseract CLI binary not found for local OCR fallback")
+    except Exception as exc:
+        logger.warning("Tesseract CLI OCR fallback failed: %s: %s", type(exc).__name__, str(exc)[:200])
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+    return ""
+
+
 def _describe_with_local_fallback(
     asset: ExtractedAsset,
     *,
     enable_local_vlm: bool = False,
 ) -> AssetDescription | None:
-    """Tier 2: Local Unstructured OCR + optional SmolVLM-256M description."""
-    ocr_text = ""
-    try:
-        from unstructured.partition.image import partition_image
+    """Tier 2: Direct Tesseract CLI first (fast, non-root safe, no spaCy lock), Unstructured OCR fallback + optional SmolVLM."""
+    ocr_text = _run_tesseract_cli(asset.data)
 
-        buf = BytesIO(asset.data)
-        elements = partition_image(file=buf, strategy="ocr_only")
-        ocr_text = " ".join(str(getattr(el, "text", "") or "").strip() for el in elements).strip()[:1500]
-    except ModuleNotFoundError:
-        pass
-    except Exception as exc:
-        logger.debug("Local OCR fallback failed for asset %d: %s", asset.asset_index, exc)
+    if not ocr_text:
+        try:
+            from unstructured.partition.image import partition_image
+
+            langs = [
+                lang.strip()
+                for lang in (os.getenv("OCR_LANGUAGES") or "eng").split(",")
+                if lang.strip()
+            ] or ["eng"]
+            buf = BytesIO(asset.data)
+            elements = partition_image(file=buf, strategy="ocr_only", languages=langs)
+            ocr_text = " ".join(str(getattr(el, "text", "") or "").strip() for el in elements).strip()[:1500]
+        except ModuleNotFoundError:
+            pass
+        except Exception as exc:
+            logger.warning(
+                "Local Unstructured OCR fallback failed for asset %d (%s: %s)",
+                asset.asset_index,
+                type(exc).__name__,
+                str(exc)[:200],
+            )
 
     vlm_desc = ""
     if enable_local_vlm:
@@ -409,6 +458,19 @@ def describe_assets(
             desc = _describe_from_metadata(asset, document_name=document_name)
 
         results.append(desc)
+
+    counts: dict[str, int] = {}
+    type_counts: dict[str, int] = {}
+    for r in results:
+        counts[r.description_status] = counts.get(r.description_status, 0) + 1
+        type_counts[r.asset_type] = type_counts.get(r.asset_type, 0) + 1
+    logger.info(
+        "asset_describe doc=%s total=%d status=%s types=%s",
+        document_name or "document",
+        total,
+        counts,
+        type_counts,
+    )
 
     if on_progress is not None:
         try:

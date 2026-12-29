@@ -26,13 +26,17 @@ logger = logging.getLogger(__name__)
 
 _EXHAUSTIVE_QUERY_RE = re.compile(
     r"\b("
-    r"all\s+(the\s+)?(items|entries|sections|chapters|topics|details|points|links|urls|references|sources|records|clauses|requirements|steps|rules|terms|endpoints|features|findings|options)|"
-    r"every\s+(single\s+)?(item|entry|section|chapter|topic|detail|point|link|url|reference|source|record|clause|requirement|step|rule|term|endpoint|feature|finding|option)|"
-    r"list\s+(all|every|each)|"
+    r"all\s+(the\s+)?(items|entries|sections|chapters|topics|details|points|links|urls|references|sources|records|clauses|requirements|steps|rules|terms|endpoints|features|findings|options|authors|methods|metrics|benchmarks|tools|models)|"
+    r"every\s+(single\s+)?(item|entry|section|chapter|topic|detail|point|link|url|reference|source|record|clause|requirement|step|rule|term|endpoint|feature|finding|option|author|method|metric)|"
+    r"list\s+(all|every|each|the)|"
+    r"how\s+many\b|"
+    r"count\s+(of|the|all|every)\b|"
+    r"total\s+number\s+of\b|"
     r"give\s+me\s+(all|every|a\s+complete|a\s+full)|"
     r"entire\s+(document|file|pdf|report|manual|guide|text|article)|"
     r"whole\s+(document|file|pdf|report|manual|guide|text|article)|"
-    r"summarize\s+(this|the)\s+(document|file|pdf|report|manual|guide|text|article)"
+    r"summarize\s+(this|the)\s+(document|file|pdf|report|manual|guide|text|article)|"
+    r"kitne\b|sabhi\b"
     r")\b",
     re.IGNORECASE,
 )
@@ -41,29 +45,57 @@ _EXHAUSTIVE_QUERY_RE = re.compile(
 
 
 def is_exhaustive_query(query: str) -> bool:
-    """Detect queries requesting complete lists/summaries where dense top-k drops items."""
+    """Detect queries requesting complete lists/summaries/counts where dense top-k drops items."""
     return bool(_EXHAUSTIVE_QUERY_RE.search((query or "").strip()))
 
 
 def _is_heading_only_text(text: str) -> bool:
+    """Detect Markdown `#` headings and short standalone plain-text PDF/DOCX headings."""
     lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
-    return bool(lines) and all(line.startswith("#") for line in lines)
+    if not lines:
+        return False
+    if all(line.startswith("#") for line in lines):
+        return True
+    if len(lines) == 1 and len(lines[0]) <= 80:
+        line = lines[0]
+        if line.endswith((".", "?", "!")):
+            return False
+        if re.match(r"^(?:[IVXLC]+\.|[A-Z]\.|\d+(?:\.\d+)*[.)]?)\s+\S+", line):
+            return True
+    return False
 
 
 def build_neighbor_expansion_ranges(rows: list[dict], *, heading_forward: int = 1) -> list[tuple[UUID, int, int]]:
-    """Expand ONLY orphan or trailing-heading hits forward by `heading_forward` chunk(s).
+    """Expand orphan headings, trailing headings, and colon lead-ins forward by `heading_forward` chunk(s).
 
-    Production RAG avoids unconditional ±1/multi-chunk neighbor expansion because it
-    inflates small/medium documents into full-document dumps and adds noise that
-    degrades LLM focus ("lost in the middle").
+    Avoids unconditional ±1 neighbor expansion while preventing cut-off headings/lead-ins
+    (common in PDF/DOCX extraction where headings lack Markdown `#` prefixes).
     """
     ranges: list[tuple[UUID, int, int]] = []
     step = max(1, int(heading_forward))
+    trailing_md_heading = re.compile(r"(?m)^#{1,6}\s+[^\n]+\s*\Z")
+    trailing_plain_heading = re.compile(
+        r"(?m)^(?:[IVXLC]+\.|[A-Z]\.|\d+(?:\.\d+)*[.)]?)\s+[^\n.?!]{1,75}\s*\Z"
+    )
+    trailing_table_title = re.compile(r"(?m)^TABLE\s+[IVXLC\d]+\b[^\n]{0,80}\s*\Z", re.IGNORECASE)
     for row in rows:
         doc_id = row["document_id"]
         ord_i = int(row["ordinal"])
-        content = str(row.get("content") or "")
-        if _is_heading_only_text(content) or re.search(r"(?m)^#{1,6}\s+[^\n]+\s*\Z", content):
+        content = str(row.get("content") or "").strip()
+        if not content:
+            continue
+        meta = row.get("metadata") or {}
+        is_title_cat = isinstance(meta, dict) and meta.get("category") == "Title"
+        lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
+        is_trailing_colon = bool(lines) and lines[-1].endswith(":") and len(lines[-1]) <= 180
+        if (
+            is_title_cat
+            or _is_heading_only_text(content)
+            or trailing_md_heading.search(content)
+            or (len(lines) >= 2 and trailing_plain_heading.search(lines[-1]))
+            or trailing_table_title.search(content)
+            or is_trailing_colon
+        ):
             ranges.append((doc_id, ord_i, ord_i + step))
     return ranges
 
@@ -79,12 +111,14 @@ def extract_text(raw) -> str:
 
 
 def format_sources_context(sources: list[dict]) -> str:
+    """Format retrieved chunks for the LLM, surfacing structured table HTML when available."""
     blocks: list[str] = []
+    seen_html: set[str] = set()
     for row in sources:
         meta = row.get("metadata") or {}
         if not isinstance(meta, dict):
             meta = {}
-        parts = [f"Source: {meta.get('source', row['document_id'])}", f"chunk: {row['ordinal']}"]
+        parts = [f"Source: {meta.get('source', row['document_id'])}"]
         section_label = " > ".join(
             str(meta.get(key) or "").strip()
             for key in ("section", "subsection")
@@ -100,7 +134,17 @@ def format_sources_context(sources: list[dict]) -> str:
             parts.append(f"timestamp: {meta['start']}s")
         if meta.get("content_type"):
             parts.append(f"type: {meta['content_type']}")
-        blocks.append(f"[{'; '.join(parts)}]\n{row['content']}")
+
+        body = str(row.get("content") or "")
+        raw_html = meta.get("text_as_html")
+        if isinstance(raw_html, str) and "<table" in raw_html.lower():
+            compact_html = raw_html.strip()
+            # Deduplicate identical HTML duplicated across split TableChunk rows.
+            if compact_html not in seen_html and len(compact_html) <= 4000:
+                seen_html.add(compact_html)
+                parts.append("format: html_table")
+                body = f"{compact_html}\n{body}" if body and len(body) <= 600 else compact_html
+        blocks.append(f"[{'; '.join(parts)}]\n{body}")
     return "\n\n".join(blocks)
 
 
@@ -148,13 +192,18 @@ def sanitize_public_sources(sources: list[dict], *, include_snippets: bool = Tru
 
 
 _INTERNAL_ASSET_TAG_RE = re.compile(r"\[Visual Asset(?::[^\]]*)?\]\s*", re.IGNORECASE)
+_LEAKED_UI_ASSET_NOTE_RE = re.compile(
+    r"\s*\*?\(\s*(?:note\s*:\s*)?[^)]*visual\s+asset[^)]*displayed[^)]*\)\*?\s*",
+    re.IGNORECASE,
+)
 
 
 def _clean_internal_asset_tags(text: str, assets: list[dict]) -> str:
-    """Never expose raw internal `[Visual Asset: ...]` chunk markers to end users."""
-    if not text or "[visual asset" not in text.lower():
+    """Strip internal `[Visual Asset: ...]` markers and leaked app-UI meta-notes anywhere in output."""
+    if not text:
         return text
-    cleaned = _INTERNAL_ASSET_TAG_RE.sub("", text).strip()
+    cleaned = _INTERNAL_ASSET_TAG_RE.sub("", text)
+    cleaned = _LEAKED_UI_ASSET_NOTE_RE.sub("\n\n", cleaned).strip()
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     if assets and (not cleaned or cleaned.startswith("(")):
         first = assets[0]
@@ -162,7 +211,7 @@ def _clean_internal_asset_tags(text: str, assets: list[dict]) -> str:
         page = f" (page {first['page']})" if first.get("page") is not None else ""
         doc = str(first.get("document_name") or "").strip()
         doc_part = f" from {doc}" if doc else ""
-        return f"Here is {label}{page}{doc_part}, displayed below."
+        return f"Here is {label}{page}{doc_part}."
     return cleaned
 
 
@@ -180,6 +229,24 @@ def _check_reauthorization(
         return False
 
 
+_HINGLISH_MARKER_RE = re.compile(
+    r"\b(kya|kaise|nahi|nahin|mein|hai|hain|agar|toh|chahiye|kitne|kitna|batao|kaun|kyun|kab|kahan|samjhao|dikhaye|dikhao|iska|iske|uska|uske|wali|wale)\b",
+    re.IGNORECASE,
+)
+
+
+def _needs_turn1_rewrite(question: str) -> bool:
+    """Run query normalization on turn 1 when non-ASCII, romanized non-English, or long."""
+    q = (question or "").strip()
+    if not q:
+        return False
+    if any(ord(ch) > 127 for ch in q):
+        return True
+    if _HINGLISH_MARKER_RE.search(q):
+        return True
+    return False
+
+
 def load_and_prepare_context(
     owner_id: UUID,
     question: str,
@@ -190,7 +257,7 @@ def load_and_prepare_context(
     authorized_doc_versions: dict[str, tuple[int, int]] | None = None,
     strict_provenance: bool = False,
 ) -> tuple[str, str, str, str | None]:
-    """Load bounded history, strip revoked assistant turns (F04), rewrite follow-ups, and classify intent."""
+    """Load bounded history, strip revoked assistant turns (F04), normalize/rewrite query, and classify intent."""
     from rag_pipeline.Augmentation import (
         create_query_rewrite_prompt,
         format_conversation_history,
@@ -200,21 +267,25 @@ def load_and_prepare_context(
 
     if recent_messages is None:
         if not thread_id:
-            return "needs_rag", question, "No prior conversation.", None
-        settings = get_settings()
-        history_limit = max(2, settings.chat_history_turns + 1)
-        from services.fetch_cache import fetch_cache
+            if not _needs_turn1_rewrite(question):
+                return "needs_rag", question, "No prior conversation.", None
+            recent = []
+            settings = get_settings()
+        else:
+            settings = get_settings()
+            history_limit = max(2, settings.chat_history_turns + 1)
+            from services.fetch_cache import fetch_cache
 
-        recent = fetch_cache.fetch(
-            namespace="chats",
-            scope=owner_id,
-            key=f"recent:{thread_id}:{history_limit}",
-            loader=lambda: repository.get_recent_chat_messages(
-                owner_id, thread_id, limit=history_limit
-            ),
-        )
-        if recent is None:
-            raise HTTPException(404, "Chat thread not found")
+            recent = fetch_cache.fetch(
+                namespace="chats",
+                scope=owner_id,
+                key=f"recent:{thread_id}:{history_limit}",
+                loader=lambda: repository.get_recent_chat_messages(
+                    owner_id, thread_id, limit=history_limit
+                ),
+            )
+            if recent is None:
+                raise HTTPException(404, "Chat thread not found")
     else:
         settings = get_settings()
         recent = list(recent_messages)
@@ -231,13 +302,19 @@ def load_and_prepare_context(
             strict_missing=strict_provenance,
         )
 
-    if not recent:
+    is_turn1 = not recent
+    if is_turn1 and not _needs_turn1_rewrite(question):
         return "needs_rag", question, "No prior conversation.", None
 
-    history_text = format_conversation_history(recent[-settings.chat_history_turns:])
+    history_text = "No prior conversation." if is_turn1 else format_conversation_history(recent[-settings.chat_history_turns:])
     if llm_model is None:
-        from services.models import llm
-        llm_model = llm()
+        try:
+            from services.models import llm
+            llm_model = llm()
+        except Exception:
+            if is_turn1:
+                return "needs_rag", question, history_text, None
+            raise
 
     try:
         from rag_pipeline.Augmentation import escape_prompt_delimiters
@@ -251,16 +328,23 @@ def load_and_prepare_context(
         logger.warning("Query rewrite failed for thread %s; falling back to raw question", thread_id)
         return "needs_rag", question, history_text, None
 
+    if is_turn1 and intent == "memory_only":
+        # There is no prior assistant answer on turn 1 to restate.
+        intent = "needs_rag"
+
     rewritten_display = standalone_query if standalone_query.lower() != question.lower() else None
     return intent, standalone_query, history_text, rewritten_display
 
 
-def _passes_retrieval_cutoff(row: dict, max_distance: float) -> bool:
-    """Keep dense semantic matches or chunks with positive Okapi BM25 lexical score."""
+def _passes_retrieval_cutoff(row: dict, max_distance: float, min_bm25_score: float = 0.8) -> bool:
+    """Keep dense semantic matches, strong cross-encoder hits, or meaningful Okapi BM25 lexical hits."""
     if float(row.get("distance") or 1.0) <= max_distance:
         return True
+    rerank_score = row.get("rerank_score")
+    if rerank_score is not None and float(rerank_score) >= 0.0:
+        return True
     bm25_score = float(row.get("bm25_score") if row.get("bm25_score") is not None else (row.get("kw_score") or 0.0))
-    return bm25_score > 0.0
+    return bm25_score >= min_bm25_score
 
 
 def _log_retrieval_telemetry(
@@ -274,6 +358,8 @@ def _log_retrieval_telemetry(
     cutoff_dropped: int,
     returned_rows: list[dict],
     mode: str,
+    pool_count: int | None = None,
+    reranked: bool = False,
 ) -> None:
     """Log metadata-only retrieval rankings; never log raw queries, chunk text, or secrets."""
     bm25_hits = sum(
@@ -286,20 +372,24 @@ def _log_retrieval_telemetry(
             "dist": round(float(r.get("distance") or 0.0), 4),
             "bm25": round(float(r.get("bm25_score") if r.get("bm25_score") is not None else (r.get("kw_score") or 0.0)), 4),
             "rrf": round(float(r.get("rrf_score") or 0.0), 5),
+            "rrk": round(float(r["rerank_score"]), 3) if r.get("rerank_score") is not None else None,
             "d_rnk": r.get("dense_rank"),
             "b_rnk": r.get("bm25_rank"),
         }
         for r in raw_rows[:min(len(raw_rows), 8)]
     ]
+    effective_pool = len(raw_rows) if pool_count is None else int(pool_count)
     logger.info(
         "retrieval mode=%s docs=%d k=%d qlen=%d expand=%s cutoff=%s "
-        "raw=%d bm25_hits=%d dropped=%d returned=%d top=%s",
+        "pool=%d reranked=%s raw=%d bm25_hits=%d dropped=%d returned=%d top=%s",
         mode,
         doc_count,
         k,
         query_len,
         expand_context,
         apply_cutoff,
+        effective_pool,
+        reranked,
         len(raw_rows),
         bm25_hits,
         cutoff_dropped,
@@ -350,6 +440,10 @@ def retrieve_chunks(
             )
             return full_rows
 
+    settings = get_settings()
+    use_reranker = bool(getattr(settings, "reranker_enabled", False))
+    pool_limit = max(k, int(getattr(settings, "reranker_candidate_pool", 24))) if use_reranker else k
+
     with embedding_lock:
         vector = embeddings().embed_query(search_query)
     try:
@@ -357,7 +451,7 @@ def retrieve_chunks(
             owner_id,
             vector,
             document_ids,
-            k,
+            pool_limit,
             query_text=search_query,
             public_only=public_only,
         )
@@ -378,6 +472,20 @@ def retrieve_chunks(
         )
         return rows
 
+    pool_count = len(rows)
+    reranked = False
+    if use_reranker and len(rows) > 1:
+        try:
+            from services.models import rerank as _rerank
+
+            rows = _rerank(search_query, rows, limit=k)
+            reranked = any(r.get("rerank_score") is not None for r in rows)
+        except Exception as exc:
+            logger.warning("Reranker step skipped (%s); using RRF order", type(exc).__name__)
+            rows = rows[:k]
+    else:
+        rows = rows[:k]
+
     raw_rows = list(rows)
     cutoff_dropped = 0
     if apply_cutoff:
@@ -395,6 +503,8 @@ def retrieve_chunks(
                 cutoff_dropped=cutoff_dropped,
                 returned_rows=[],
                 mode="hybrid",
+                pool_count=pool_count,
+                reranked=reranked,
             )
             return []
 
@@ -411,6 +521,8 @@ def retrieve_chunks(
             cutoff_dropped=cutoff_dropped,
             returned_rows=rows,
             mode="hybrid",
+            pool_count=pool_count,
+            reranked=reranked,
         )
         return rows
 
@@ -443,13 +555,13 @@ def retrieve_chunks(
             return True
 
         # Keep ranked hits in relevance order; insert a heading's continuation right after it.
+        expand_set = {(str(d), int(lo)) for d, lo, _ in expanded_ranges}
         for r in rows:
             if not _append_if_room(r):
                 break
             doc_key = str(r["document_id"])
             ord_i = int(r["ordinal"])
-            content = str(r.get("content") or "")
-            if _is_heading_only_text(content) or re.search(r"(?m)^#{1,6}\s+[^\n]+\s*\Z", content):
+            if (doc_key, ord_i) in expand_set:
                 cont = neighbors_by_doc.get(doc_key, {}).get(ord_i + 1)
                 if cont is not None:
                     _append_if_room(cont)
@@ -463,8 +575,20 @@ def retrieve_chunks(
             cutoff_dropped=cutoff_dropped,
             returned_rows=merged,
             mode="hybrid_expanded",
+            pool_count=pool_count,
+            reranked=reranked,
         )
         return merged
+
+    # Enforce max_context_chars even when no neighbor expansion ranges triggered.
+    bounded: list[dict] = []
+    used_chars = 0
+    for r in rows:
+        clen = len(str(r.get("content") or ""))
+        if bounded and used_chars + clen > max_context_chars:
+            break
+        bounded.append(r)
+        used_chars += clen
 
     _log_retrieval_telemetry(
         doc_count=len(document_ids),
@@ -474,10 +598,12 @@ def retrieve_chunks(
         apply_cutoff=apply_cutoff,
         raw_rows=raw_rows,
         cutoff_dropped=cutoff_dropped,
-        returned_rows=rows,
+        returned_rows=bounded,
         mode="hybrid",
+        pool_count=pool_count,
+        reranked=reranked,
     )
-    return rows
+    return bounded
 
 
 def _build_augmented_prompt(context: str, question: str, history_text: str, system_instructions: str = ""):
@@ -491,6 +617,91 @@ def _build_augmented_prompt(context: str, question: str, history_text: str, syst
         history=history_text,
         guidance=extra,
     )
+
+
+_TRANSIENT_LLM_MARKERS = (
+    "503",
+    "429",
+    "500",
+    "502",
+    "504",
+    "unavailable",
+    "resource_exhausted",
+    "deadline_exceeded",
+    "high demand",
+    "overloaded",
+    "rate limit",
+    "quota",
+    "temporarily",
+)
+
+BUSY_MODEL_MESSAGE = (
+    "The AI model is temporarily experiencing high demand. "
+    "Please try again in a few seconds."
+)
+
+
+def _is_transient_llm_error(exc: Exception) -> bool:
+    status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    if status in {429, 500, 502, 503, 504}:
+        return True
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _TRANSIENT_LLM_MARKERS)
+
+
+def _call_llm_once(model_obj, prompt, *, stream: bool) -> str:
+    if stream and hasattr(model_obj, "stream"):
+        parts: list[str] = []
+        for chunk in model_obj.stream(prompt):
+            text = extract_text(getattr(chunk, "content", chunk))
+            if text:
+                parts.append(text)
+        return "".join(parts)
+    return extract_text(generate_answer(model_obj, prompt))
+
+
+def _invoke_llm_with_resilience(primary_llm, prompt, *, stream: bool) -> str:
+    """Retry transient 503/429 spikes with backoff + jitter, then fail over to GEMINI_FALLBACK_MODELS."""
+    import random
+    import time
+
+    from services import models
+
+    candidates: list[tuple[str, object, int]] = [("primary", primary_llm, 2)]
+    for fb_name, fb_model in models.fallback_llms():
+        candidates.append((fb_name, fb_model, 1))
+
+    last_exc: Exception | None = None
+    for label, model_obj, retries in candidates:
+        for attempt in range(retries + 1):
+            try:
+                return _call_llm_once(model_obj, prompt, stream=stream)
+            except GeneratorExit:
+                raise
+            except Exception as exc:
+                last_exc = exc
+                if not _is_transient_llm_error(exc):
+                    raise
+                if attempt < retries:
+                    delay = (0.6 * (2 ** attempt)) + random.uniform(0.05, 0.35)
+                    logger.warning(
+                        "Transient LLM error on model=%s attempt=%d/%d (%s); retrying in %.2fs",
+                        label,
+                        attempt + 1,
+                        retries + 1,
+                        type(exc).__name__,
+                        delay,
+                    )
+                    time.sleep(delay)
+                else:
+                    logger.warning(
+                        "Model=%s exhausted %d attempt(s) on transient error (%s); trying next fallback if configured",
+                        label,
+                        retries + 1,
+                        type(exc).__name__,
+                    )
+    assert last_exc is not None
+    raise last_exc
 
 
 def run_rag_answer(
@@ -565,13 +776,14 @@ def run_rag_answer(
             try:
                 from services.asset_service import collect_and_sign_assets, is_visual_query
 
-                if is_visual_query(standalone_query):
+                if is_visual_query(standalone_query) or is_visual_query(question):
                     fallback_assets = collect_and_sign_assets(
                         owner_id,
                         standalone_query,
                         [],
                         document_ids,
                         public_only=public_channel,
+                        raw_query=question,
                     )
             except Exception:
                 logger.warning("Visual asset fallback lookup failed", exc_info=True)
@@ -616,9 +828,11 @@ def run_rag_answer(
 
     prompt = _build_augmented_prompt(context, question, history_text, system_instructions)
     try:
-        raw_answer = extract_text(generate_answer(llm_model, prompt))
-    except Exception:
+        raw_answer = _invoke_llm_with_resilience(llm_model, prompt, stream=False)
+    except Exception as exc:
         logger.exception("Answer generation failed")
+        if _is_transient_llm_error(exc):
+            raise HTTPException(503, BUSY_MODEL_MESSAGE) from None
         raise HTTPException(502, "Model provider failed; retry or inspect provider quota") from None
 
     validation = validate_output_text(raw_answer, public_channel=public_channel)
@@ -653,6 +867,7 @@ def run_rag_answer(
                 sources,
                 document_ids,
                 public_only=public_channel,
+                raw_query=question,
             )
         except Exception:
             logger.warning("Asset signing failed; returning answer without visual attachments", exc_info=True)
@@ -752,12 +967,37 @@ def iter_rag_answer_chunks(
             yield "error", {"detail": "Knowledge base lookup failed. Please try again."}
             return
         if not sources:
+            fallback_assets: list[dict] = []
+            try:
+                from services.asset_service import collect_and_sign_assets, is_visual_query
+
+                if is_visual_query(standalone_query) or is_visual_query(question):
+                    fallback_assets = collect_and_sign_assets(
+                        owner_id,
+                        standalone_query,
+                        [],
+                        document_ids,
+                        public_only=public_channel,
+                        raw_query=question,
+                    )
+            except Exception:
+                logger.warning("Visual asset fallback lookup failed during stream", exc_info=True)
             if not _check_reauthorization(reauthorize_fn, "before_delivery"):
                 yield "error", {"detail": SAFE_UNAVAILABLE_MESSAGE}
                 return
-            yield "meta", {"sources": [], "intent": intent}
-            yield "token", empty_message
-            yield "done", {"answer": empty_message, "sources": [], "source_provenance": [{"kind": "no_source"}], "intent": intent}
+            if not fallback_assets:
+                yield "meta", {"sources": [], "intent": intent}
+                yield "token", empty_message
+                yield "done", {"answer": empty_message, "sources": [], "source_provenance": [{"kind": "no_source"}], "intent": intent}
+                return
+            asset_list_desc = ", ".join(
+                f"{a['title']}" + (f" (page {a['page']})" if a.get("page") is not None else "")
+                for a in fallback_assets
+            )
+            msg = f"Here are the matching visuals from your documents: {asset_list_desc}."
+            yield "meta", {"sources": [], "assets": fallback_assets, "intent": intent}
+            yield "token", msg
+            yield "done", {"answer": msg, "sources": [], "assets": fallback_assets, "source_provenance": [{"kind": "no_source"}], "intent": intent}
             return
         context = format_sources_context(sources)
     else:
@@ -773,27 +1013,17 @@ def iter_rag_answer_chunks(
 
     yield "progress", {"stage": "generating"}
     prompt = _build_augmented_prompt(context, question, history_text, system_instructions)
-    parts: list[str] = []
     try:
-        if hasattr(llm_model, "stream"):
-            for chunk in llm_model.stream(prompt):
-                text = extract_text(getattr(chunk, "content", chunk))
-                if text:
-                    parts.append(text)
-        else:
-            from rag_pipeline.Generation import generate_answer
-            full = extract_text(generate_answer(llm_model, prompt))
-            if full:
-                parts.append(full)
+        full_answer = _invoke_llm_with_resilience(llm_model, prompt, stream=True).strip() or empty_message
     except GeneratorExit:
         raise
-    except Exception:
+    except Exception as exc:
         logger.exception("Streaming answer generation failed")
-        yield "error", {"detail": "The assistant encountered an error generating a response. Please retry."}
+        detail = BUSY_MODEL_MESSAGE if _is_transient_llm_error(exc) else "The assistant encountered an error generating a response. Please retry."
+        yield "error", {"detail": detail}
         return
 
     yield "progress", {"stage": "validating"}
-    full_answer = "".join(parts).strip() or empty_message
     validation = validate_output_text(full_answer, public_channel=public_channel)
     if not _check_reauthorization(reauthorize_fn, "before_delivery"):
         yield "error", {"detail": SAFE_UNAVAILABLE_MESSAGE}
@@ -815,6 +1045,7 @@ def iter_rag_answer_chunks(
                 sources,
                 document_ids,
                 public_only=public_channel,
+                raw_query=question,
             )
         except Exception:
             logger.warning("Asset signing failed during stream; continuing without attachments", exc_info=True)

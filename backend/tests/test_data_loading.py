@@ -93,6 +93,18 @@ class DataLoadingTests(unittest.TestCase):
         self.assertNotIn("images", arguments)
         self.assertIs(arguments["text"][0]["content"][0]["image"], image.convert.return_value)
 
+    def test_clean_extracted_text_dehyphenates_and_dedups_adjacent_sentences(self):
+        raw = (
+            "LLMs show impres- sive domain- specific calcu- lation. "
+            "Repeated sentence for testing deduplication. "
+            "Repeated sentence for testing deduplication."
+        )
+        cleaned = loader.clean_extracted_text(raw)
+        self.assertIn("impressive", cleaned)
+        self.assertIn("domain-specific", cleaned)
+        self.assertIn("calculation", cleaned)
+        self.assertEqual(cleaned.count("Repeated sentence for testing deduplication."), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

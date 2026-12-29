@@ -784,18 +784,31 @@ def _user_message_bubble(msg: ChatMessage) -> rx.Component:
             rx.cond(
                 ~is_editing,
                 rx.hstack(
-                    rx.text(msg.created_at, size="1", color=rx.color("gray", 9), margin_right="4px"),
                     rx.tooltip(
-                        rx.icon_button(rx.icon("pencil", size=13), size="1", variant="ghost", color_scheme="gray", on_click=AppState.start_edit_message(msg.id, msg.content)),
+                        rx.icon_button(
+                            rx.cond(
+                                AppState.copied_message_id == msg.id,
+                                rx.icon("check-check", size=13),
+                                rx.icon("copy", size=13),
+                            ),
+                            size="1",
+                            variant="ghost",
+                            color_scheme=rx.cond(AppState.copied_message_id == msg.id, "green", "gray"),
+                            aria_label="Copy question",
+                            on_click=AppState.copy_message_text(msg.id, msg.content, "Question copied"),
+                        ),
+                        content=rx.cond(AppState.copied_message_id == msg.id, "Copied", "Copy question"),
+                    ),
+                    rx.tooltip(
+                        rx.icon_button(
+                            rx.icon("pencil", size=13),
+                            size="1",
+                            variant="ghost",
+                            color_scheme="gray",
+                            aria_label="Edit & re-run",
+                            on_click=AppState.start_edit_message(msg.id, msg.content),
+                        ),
                         content="Edit & re-run",
-                    ),
-                    rx.tooltip(
-                        rx.icon_button(rx.icon("copy", size=13), size="1", variant="ghost", color_scheme="gray", on_click=AppState.copy_text(msg.content, "Question copied")),
-                        content="Copy question",
-                    ),
-                    rx.tooltip(
-                        rx.icon_button(rx.icon("corner-down-left", size=13), size="1", variant="ghost", color_scheme="gray", on_click=AppState.reuse_question(msg.content)),
-                        content="Reuse in composer",
                     ),
                     spacing="2",
                     align="center",
@@ -1038,14 +1051,6 @@ def _assistant_message_bubble(msg: ChatMessage) -> rx.Component:
             ),
         ),
         rx.cond(
-            (msg.rewritten_query != "") & (~msg.is_typing),
-            rx.text(
-                f"Searched as: \"{msg.rewritten_query}\"",
-                size="1",
-                color=rx.color("gray", 9),
-            ),
-        ),
-        rx.cond(
             (msg.unique_sources.length() > 0) & msg.show_citations & (~msg.is_typing),
             rx.vstack(
                 rx.text("Referenced sources — click to view the exact passages used:", size="1", color=rx.color("gray", 10)),
@@ -1064,51 +1069,134 @@ def _assistant_message_bubble(msg: ChatMessage) -> rx.Component:
                 align="center",
             ),
             rx.hstack(
-                rx.hstack(
-                    rx.badge(rx.cond(msg.mode == "retrieve", "Source Search", "Smart Answer"), size="1", variant="soft", color_scheme="orange"),
-                    rx.text(msg.created_at, size="1", color=rx.color("gray", 9)),
-                    spacing="2",
-                    align="center",
+                rx.tooltip(
+                    rx.icon_button(
+                        rx.cond(
+                            AppState.copied_message_id == msg.id,
+                            rx.icon("check-check", size=13),
+                            rx.icon("copy", size=13),
+                        ),
+                        size="1",
+                        variant="ghost",
+                        color_scheme=rx.cond(AppState.copied_message_id == msg.id, "green", "gray"),
+                        aria_label="Copy answer",
+                        on_click=AppState.copy_message_text(msg.id, msg.content, "Answer copied"),
+                    ),
+                    content=rx.cond(AppState.copied_message_id == msg.id, "Copied", "Copy answer"),
                 ),
-                rx.hstack(
-                    rx.tooltip(rx.icon_button(rx.icon("copy", size=13), size="1", variant="ghost", color_scheme="gray", on_click=AppState.copy_text(msg.content, "Answer copied")), content="Copy answer"),
-                    rx.tooltip(
+                rx.tooltip(
+                    rx.icon_button(
+                        rx.icon("thumbs-up", size=13),
+                        size="1",
+                        variant="ghost",
+                        color_scheme=rx.cond(msg.feedback == "up", "green", "gray"),
+                        aria_label="Helpful",
+                        on_click=AppState.set_message_feedback(msg.id, "up"),
+                    ),
+                    content="Helpful",
+                ),
+                rx.tooltip(
+                    rx.icon_button(
+                        rx.icon("thumbs-down", size=13),
+                        size="1",
+                        variant="ghost",
+                        color_scheme=rx.cond(msg.feedback == "down", "red", "gray"),
+                        aria_label="Needs improvement",
+                        on_click=AppState.set_message_feedback(msg.id, "down"),
+                    ),
+                    content="Needs improvement",
+                ),
+                rx.dropdown_menu.root(
+                    rx.dropdown_menu.trigger(
                         rx.icon_button(
-                            rx.cond(AppState.rewinding_message_id == msg.id, rx.spinner(size="1"), rx.icon("refresh-cw", size=13)),
+                            rx.cond(
+                                AppState.rewinding_message_id == msg.id,
+                                rx.spinner(size="1"),
+                                rx.icon("ellipsis", size=14),
+                            ),
                             size="1",
                             variant="ghost",
                             color_scheme="gray",
-                            disabled=AppState.is_thinking | AppState.is_typing | (AppState.rewinding_message_id == msg.id),
-                            on_click=AppState.regenerate_answer(msg.id),
-                        ),
-                        content="Regenerate",
-                    ),
-                    rx.tooltip(rx.icon_button(rx.icon("thumbs-up", size=13), size="1", variant="ghost", color_scheme=rx.cond(msg.feedback == "up", "green", "gray"), on_click=AppState.set_message_feedback(msg.id, "up")), content="Helpful"),
-                    rx.tooltip(rx.icon_button(rx.icon("thumbs-down", size=13), size="1", variant="ghost", color_scheme=rx.cond(msg.feedback == "down", "red", "gray"), on_click=AppState.set_message_feedback(msg.id, "down")), content="Needs improvement"),
-                    rx.cond(
-                        msg.unique_sources.length() > 0,
-                        rx.button(
-                            rx.icon("book-open", size=12),
-                            rx.cond(
-                                msg.unique_sources.length() == 1,
-                                "1 source",
-                                f"{msg.unique_sources.length()} sources",
-                            ),
-                            rx.cond(msg.show_citations, rx.icon("chevron-up", size=12), rx.icon("chevron-down", size=12)),
-                            size="1",
-                            variant=rx.cond(msg.show_citations, "soft", "ghost"),
-                            color_scheme=rx.cond(msg.show_citations, "orange", "gray"),
-                            radius="full",
-                            on_click=AppState.toggle_message_citations(msg.id),
+                            aria_label="More actions",
+                            title="More actions",
                             cursor="pointer",
                         ),
                     ),
-                    spacing="2",
-                    align="center",
+                    rx.dropdown_menu.content(
+                        rx.vstack(
+                            rx.hstack(
+                                rx.text("Mode", size="1", color=rx.color("gray", 10), min_width="40px"),
+                                rx.spacer(),
+                                rx.badge(
+                                    rx.cond(msg.mode == "retrieve", "Source Search", "Smart Answer"),
+                                    size="1",
+                                    variant="soft",
+                                    color_scheme="orange",
+                                ),
+                                spacing="3",
+                                width="100%",
+                                align="center",
+                            ),
+                            rx.hstack(
+                                rx.text("Time", size="1", color=rx.color("gray", 10), min_width="40px"),
+                                rx.spacer(),
+                                rx.text(
+                                    rx.cond(msg.display_time != "", msg.display_time, msg.created_at),
+                                    size="1",
+                                    weight="medium",
+                                    color=rx.color("gray", 12),
+                                    white_space="nowrap",
+                                ),
+                                spacing="3",
+                                width="100%",
+                                align="center",
+                            ),
+                            spacing="2",
+                            padding_x="8px",
+                            padding_y="6px",
+                            width="100%",
+                        ),
+                        rx.dropdown_menu.separator(),
+                        rx.dropdown_menu.item(
+                            rx.hstack(
+                                rx.icon("refresh-cw", size=13),
+                                rx.text("Retry", size="2"),
+                                spacing="2",
+                                align="center",
+                            ),
+                            disabled=AppState.is_thinking | AppState.is_typing | (AppState.rewinding_message_id == msg.id),
+                            on_click=AppState.regenerate_answer(msg.id),
+                        ),
+                        rx.cond(
+                            msg.unique_sources.length() > 0,
+                            rx.dropdown_menu.item(
+                                rx.hstack(
+                                    rx.icon("book-open", size=13),
+                                    rx.text(
+                                        rx.cond(
+                                            msg.unique_sources.length() == 1,
+                                            rx.cond(msg.show_citations, "Hide 1 source", "1 source"),
+                                            rx.cond(
+                                                msg.show_citations,
+                                                f"Hide {msg.unique_sources.length()} sources",
+                                                f"{msg.unique_sources.length()} sources",
+                                            ),
+                                        ),
+                                        size="2",
+                                    ),
+                                    spacing="2",
+                                    align="center",
+                                ),
+                                on_click=AppState.toggle_message_citations(msg.id),
+                            ),
+                        ),
+                        size="2",
+                        align="start",
+                        min_width="210px",
+                    ),
                 ),
-                spacing="4",
+                spacing="2",
                 align="center",
-                wrap="wrap",
                 padding_top="6px",
             ),
         ),
@@ -1120,8 +1208,40 @@ def _assistant_message_bubble(msg: ChatMessage) -> rx.Component:
     )
 
 
+def _day_divider(label: str) -> rx.Component:
+    return rx.hstack(
+        rx.box(
+            flex="1",
+            height="1px",
+            background="linear-gradient(to right, transparent, var(--gray-a6))",
+        ),
+        rx.text(
+            label,
+            size="1",
+            weight="medium",
+            color=rx.color("gray", 10),
+            white_space="nowrap",
+            padding_x="10px",
+        ),
+        rx.box(
+            flex="1",
+            height="1px",
+            background="linear-gradient(to left, transparent, var(--gray-a6))",
+        ),
+        width="100%",
+        align="center",
+        padding_y="10px",
+    )
+
+
 def _message_item(msg: ChatMessage) -> rx.Component:
-    return rx.cond(msg.role == "user", _user_message_bubble(msg), _assistant_message_bubble(msg))
+    return rx.vstack(
+        rx.cond(msg.date_divider != "", _day_divider(msg.date_divider)),
+        rx.cond(msg.role == "user", _user_message_bubble(msg), _assistant_message_bubble(msg)),
+        spacing="2",
+        width="100%",
+        align="stretch",
+    )
 
 
 def chat_page() -> rx.Component:
@@ -1212,6 +1332,10 @@ def chat_page() -> rx.Component:
                         on_click=AppState.export_chat_markdown_file,
                     ),
                     rx.dropdown_menu.separator(),
+                    rx.dropdown_menu.item(
+                        rx.hstack(rx.icon("copy", size=14), rx.text("Copy Text (.txt)"), spacing="2", align="center"),
+                        on_click=AppState.export_chat_text,
+                    ),
                     rx.dropdown_menu.item(
                         rx.hstack(rx.icon("copy", size=14), rx.text("Copy Markdown"), spacing="2", align="center"),
                         on_click=AppState.export_chat_markdown,
@@ -1311,7 +1435,7 @@ def chat_page() -> rx.Component:
                     rx.cond(
                         AppState.thread_messages_loading & (AppState.active_messages.length() == 0),
                         chat_messages_skeleton(),
-                        rx.foreach(AppState.active_messages, _message_item),
+                        rx.foreach(AppState.display_messages, _message_item),
                     ),
                     rx.cond(
                         AppState.is_thinking,
