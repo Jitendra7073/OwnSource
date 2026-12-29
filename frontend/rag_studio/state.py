@@ -8,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import re
 import tempfile
 import time
@@ -16,6 +17,7 @@ from uuid import uuid4
 
 import reflex as rx
 
+from rag_studio.meta import chat_meta, document_meta, job_meta, sync_browser_meta
 from rag_studio.api_client import (
     ApiResult,
     DOCUMENT_FORMATS,
@@ -29,9 +31,13 @@ YOUTUBE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 _FRONTEND_ROOT = Path(__file__).resolve().parents[1]
 _MAX_FRONTEND_UPLOAD_BYTES = 10 * 1024 * 1024  # Matches Cloudinary Free-tier cap (10 MiB); synced from /v1/documents/limits
 _MAX_FRONTEND_RAW_SPLIT_BYTES = 50 * 1024 * 1024  # Hard cap for user-confirmed split / RAG-only uploads (50 MiB)
+_SUPPORTED_AUTH_METHODS = frozenset({"email", "google", "github"})
+_LAST_AUTH_COOKIE_MAX_AGE_SEC = 30 * 24 * 60 * 60  # 30 days
 _PENDING_OVERSIZE_DIR = Path(tempfile.gettempdir()) / "rag_studio_pending_uploads"
 _PENDING_OVERSIZE_UPLOADS: dict[str, dict] = {}
+_STAGED_UPLOAD_PATHS: dict[str, dict] = {}
 _PENDING_TTL_SEC = 600
+_UPLOAD_VISIBLE_TILE_LIMIT = 5
 _REFRESH_LOCKS: dict[str, asyncio.Lock] = {}
 
 
@@ -42,6 +48,127 @@ def _cleanup_stale_pending_uploads() -> None:
         entry = _PENDING_OVERSIZE_UPLOADS.pop(key, None)
         if entry and entry.get("path"):
             Path(entry["path"]).unlink(missing_ok=True)
+
+
+def _format_file_size(num_bytes: int) -> str:
+    size = max(0, int(num_bytes or 0))
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.1f} KB"
+    return f"{size / (1024 * 1024):.1f} MB"
+
+
+def _classify_upload_kind(suffix: str) -> str:
+    ext = (suffix or "").lower()
+    if ext in IMAGE_FORMATS:
+        return "image"
+    if ext == ".pdf":
+        return "pdf"
+    if ext in TEXT_FORMATS or ext in {".md", ".markdown", ".csv", ".html", ".htm", ".adoc", ".asciidoc", ".vtt"}:
+        return "text"
+    if ext in {".doc", ".docx", ".ppt", ".pptx", ".xls", ".xlsx"}:
+        return "office"
+    return "file"
+
+
+def _extract_docx_preview(path: Path, max_chars: int = 10_000) -> str:
+    """Bounded plain-text preview for .docx files using the already-installed python-docx."""
+    try:
+        from docx import Document
+    except ImportError:
+        return ""
+    doc = Document(str(path))
+    parts: list[str] = []
+    total = 0
+    for para in doc.paragraphs:
+        text = (para.text or "").strip()
+        if not text:
+            continue
+        parts.append(text)
+        total += len(text) + 2
+        if total >= max_chars:
+            break
+    if total < max_chars:
+        for table in doc.tables[:5]:
+            for row in table.rows[:30]:
+                line = " | ".join((cell.text or "").strip().replace("\n", " ") for cell in row.cells)
+                if line.strip(" |"):
+                    parts.append(line)
+                    total += len(line) + 2
+                if total >= max_chars:
+                    break
+            if total >= max_chars:
+                break
+    preview = "\n\n".join(parts)
+    if len(preview) > max_chars:
+        preview = preview[:max_chars].rstrip() + "\n\n… (preview truncated)"
+    return preview
+
+
+def _validate_staged_file(path: Path, filename: str) -> str | None:
+    """Fast client-side pre-check mirroring backend ingestion_guard before staging."""
+    import zipfile
+
+    suffix = path.suffix.lower()
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return f"'{filename}' could not be read."
+    if size == 0:
+        return f"'{filename}' is empty. Please select a valid document."
+    if suffix == ".pdf":
+        with path.open("rb") as fh:
+            head = fh.read(8)
+        if not head.startswith(b"%PDF-"):
+            return f"'{filename}' does not match the PDF format. Please verify the original file."
+    elif suffix in {".docx", ".pptx", ".xlsx"}:
+        required = {
+            ".docx": ("[Content_Types].xml", "word/document.xml"),
+            ".pptx": ("[Content_Types].xml", "ppt/presentation.xml"),
+            ".xlsx": ("[Content_Types].xml", "xl/workbook.xml"),
+        }[suffix]
+        try:
+            with zipfile.ZipFile(path, "r") as zf:
+                infos = zf.infolist()
+                if len(infos) > 10_000:
+                    return f"'{filename}' contains too many archive entries."
+                total = 0
+                names_lower: set[str] = set()
+                for info in infos:
+                    norm = info.filename.replace("\\", "/")
+                    if info.filename.startswith(("/", "\\")) or ".." in Path(norm).parts:
+                        return f"'{filename}' contains an unsafe archive path."
+                    lname = norm.lower()
+                    if lname.endswith(("vbaproject.bin", "vbadata.xml")):
+                        return f"'{filename}' contains macros and cannot be uploaded."
+                    names_lower.add(lname)
+                    total += max(0, info.file_size)
+                    if total > 200 * 1024 * 1024:
+                        return f"'{filename}' exceeds safe uncompressed size limits."
+                if total / max(1, size) > 100.0:
+                    return f"'{filename}' exceeds safe compression ratio limits."
+                if any(req.lower() not in names_lower for req in required):
+                    return f"'{filename}' does not appear to be a valid {suffix.upper().lstrip('.')} document."
+        except (zipfile.BadZipFile, EOFError, OSError, RuntimeError):
+            return f"'{filename}' appears to be damaged or incomplete. Please re-save and try again."
+    elif suffix in IMAGE_FORMATS:
+        try:
+            from PIL import Image
+
+            with Image.open(path) as img:
+                w, h = img.size
+                if w * h > 25_000_000:
+                    return f"'{filename}' exceeds the maximum image resolution ceiling."
+                img.verify()
+        except Exception:
+            return f"'{filename}' appears to be a damaged or unsupported image."
+    elif suffix in TEXT_FORMATS or suffix in {".md", ".markdown", ".csv", ".html", ".htm", ".adoc", ".asciidoc", ".vtt"}:
+        with path.open("rb") as fh:
+            sample = fh.read(8192)
+        if not sample.startswith((b"\xff\xfe", b"\xfe\xff")) and b"\x00" in sample:
+            return f"'{filename}' contains binary data and does not match a text document."
+    return None
 
 
 def _get_refresh_lock(token_key: str) -> asyncio.Lock:
@@ -78,7 +205,16 @@ def _load_backend_url() -> str:
     return _read_env_key(_FRONTEND_ROOT / ".env", "RAG_BACKEND_URL").strip() or "http://127.0.0.1:8000"
 
 
+def _load_last_auth_cookie_secure() -> bool:
+    for key in ("FRONTEND_BASE_URL", "REFLEX_FRONTEND_URL"):
+        val = (os.getenv(key, "") or _read_env_key(_FRONTEND_ROOT / ".env", key)).strip().lower()
+        if val.startswith("https://"):
+            return True
+    return False
+
+
 DEFAULT_BACKEND_URL = _load_backend_url()
+_LAST_AUTH_COOKIE_SECURE = _load_last_auth_cookie_secure()
 
 BACKEND_ENV_TEMPLATE = """FRONTEND_BASE_URL=http://localhost:3000
 OAUTH_ENABLED_PROVIDERS=google,github
@@ -142,6 +278,19 @@ def _stage_to_step(stage: str, state: str) -> int:
 
 
 @dataclass
+class StagedUploadFile:
+    id: str = ""
+    name: str = ""
+    suffix: str = ""
+    kind: str = "file"
+    size_label: str = ""
+    size_bytes: int = 0
+    content_type: str = "application/octet-stream"
+    preview_url: str = ""
+    text_preview: str = ""
+
+
+@dataclass
 class PreviewPartItem:
     part: int = 1
     page_start: int = 1
@@ -168,6 +317,48 @@ class DocumentItem:
     chunk_size: int = 1000
     chunk_overlap: int = 200
     options_json: str = "{}"
+    job_id: str = ""
+    job_state: str = ""
+    job_stage: str = ""
+    job_stage_label: str = ""
+    job_progress: int = 0
+    job_work_count: str = ""
+    job_error: str = ""
+    has_determinate_progress: bool = False
+    bulk_busy: bool = False
+    is_selected: bool = False
+
+
+@dataclass
+class BulkOperationItem:
+    operation_id: str = ""
+    action: str = "move_to_trash"
+    state: str = "queued"
+    total: int = 0
+    processed: int = 0
+    succeeded: int = 0
+    skipped: int = 0
+    failed: int = 0
+    pending_cleanup: int = 0
+    progress_percent: int = 0
+    title: str = ""
+    summary: str = ""
+    is_active: bool = True
+    is_terminal: bool = False
+    last_error: str = ""
+    created_at: str = ""
+    updated_at: str = ""
+    completed_at: str = ""
+
+
+@dataclass
+class BulkFailedItem:
+    document_id: str = ""
+    document_name: str = ""
+    state: str = "failed"
+    error_code: str = ""
+    error_message: str = ""
+    attempts: int = 0
 
 
 @dataclass
@@ -220,6 +411,23 @@ class SourceGroup:
 
 
 @dataclass
+class AssetItem:
+    asset_id: str = ""
+    document_id: str = ""
+    document_name: str = "Document"
+    asset_type: str = "unknown"
+    title: str = "Document visual"
+    caption: str = ""
+    page_label: str = ""
+    width: int = 0
+    height: int = 0
+    mime_type: str = "image/png"
+    url: str = ""
+    download_url: str = ""
+    unavailable: bool = False
+
+
+@dataclass
 class ChatMessage:
     id: str = ""
     ordinal: int = 0
@@ -236,6 +444,7 @@ class ChatMessage:
     show_thought: bool = False
     sources: list[SourceCitation] = field(default_factory=list)
     unique_sources: list[SourceGroup] = field(default_factory=list)
+    assets: list[AssetItem] = field(default_factory=list)
 
 
 @dataclass
@@ -258,16 +467,45 @@ class RequestMarker:
     is_latest: bool = False
 
 
+_STAGE_LABELS: dict[str, str] = {
+    "queued": "Queued",
+    "starting": "Starting",
+    "storing": "Storing file",
+    "parsing": "Extracting content",
+    "describing_assets": "Analyzing images",
+    "transcript": "Fetching transcript",
+    "screening": "Screening content",
+    "chunking": "Chunking",
+    "embedding": "Generating embeddings",
+    "publishing": "Saving to index",
+    "complete": "Complete",
+}
+
+
 def _doc_from_dict(row: dict) -> DocumentItem:
     options = row.get("options") or {}
     if not isinstance(options, dict):
         options = {}
     parts = row.get("storage_parts") or []
+    doc_state = str(row.get("state", "pending"))
+    job_state = str(row.get("job_state") or "")
+    job_stage = "queued" if job_state == "queued" else str(row.get("job_stage") or ("queued" if doc_state == "pending" else ""))
+    detail = row.get("job_progress_detail") or {}
+    if not isinstance(detail, dict):
+        detail = {}
+    raw_progress = int(row.get("job_progress") or 0) if job_state == "running" else (100 if doc_state == "ready" else 0)
+    # Never report 100% until document indexing is confirmed ready in the DB.
+    if doc_state != "ready":
+        raw_progress = max(0, min(99, raw_progress))
+    total = int(detail.get("total") or 0) if job_state == "running" else 0
+    completed = int(detail.get("completed") or 0) if total else 0
+    unit = str(detail.get("unit") or "items") if total else ""
+    work_count = f"{completed:,} / {total:,} {unit}" if total else ""
     return DocumentItem(
         id=str(row.get("id", "")),
         name=str(row.get("name", "Untitled")),
         source_type=str(row.get("source_type", "file")),
-        state=str(row.get("state", "pending")),
+        state=doc_state,
         cloud_public_id=str(row.get("cloud_public_id") or ""),
         storage_mode=str(row.get("storage_mode") or "single"),
         part_count=len(parts) if isinstance(parts, list) else 0,
@@ -279,6 +517,87 @@ def _doc_from_dict(row: dict) -> DocumentItem:
         chunk_size=int(options.get("chunk_size", 1000)),
         chunk_overlap=int(options.get("chunk_overlap", 200)),
         options_json=json.dumps(options, indent=2),
+        job_id=str(row.get("job_id") or ""),
+        job_state=job_state,
+        job_stage=job_stage,
+        job_stage_label=_STAGE_LABELS.get(job_stage, job_stage.replace("_", " ").title() if job_stage else "Queued"),
+        job_progress=raw_progress,
+        job_work_count=work_count,
+        job_error=str(row.get("job_error") or ""),
+        has_determinate_progress=(job_state == "running" and raw_progress > 0),
+        bulk_busy=bool(row.get("bulk_busy", False)),
+    )
+
+
+_BULK_ACTIVE_STATES = frozenset({"queued", "processing", "pending_cleanup"})
+
+
+def _bulk_summary_text(action: str, state: str, total: int, succeeded: int, skipped: int, failed: int, pending_cleanup: int) -> str:
+    verb = "moved to Trash" if action == "move_to_trash" else "permanently deleted"
+    removed_verb = "removed" if action == "permanent_delete" else verb
+    if state == "queued":
+        return f"Queued · {total:,} {'document' if total == 1 else 'documents'}"
+    if state == "processing":
+        return f"{succeeded + skipped + failed + pending_cleanup:,} of {total:,} processed"
+    if state == "pending_cleanup":
+        base = f"{succeeded + pending_cleanup:,} {'document' if (succeeded + pending_cleanup) == 1 else 'documents'} {removed_verb}."
+        return f"{base} Storage cleanup is pending for {pending_cleanup:,}."
+    parts: list[str] = []
+    if succeeded:
+        parts.append(f"{succeeded:,} {'document' if succeeded == 1 else 'documents'} {verb}.")
+    if skipped:
+        parts.append(f"{skipped:,} skipped.")
+    if failed:
+        parts.append(f"{failed:,} failed.")
+    if not parts:
+        return f"Operation finished ({state.replace('_', ' ')})."
+    return " ".join(parts)
+
+
+def _bulk_op_from_dict(row: dict) -> BulkOperationItem:
+    action = str(row.get("action") or "move_to_trash")
+    state = str(row.get("state") or row.get("status") or "queued")
+    total = max(0, int(row.get("total") or 0))
+    processed = max(0, int(row.get("processed") or 0))
+    succeeded = max(0, int(row.get("succeeded") or 0))
+    skipped = max(0, int(row.get("skipped") or 0))
+    failed = max(0, int(row.get("failed") or 0))
+    pending_cleanup = max(0, int(row.get("pending_cleanup") or 0))
+    if state in {"completed", "completed_with_errors"} and total > 0:
+        pct = 100
+    elif total > 0:
+        pct = max(0, min(99 if state in _BULK_ACTIVE_STATES else 100, int((processed / total) * 100)))
+    else:
+        pct = 0
+    if action == "move_to_trash":
+        title = "Moving documents to Trash" if state in _BULK_ACTIVE_STATES else "Move to Trash"
+    else:
+        if state == "pending_cleanup":
+            title = "Removing documents · cleanup pending"
+        elif state in _BULK_ACTIVE_STATES:
+            title = "Permanently deleting documents"
+        else:
+            title = "Permanent deletion"
+    is_active = state in _BULK_ACTIVE_STATES
+    return BulkOperationItem(
+        operation_id=str(row.get("operation_id") or row.get("id") or ""),
+        action=action,
+        state=state,
+        total=total,
+        processed=processed,
+        succeeded=succeeded,
+        skipped=skipped,
+        failed=failed,
+        pending_cleanup=pending_cleanup,
+        progress_percent=pct,
+        title=title,
+        summary=_bulk_summary_text(action, state, total, succeeded, skipped, failed, pending_cleanup),
+        is_active=is_active,
+        is_terminal=not is_active,
+        last_error=str(row.get("last_error") or ""),
+        created_at=_fmt_timestamp(row.get("created_at")),
+        updated_at=_fmt_timestamp(row.get("updated_at")),
+        completed_at=_fmt_timestamp(row.get("completed_at")) if row.get("completed_at") else "",
     )
 
 
@@ -290,7 +609,8 @@ def _job_from_dict(row: dict) -> JobItem:
         "queued": "Your upload is saved. Waiting jobs start when a worker is available; a large document may be ahead of this one.",
         "starting": "Worker assigned; loading processing libraries",
         "storing": "Validating and storing the original document",
-        "parsing": "Extracting text, tables and OCR",
+        "parsing": "Extracting text, tables and visual assets",
+        "describing_assets": "Analyzing extracted images, diagrams, charts and logos",
         "transcript": "Fetching the video transcript",
         "screening": "Checking extracted content before indexing",
         "chunking": "Splitting content into searchable chunks",
@@ -388,6 +708,33 @@ def _group_sources(citations: list[SourceCitation]) -> list[SourceGroup]:
     return out
 
 
+def _asset_from_dict(row: dict) -> AssetItem:
+    pages = row.get("pages") or []
+    page_val = row.get("page")
+    if isinstance(pages, list) and len(pages) > 1:
+        page_label = f"Pages {', '.join(str(p) for p in pages[:4])}" + ("…" if len(pages) > 4 else "")
+    elif page_val is not None:
+        page_label = f"Page {page_val}"
+    else:
+        page_label = ""
+    url = str(row.get("url") or "")
+    return AssetItem(
+        asset_id=str(row.get("asset_id") or row.get("id") or ""),
+        document_id=str(row.get("document_id") or ""),
+        document_name=str(row.get("document_name") or "Document"),
+        asset_type=str(row.get("asset_type") or "unknown").replace("_", " ").title(),
+        title=str(row.get("title") or "Document visual"),
+        caption=str(row.get("caption") or row.get("description") or ""),
+        page_label=page_label,
+        width=int(row.get("width") or 0),
+        height=int(row.get("height") or 0),
+        mime_type=str(row.get("mime_type") or "image/png"),
+        url=url,
+        download_url=str(row.get("download_url") or url),
+        unavailable=bool(row.get("unavailable", False)) or not url,
+    )
+
+
 def _clone_message(m: ChatMessage, **overrides) -> ChatMessage:
     return ChatMessage(
         id=overrides.get("id", m.id),
@@ -405,12 +752,15 @@ def _clone_message(m: ChatMessage, **overrides) -> ChatMessage:
         show_thought=overrides.get("show_thought", m.show_thought),
         sources=overrides.get("sources", m.sources),
         unique_sources=overrides.get("unique_sources", m.unique_sources),
+        assets=overrides.get("assets", m.assets),
     )
 
 
 def _message_from_dict(row: dict) -> ChatMessage:
     raw_sources = row.get("sources") or []
     citations = [_citation_from_dict(i + 1, s) for i, s in enumerate(raw_sources) if isinstance(s, dict)]
+    raw_assets = row.get("assets") or []
+    assets = [_asset_from_dict(a) for a in raw_assets if isinstance(a, dict)]
     return ChatMessage(
         id=str(row.get("id", "")),
         ordinal=int(row.get("ordinal") or 0),
@@ -424,6 +774,7 @@ def _message_from_dict(row: dict) -> ChatMessage:
         is_typing=False,
         sources=citations,
         unique_sources=_group_sources(citations),
+        assets=assets,
     )
 
 
@@ -479,6 +830,15 @@ class AppState(rx.State):
     enabled_oauth_providers: list[str] = ["google", "github"]
     pending_oauth_provider: str = rx.LocalStorage("", name="rag_oauth_provider")
     pending_code_verifier: str = rx.LocalStorage("", name="rag_oauth_verifier")
+    # Browser-scoped UX preference only (never used for auth/authz); preserved across logout.
+    last_auth_method: str = rx.Cookie(
+        "",
+        name="rag_last_auth_method",
+        path="/",
+        max_age=_LAST_AUTH_COOKIE_MAX_AGE_SEC,
+        same_site="lax",
+        secure=True if _LAST_AUTH_COOKIE_SECURE else None,
+    )
 
     login_email: str = ""
     login_password: str = ""
@@ -495,14 +855,14 @@ class AppState(rx.State):
     # ------------------------------------------------------------------
     # Settings (persisted in browser localStorage)
     # ------------------------------------------------------------------
-    pref_process_images: str = rx.LocalStorage("false", name="rag_pref_process_images")
+    pref_process_images: str = rx.LocalStorage("true", name="rag_pref_process_images")
     pref_answer_depth: str = rx.LocalStorage("5", name="rag_pref_answer_depth")
     pref_query_mode: str = rx.LocalStorage("answers", name="rag_pref_query_mode")
     pref_auto_select_docs: str = rx.LocalStorage("true", name="rag_pref_auto_select_docs")
     pref_typewriter: str = rx.LocalStorage("true", name="rag_pref_typewriter")
 
     settings_tab: str = "connection"
-    default_process_images: bool = False
+    default_process_images: bool = True
     default_chunk_size: int = 1000
     default_chunk_overlap: int = 200
     default_k: int = 5
@@ -542,9 +902,44 @@ class AppState(rx.State):
     docs_error: str = ""
     docs_limit: int = 20
     docs_offset: int = 0
+    docs_total_matching: int = 0
     docs_has_more: bool = False
     docs_search: str = ""
+    docs_search_generation: int = 0
     docs_state_filter: str = "all"
+
+    # Isolated Active & Trash bulk selection state (never loads thousands of rows into frontend)
+    active_selected_ids: list[str] = []
+    active_all_matching: bool = False
+    active_selection_token: str = ""
+    active_selection_total: int = 0
+    active_excluded_ids: list[str] = []
+
+    trash_selected_ids: list[str] = []
+    trash_all_matching: bool = False
+    trash_selection_token: str = ""
+    trash_selection_total: int = 0
+    trash_excluded_ids: list[str] = []
+
+    bulk_confirm_open: bool = False
+    bulk_confirm_action: str = ""
+    bulk_confirm_count: int = 0
+    bulk_confirm_idempotency_key: str = ""
+    bulk_submitting: bool = False
+    bulk_selecting_all: bool = False
+    bulk_error: str = ""
+
+    bulk_operations: list[BulkOperationItem] = []
+    bulk_dismissed_op_ids: list[str] = []
+    bulk_polling_active: bool = False
+    bulk_poll_generation: int = 0
+    bulk_reported_terminal_ids: list[str] = []
+    bulk_refreshed_cleanup_ids: list[str] = []
+    bulk_failures_open: bool = False
+    bulk_failures_op_id: str = ""
+    bulk_failures_loading: bool = False
+    bulk_failures_items: list[BulkFailedItem] = []
+    bulk_retrying_op_id: str = ""
 
     confirm_trash_open: bool = False
     confirm_trash_id: str = ""
@@ -581,7 +976,7 @@ class AppState(rx.State):
     polling_job_id: str = ""
     poll_generation: int = 0
 
-    upload_process_images: bool = False
+    upload_process_images: bool = True
     upload_chunk_size: int = 1000
     upload_chunk_overlap: int = 200
     upload_advanced_open: bool = False
@@ -590,6 +985,17 @@ class AppState(rx.State):
     upload_max_bytes: int = _MAX_FRONTEND_UPLOAD_BYTES
     upload_max_raw_split_bytes: int = _MAX_FRONTEND_RAW_SPLIT_BYTES
     upload_storage_backend: str = "cloudinary"
+
+    staged_uploads: list[StagedUploadFile] = []
+    staging_files: bool = False
+    upload_preview_open: bool = False
+    upload_preview_mode: str = "grid"
+    upload_preview_file: StagedUploadFile = StagedUploadFile()
+
+    doc_assets: list[AssetItem] = []
+    doc_assets_loading: bool = False
+    asset_lightbox_open: bool = False
+    active_asset: AssetItem = AssetItem()
 
     oversize_dialog_open: bool = False
     oversize_token: str = ""
@@ -619,6 +1025,22 @@ class AppState(rx.State):
     active_thread_id: str = ""
     active_messages: list[ChatMessage] = []
     chats_loading: bool = False
+    chats_loaded: bool = False
+    sidebar_bootstrap_inflight: bool = False
+    thread_messages_loading: bool = False
+    auth_checking: bool = False
+    signing_out: bool = False
+
+    # Per-item action spinner flags (documents & conversations)
+    busy_doc_id: str = ""
+    trashing_doc: bool = False
+    purging_doc: bool = False
+    restoring_doc: bool = False
+    busy_thread_id: str = ""
+    opening_thread_id: str = ""
+    renaming_chat: bool = False
+    deleting_chat: bool = False
+    rewinding_message_id: str = ""
 
     # Shared chat-management dialogs (avoids Radix trigger nesting inside rx.foreach)
     rename_chat_open: bool = False
@@ -670,6 +1092,11 @@ class AppState(rx.State):
             self.rl_policy = rl.policy
         self.rl_retry_after = rl.retry_after
 
+    def _record_last_auth_method(self, method: str) -> None:
+        normalized = (method or "").strip().lower()
+        if normalized in _SUPPORTED_AUTH_METHODS:
+            self.last_auth_method = normalized
+
     def _apply_session(self, payload: dict) -> None:
         self.access_token = str(payload.get("access_token") or "")
         self.refresh_token = str(payload.get("refresh_token") or "")
@@ -689,6 +1116,7 @@ class AppState(rx.State):
         self.user_name = ""
         self.user_avatar = ""
         self.user_provider = ""
+        self.auth_checking = False
         self.pending_oauth_provider = ""
         self.pending_code_verifier = ""
         self.documents = []
@@ -697,10 +1125,42 @@ class AppState(rx.State):
         self.docs_summary_ready = 0
         self.docs_summary_pending = 0
         self.docs_summary_failed = 0
+        self.docs_total_matching = 0
+        self.docs_search = ""
+        self.docs_state_filter = "all"
+        self.active_selected_ids = []
+        self.active_all_matching = False
+        self.active_selection_token = ""
+        self.active_selection_total = 0
+        self.active_excluded_ids = []
+        self.trash_selected_ids = []
+        self.trash_all_matching = False
+        self.trash_selection_token = ""
+        self.trash_selection_total = 0
+        self.trash_excluded_ids = []
+        self.bulk_confirm_open = False
+        self.bulk_confirm_action = ""
+        self.bulk_confirm_count = 0
+        self.bulk_confirm_idempotency_key = ""
+        self.bulk_submitting = False
+        self.bulk_selecting_all = False
+        self.bulk_error = ""
+        self.bulk_operations = []
+        self.bulk_dismissed_op_ids = []
+        self.bulk_polling_active = False
+        self.bulk_poll_generation += 1
+        self.bulk_reported_terminal_ids = []
+        self.bulk_refreshed_cleanup_ids = []
+        self.bulk_failures_open = False
+        self.bulk_failures_op_id = ""
+        self.bulk_failures_items = []
         self.recent_jobs = []
         self.active_document = DocumentItem()
         self.active_job = JobItem()
         self.threads = []
+        self.chats_loading = False
+        self.chats_loaded = False
+        self.thread_messages_loading = False
         self.active_thread_id = ""
         self.active_messages = []
         self.selected_doc_ids = []
@@ -761,27 +1221,33 @@ class AppState(rx.State):
 
     async def _ensure_authenticated(self) -> bool:
         """Verify current session (silently refreshing if expired); return False to redirect."""
-        if not self.access_token:
-            refreshed = await self._try_refresh_tokens()
-            if not refreshed:
-                self._clear_session_and_workspace()
-                return False
-        if not self.user_id:
-            res = await self._client().auth_me()
-            self._record_rate_limit(res)
-            if res.status_code == 401 and await self._try_refresh_tokens():
+        needs_check = (not self.access_token) or (not self.user_id)
+        if needs_check:
+            self.auth_checking = True
+        try:
+            if not self.access_token:
+                refreshed = await self._try_refresh_tokens()
+                if not refreshed:
+                    self._clear_session_and_workspace()
+                    return False
+            if not self.user_id:
                 res = await self._client().auth_me()
                 self._record_rate_limit(res)
-            if not res.ok:
-                self._clear_session_and_workspace()
-                return False
-            if isinstance(res.data, dict):
-                self.user_id = str(res.data.get("id") or "")
-                self.user_email = str(res.data.get("email") or "")
-                self.user_name = str(res.data.get("display_name") or self.user_email.split("@", 1)[0] or "User")
-                self.user_avatar = str(res.data.get("avatar_url") or "")
-                self.user_provider = str(res.data.get("provider") or "email")
-        return True
+                if res.status_code == 401 and await self._try_refresh_tokens():
+                    res = await self._client().auth_me()
+                    self._record_rate_limit(res)
+                if not res.ok:
+                    self._clear_session_and_workspace()
+                    return False
+                if isinstance(res.data, dict):
+                    self.user_id = str(res.data.get("id") or "")
+                    self.user_email = str(res.data.get("email") or "")
+                    self.user_name = str(res.data.get("display_name") or self.user_email.split("@", 1)[0] or "User")
+                    self.user_avatar = str(res.data.get("avatar_url") or "")
+                    self.user_provider = str(res.data.get("provider") or "email")
+            return True
+        finally:
+            self.auth_checking = False
 
     async def _call_authed(self, fn):
         """Run an API call, automatically refreshing the token once on HTTP 401."""
@@ -800,6 +1266,16 @@ class AppState(rx.State):
         return bool(self.access_token and self.user_id)
 
     @rx.var
+    def valid_last_auth_method(self) -> str:
+        """Return remembered auth method only if it is currently supported and enabled."""
+        value = (self.last_auth_method or "").strip().lower()
+        if value == "email":
+            return "email"
+        if value in {"google", "github"} and value in self.enabled_oauth_providers:
+            return value
+        return ""
+
+    @rx.var
     def user_initials(self) -> str:
         name = (self.user_name or self.user_email or "U").strip()
         parts = [p[0].upper() for p in name.split() if p]
@@ -815,15 +1291,152 @@ class AppState(rx.State):
 
     @rx.var
     def filtered_documents(self) -> list[DocumentItem]:
-        q = self.docs_search.strip().lower()
+        """Current server-filtered page annotated with live selection state."""
+        all_match = self.trash_all_matching if self.docs_view_mode == "trash" else self.active_all_matching
+        excluded = set(self.trash_excluded_ids if self.docs_view_mode == "trash" else self.active_excluded_ids)
+        selected = set(self.trash_selected_ids if self.docs_view_mode == "trash" else self.active_selected_ids)
         out: list[DocumentItem] = []
-        for doc in self.documents:
-            if self.docs_view_mode == "active" and self.docs_state_filter != "all" and doc.state != self.docs_state_filter:
-                continue
-            if q and q not in doc.name.lower() and q not in doc.id.lower() and q not in doc.source_type.lower():
-                continue
-            out.append(doc)
+        for d in self.documents:
+            is_sel = (d.id not in excluded) if all_match else (d.id in selected)
+            out.append(
+                DocumentItem(
+                    id=d.id,
+                    name=d.name,
+                    source_type=d.source_type,
+                    state=d.state,
+                    cloud_public_id=d.cloud_public_id,
+                    storage_mode=d.storage_mode,
+                    part_count=d.part_count,
+                    chunk_count=d.chunk_count,
+                    retrieval_enabled=d.retrieval_enabled,
+                    deleted_at=d.deleted_at,
+                    created_at=d.created_at,
+                    process_images=d.process_images,
+                    chunk_size=d.chunk_size,
+                    chunk_overlap=d.chunk_overlap,
+                    options_json=d.options_json,
+                    job_id=d.job_id,
+                    job_state=d.job_state,
+                    job_stage=d.job_stage,
+                    job_stage_label=d.job_stage_label,
+                    job_progress=d.job_progress,
+                    job_work_count=d.job_work_count,
+                    job_error=d.job_error,
+                    has_determinate_progress=d.has_determinate_progress,
+                    bulk_busy=d.bulk_busy,
+                    is_selected=is_sel and not d.bulk_busy,
+                )
+            )
         return out
+
+    @rx.var
+    def bulk_is_all_matching(self) -> bool:
+        return self.trash_all_matching if self.docs_view_mode == "trash" else self.active_all_matching
+
+    @rx.var
+    def bulk_selected_count(self) -> int:
+        if self.docs_view_mode == "trash":
+            if self.trash_all_matching:
+                return max(0, self.trash_selection_total - len(self.trash_excluded_ids))
+            return len(self.trash_selected_ids)
+        if self.active_all_matching:
+            return max(0, self.active_selection_total - len(self.active_excluded_ids))
+        return len(self.active_selected_ids)
+
+    @rx.var
+    def bulk_page_eligible_count(self) -> int:
+        return sum(1 for d in self.documents if not d.bulk_busy)
+
+    @rx.var
+    def bulk_page_selected_count(self) -> int:
+        all_match = self.trash_all_matching if self.docs_view_mode == "trash" else self.active_all_matching
+        excluded = set(self.trash_excluded_ids if self.docs_view_mode == "trash" else self.active_excluded_ids)
+        selected = set(self.trash_selected_ids if self.docs_view_mode == "trash" else self.active_selected_ids)
+        count = 0
+        for d in self.documents:
+            if d.bulk_busy:
+                continue
+            if (d.id not in excluded) if all_match else (d.id in selected):
+                count += 1
+        return count
+
+    @rx.var
+    def bulk_header_checked(self) -> bool | str:
+        eligible = self.bulk_page_eligible_count
+        selected = self.bulk_page_selected_count
+        if eligible == 0 or selected == 0:
+            return False
+        if selected >= eligible:
+            return True
+        return "indeterminate"
+
+    @rx.var
+    def bulk_show_select_all_banner(self) -> bool:
+        if self.bulk_is_all_matching:
+            return self.bulk_selected_count > 0
+        eligible = self.bulk_page_eligible_count
+        return (
+            eligible > 0
+            and self.bulk_page_selected_count >= eligible
+            and self.docs_total_matching > eligible
+        )
+
+    @rx.var
+    def bulk_select_all_total_display(self) -> int:
+        if self.docs_view_mode == "trash" and self.trash_all_matching:
+            return self.trash_selection_total
+        if self.docs_view_mode != "trash" and self.active_all_matching:
+            return self.active_selection_total
+        return self.docs_total_matching
+
+    @rx.var
+    def bulk_page_noun(self) -> str:
+        return "document" if self.bulk_page_selected_count == 1 else "documents"
+
+    @rx.var
+    def bulk_selected_noun(self) -> str:
+        return "document" if self.bulk_selected_count == 1 else "documents"
+
+    @rx.var
+    def bulk_excluded_count(self) -> int:
+        if self.docs_view_mode == "trash":
+            return len(self.trash_excluded_ids)
+        return len(self.active_excluded_ids)
+
+    @rx.var
+    def docs_total_pages(self) -> int:
+        if self.docs_total_matching <= 0:
+            return 1
+        return max(1, math.ceil(self.docs_total_matching / max(1, self.docs_limit)))
+
+    @rx.var
+    def bulk_confirm_title(self) -> str:
+        n = self.bulk_confirm_count
+        noun = "document" if n == 1 else "documents"
+        if self.bulk_confirm_action == "permanent_delete":
+            return f"Permanently delete {n:,} {noun}?"
+        return f"Move {n:,} {noun} to Trash?"
+
+    @rx.var
+    def bulk_confirm_description(self) -> str:
+        if self.bulk_confirm_action == "permanent_delete":
+            return (
+                "These documents and their associated data will be permanently deleted. "
+                "This action cannot be undone."
+            )
+        return (
+            "These documents will no longer be used in chat answers. "
+            "You can restore them from Trash."
+        )
+
+    @rx.var
+    def bulk_visible_operations(self) -> list[BulkOperationItem]:
+        dismissed = set(self.bulk_dismissed_op_ids)
+        return [op for op in self.bulk_operations if op.operation_id not in dismissed]
+
+    @rx.var
+    def bulk_has_active_operations(self) -> bool:
+        return any(op.is_active for op in self.bulk_operations)
 
     @rx.var
     def eligible_chat_documents(self) -> list[DocumentItem]:
@@ -1067,11 +1680,72 @@ class AppState(rx.State):
         except ValueError:
             self.poll_interval_sec = 2
 
-    def set_docs_search(self, value: str) -> None:
-        self.docs_search = value
+    def _clear_bulk_selection(self, view: str | None = None) -> None:
+        target = view or self.docs_view_mode
+        if target == "trash":
+            self.trash_selected_ids = []
+            self.trash_all_matching = False
+            self.trash_selection_token = ""
+            self.trash_selection_total = 0
+            self.trash_excluded_ids = []
+        else:
+            self.active_selected_ids = []
+            self.active_all_matching = False
+            self.active_selection_token = ""
+            self.active_selection_total = 0
+            self.active_excluded_ids = []
+        self.bulk_error = ""
 
-    def set_docs_state_filter(self, value: str | list[str]) -> None:
+    def _clear_all_bulk_selections(self) -> None:
+        self._clear_bulk_selection("active")
+        self._clear_bulk_selection("trash")
+
+    @rx.event
+    async def set_docs_search(self, value: str):
+        self.docs_search = value
+        self.docs_offset = 0
+        self._clear_bulk_selection(self.docs_view_mode)
+        self.docs_search_generation += 1
+        gen = self.docs_search_generation
+        yield AppState.debounced_docs_search(gen)
+
+    @rx.event(background=True)
+    async def debounced_docs_search(self, generation: int):
+        await asyncio.sleep(0.25)
+        async with self:
+            if self.docs_search_generation != generation:
+                return
+            limit = self.docs_limit
+            only_deleted = self.docs_view_mode == "trash"
+            search = self.docs_search
+            state = "all" if only_deleted else self.docs_state_filter
+            token = self.access_token
+        res = await RagBackendClient(DEFAULT_BACKEND_URL, token).list_documents(
+            limit=limit,
+            offset=0,
+            only_deleted=only_deleted,
+            search=search,
+            state=state,
+            include_meta=True,
+        )
+        async with self:
+            if self.docs_search_generation != generation:
+                return
+            if res.ok and isinstance(res.data, dict):
+                rows = res.data.get("items") or []
+                self.documents = [_doc_from_dict(r) for r in rows if isinstance(r, dict)]
+                self.docs_total_matching = int(res.data.get("total") or 0)
+                self.docs_has_more = bool(res.data.get("has_more", False))
+            elif not res.ok and res.status_code != 401:
+                self.docs_error = res.error
+
+    @rx.event
+    async def set_docs_state_filter(self, value: str | list[str]):
         self.docs_state_filter = value[0] if isinstance(value, list) and value else str(value)
+        self.docs_offset = 0
+        self._clear_bulk_selection("active")
+        async for ev in self.load_documents():
+            yield ev
 
     def set_upload_process_images(self, value: bool) -> None:
         self.upload_process_images = value
@@ -1146,14 +1820,21 @@ class AppState(rx.State):
     @rx.event
     async def open_thread_and_navigate(self, thread_id: str):
         self.close_mobile_nav()
-        await self.select_thread(thread_id)
-        if self.router.url.path not in {"/", "/chat"}:
-            yield rx.redirect("/chat")
+        self.opening_thread_id = thread_id
+        yield
+        try:
+            async for ev in self.select_thread(thread_id):
+                yield ev
+            if self.router.url.path not in {"/", "/chat"}:
+                yield rx.redirect("/chat")
+        finally:
+            self.opening_thread_id = ""
 
     @rx.event
     async def start_new_chat_and_navigate(self):
         self.close_mobile_nav()
-        await self.new_chat()
+        async for ev in self.new_chat():
+            yield ev
         if self.router.url.path not in {"/", "/chat"}:
             yield rx.redirect("/chat")
 
@@ -1273,6 +1954,7 @@ class AppState(rx.State):
             self.auth_error = res.error or "Invalid email or password."
             return
         self._apply_session(res.data)
+        self._record_last_auth_method("email")
         self.login_password = ""
         yield rx.toast.success(f"Welcome back, {self.user_name}!", duration=2000)
         yield rx.redirect("/chat")
@@ -1308,6 +1990,7 @@ class AppState(rx.State):
             self.auth_notice = str(res.data.get("message") or "Check your email to confirm your account, then sign in.")
             return
         self._apply_session(res.data)
+        self._record_last_auth_method("email")
         yield rx.toast.success("Account created — welcome to RAG Studio!", duration=2200)
         yield rx.redirect("/chat")
 
@@ -1353,6 +2036,7 @@ class AppState(rx.State):
             self.auth_error = res.error or "OAuth exchange failed."
             return
         self._apply_session(res.data)
+        self._record_last_auth_method(provider)
         yield rx.toast.success(f"Signed in as {self.user_name}", duration=2000)
         yield rx.redirect("/chat")
 
@@ -1367,11 +2051,16 @@ class AppState(rx.State):
 
     @rx.event
     async def sign_out(self):
-        if self.access_token:
-            await self._client().auth_logout()
-        self._clear_session_and_workspace()
-        yield rx.toast.info("Signed out", duration=1600)
-        yield rx.redirect("/login")
+        self.signing_out = True
+        yield
+        try:
+            if self.access_token:
+                await self._client().auth_logout()
+            self._clear_session_and_workspace()
+            yield rx.toast.info("Signed out", duration=1600)
+            yield rx.redirect("/login")
+        finally:
+            self.signing_out = False
 
     # ------------------------------------------------------------------
     # Health checks & Settings load
@@ -1411,21 +2100,42 @@ class AppState(rx.State):
         if not await self._ensure_authenticated():
             yield rx.redirect("/login")
             return
+        yield sync_browser_meta(
+            "Settings & Account · RAG Studio",
+            "Manage workspace preferences, defaults, API connectivity, rate limits, and account details.",
+        )
         self._sync_prefs_from_storage()
 
     # ------------------------------------------------------------------
-    # Documents, Trash, Restore, Purge, Retrieval Toggle
+    # Documents, Trash, Restore, Purge, Retrieval Toggle, Bulk Selection
     # ------------------------------------------------------------------
+    def _apply_docs_meta_payload(self, payload) -> None:
+        if isinstance(payload, dict) and "items" in payload:
+            rows = payload.get("items") or []
+            self.documents = [_doc_from_dict(r) for r in rows if isinstance(r, dict)]
+            self.docs_total_matching = int(payload.get("total") or 0)
+            self.docs_has_more = bool(payload.get("has_more", False))
+        else:
+            rows = payload if isinstance(payload, list) else []
+            self.documents = [_doc_from_dict(r) for r in rows if isinstance(r, dict)]
+            self.docs_total_matching = len(rows)
+            self.docs_has_more = len(rows) >= self.docs_limit
+
     @rx.event
     async def load_documents(self):
         self.docs_loading = True
         self.docs_error = ""
         yield
+        only_deleted = self.docs_view_mode == "trash"
+        state_filter = "all" if only_deleted else self.docs_state_filter
         res = await self._call_authed(
             lambda c: c.list_documents(
                 limit=self.docs_limit,
                 offset=self.docs_offset,
-                only_deleted=(self.docs_view_mode == "trash"),
+                only_deleted=only_deleted,
+                search=self.docs_search,
+                state=state_filter,
+                include_meta=True,
             )
         )
         if res.status_code == 401:
@@ -1436,11 +2146,24 @@ class AppState(rx.State):
             self.docs_error = res.error
             self.docs_loading = False
             return
-        rows = res.data if isinstance(res.data, list) else []
-        self.documents = [_doc_from_dict(r) for r in rows if isinstance(r, dict)]
-        self.docs_has_more = len(rows) >= self.docs_limit
+        self._apply_docs_meta_payload(res.data)
+        # Step back to the last valid page if current page became empty after deletions.
+        if not self.documents and self.docs_offset > 0 and self.docs_total_matching > 0:
+            self.docs_offset = max(0, ((self.docs_total_matching - 1) // max(1, self.docs_limit)) * self.docs_limit)
+            res2 = await self._call_authed(
+                lambda c: c.list_documents(
+                    limit=self.docs_limit,
+                    offset=self.docs_offset,
+                    only_deleted=only_deleted,
+                    search=self.docs_search,
+                    state=state_filter,
+                    include_meta=True,
+                )
+            )
+            if res2.ok:
+                self._apply_docs_meta_payload(res2.data)
 
-        if self.docs_view_mode == "active":
+        if self.docs_view_mode == "active" and not self.docs_search.strip() and self.docs_state_filter == "all":
             eligible_ids = {d.id for d in self.eligible_chat_documents}
             if self.selected_doc_ids:
                 self.selected_doc_ids = [x for x in self.selected_doc_ids if x in eligible_ids]
@@ -1468,11 +2191,26 @@ class AppState(rx.State):
 
     @rx.event
     async def set_docs_view_mode(self, mode: str | list[str]):
-        self.docs_view_mode = mode[0] if isinstance(mode, list) and mode else str(mode)
+        next_mode = mode[0] if isinstance(mode, list) and mode else str(mode)
+        if next_mode == self.docs_view_mode:
+            return
+        self._clear_all_bulk_selections()
+        self.docs_view_mode = next_mode
         self.docs_offset = 0
+        self.bulk_confirm_open = False
         async for ev in self.load_documents():
             yield ev
         await self.load_document_summary_and_sources()
+
+    @rx.event
+    async def load_bulk_operations(self):
+        res = await self._call_authed(lambda c: c.list_bulk_operations(limit=10))
+        if res.ok and isinstance(res.data, list):
+            self.bulk_operations = [_bulk_op_from_dict(r) for r in res.data if isinstance(r, dict)]
+            for op in self.bulk_operations:
+                if op.is_terminal and op.operation_id not in self.bulk_reported_terminal_ids:
+                    # On initial load, mark already-completed historical operations as already reported.
+                    self.bulk_reported_terminal_ids = [*self.bulk_reported_terminal_ids, op.operation_id][-50:]
 
     @rx.event
     async def on_documents_load(self):
@@ -1481,11 +2219,573 @@ class AppState(rx.State):
         if not await self._ensure_authenticated():
             yield rx.redirect("/login")
             return
-        async for ev in self.check_health():
-            yield ev
-        async for ev in self.load_documents():
-            yield ev
-        await self.load_document_summary_and_sources()
+        yield sync_browser_meta(
+            "Knowledge Base · RAG Studio",
+            "Browse, search, manage, and organize documents, videos, and extracted visuals powering your RAG workspace.",
+        )
+        self.docs_loading = True
+        self.docs_error = ""
+        self.bulk_error = ""
+        yield
+        only_deleted = self.docs_view_mode == "trash"
+        state_filter = "all" if only_deleted else self.docs_state_filter
+        docs_coro = self._call_authed(
+            lambda c: c.list_documents(
+                limit=self.docs_limit,
+                offset=self.docs_offset,
+                only_deleted=only_deleted,
+                search=self.docs_search,
+                state=state_filter,
+                include_meta=True,
+            )
+        )
+        sum_coro = self._call_authed(lambda c: c.document_summary())
+        opts_coro = self._call_authed(lambda c: c.list_documents(limit=100, offset=0, only_deleted=False))
+        ops_coro = self._call_authed(lambda c: c.list_bulk_operations(limit=10))
+        docs_res, sum_res, opts_res, ops_res = await asyncio.gather(docs_coro, sum_coro, opts_coro, ops_coro)
+
+        if docs_res.status_code == 401:
+            self._clear_session_and_workspace()
+            self.docs_loading = False
+            yield rx.redirect("/login")
+            return
+        if not docs_res.ok:
+            self.docs_error = docs_res.error
+        else:
+            self._apply_docs_meta_payload(docs_res.data)
+
+        if sum_res.ok and isinstance(sum_res.data, dict):
+            self.docs_summary_total = int(sum_res.data.get("active_total") or 0)
+            self.docs_summary_ready = int(sum_res.data.get("ready") or 0)
+            self.docs_summary_pending = int(sum_res.data.get("pending") or 0)
+            self.docs_summary_failed = int(sum_res.data.get("failed") or 0)
+        if opts_res.ok and isinstance(opts_res.data, list):
+            self.chat_source_options = [_doc_from_dict(r) for r in opts_res.data if isinstance(r, dict)]
+            eligible_ids = {d.id for d in self.eligible_chat_documents}
+            if self.selected_doc_ids:
+                self.selected_doc_ids = [x for x in self.selected_doc_ids if x in eligible_ids]
+            elif self.auto_select_ready_docs and eligible_ids:
+                self.selected_doc_ids = [d.id for d in self.eligible_chat_documents][:10]
+        if ops_res.ok and isinstance(ops_res.data, list):
+            loaded_ops = [_bulk_op_from_dict(r) for r in ops_res.data if isinstance(r, dict)]
+            # Keep only active ops + non-dismissed most recent ops.
+            self.bulk_operations = [
+                op for op in loaded_ops if op.is_active or op.operation_id not in self.bulk_dismissed_op_ids
+            ]
+            # Seed reported IDs for already-terminal ops so page load doesn't replay old toasts.
+            seen_term = set(self.bulk_reported_terminal_ids)
+            for op in self.bulk_operations:
+                if op.is_terminal:
+                    seen_term.add(op.operation_id)
+            self.bulk_reported_terminal_ids = list(seen_term)[-50:]
+            if any(op.is_active for op in self.bulk_operations):
+                self.bulk_polling_active = True
+                self.bulk_poll_generation += 1
+                yield AppState.poll_bulk_operations_loop(self.bulk_poll_generation)
+        self.docs_loading = False
+        if self.docs_view_mode == "active" and any(d.state == "pending" for d in self.documents):
+            self.polling_active = True
+            self.poll_generation += 1
+            yield AppState.poll_docs_loop(self.poll_generation)
+
+    @rx.event
+    def toggle_select_document(self, doc_id: str, checked: bool) -> None:
+        if not doc_id:
+            return
+        if self.docs_view_mode == "trash":
+            if self.trash_all_matching:
+                excluded = set(self.trash_excluded_ids)
+                if checked:
+                    excluded.discard(doc_id)
+                else:
+                    excluded.add(doc_id)
+                self.trash_excluded_ids = list(excluded)
+            else:
+                selected = set(self.trash_selected_ids)
+                if checked:
+                    selected.add(doc_id)
+                else:
+                    selected.discard(doc_id)
+                self.trash_selected_ids = list(selected)
+        else:
+            if self.active_all_matching:
+                excluded = set(self.active_excluded_ids)
+                if checked:
+                    excluded.discard(doc_id)
+                else:
+                    excluded.add(doc_id)
+                self.active_excluded_ids = list(excluded)
+            else:
+                selected = set(self.active_selected_ids)
+                if checked:
+                    selected.add(doc_id)
+                else:
+                    selected.discard(doc_id)
+                self.active_selected_ids = list(selected)
+        self.bulk_error = ""
+
+    @rx.event
+    def toggle_select_current_page(self, checked: bool | str) -> None:
+        """Header tri-state checkbox toggles only the current page's eligible documents."""
+        should_select = (self.bulk_page_selected_count < self.bulk_page_eligible_count)
+        page_ids = [d.id for d in self.documents if not d.bulk_busy]
+        if not page_ids:
+            return
+        if self.docs_view_mode == "trash":
+            if not should_select and self.trash_all_matching:
+                self._clear_bulk_selection("trash")
+                return
+            if self.trash_all_matching:
+                excluded = set(self.trash_excluded_ids) - set(page_ids)
+                self.trash_excluded_ids = list(excluded)
+            else:
+                selected = set(self.trash_selected_ids)
+                if should_select:
+                    selected.update(page_ids)
+                else:
+                    selected.difference_update(page_ids)
+                self.trash_selected_ids = list(selected)
+        else:
+            if not should_select and self.active_all_matching:
+                self._clear_bulk_selection("active")
+                return
+            if self.active_all_matching:
+                excluded = set(self.active_excluded_ids) - set(page_ids)
+                self.active_excluded_ids = list(excluded)
+            else:
+                selected = set(self.active_selected_ids)
+                if should_select:
+                    selected.update(page_ids)
+                else:
+                    selected.difference_update(page_ids)
+                self.active_selected_ids = list(selected)
+        self.bulk_error = ""
+
+    @rx.event
+    async def select_all_matching_documents(self):
+        if self.bulk_selecting_all:
+            return
+        self.bulk_selecting_all = True
+        self.bulk_error = ""
+        yield
+        try:
+            view = self.docs_view_mode
+            state_filter = "all" if view == "trash" else self.docs_state_filter
+            res = await self._call_authed(
+                lambda c: c.create_selection_token(
+                    view=view,
+                    search=self.docs_search,
+                    state=state_filter,
+                )
+            )
+            if not res.ok or not isinstance(res.data, dict):
+                self.bulk_error = res.error or "Could not create selection scope."
+                return
+            token = str(res.data.get("selection_token") or "")
+            count = int(res.data.get("count") or 0)
+            if count <= 0 or not token:
+                self.bulk_error = "No matching documents available to select."
+                return
+            if view == "trash":
+                self.trash_all_matching = True
+                self.trash_selection_token = token
+                self.trash_selection_total = count
+                self.trash_excluded_ids = []
+                self.trash_selected_ids = []
+            else:
+                self.active_all_matching = True
+                self.active_selection_token = token
+                self.active_selection_total = count
+                self.active_excluded_ids = []
+                self.active_selected_ids = []
+            self.docs_total_matching = count
+        finally:
+            self.bulk_selecting_all = False
+
+    @rx.event
+    def clear_bulk_selection(self) -> None:
+        self._clear_bulk_selection(self.docs_view_mode)
+
+    @rx.event
+    def open_bulk_confirm_dialog(self, action: str):
+        if self.bulk_selected_count <= 0:
+            return
+        if action not in {"move_to_trash", "permanent_delete"}:
+            return
+        if action == "permanent_delete" and self.docs_view_mode != "trash":
+            return
+        if action == "move_to_trash" and self.docs_view_mode != "active":
+            return
+        self.bulk_confirm_action = action
+        self.bulk_confirm_count = self.bulk_selected_count
+        self.bulk_confirm_idempotency_key = f"bulk-{uuid4()}"
+        self.bulk_error = ""
+        self.bulk_confirm_open = True
+
+    @rx.event
+    def close_bulk_confirm_dialog(self, open_val: bool = False) -> None:
+        if self.bulk_submitting:
+            return
+        self.bulk_confirm_open = bool(open_val)
+
+    @rx.event
+    async def submit_bulk_delete(self):
+        if self.bulk_submitting or not self.bulk_confirm_open:
+            return
+        action = self.bulk_confirm_action
+        confirmed_count = self.bulk_confirm_count
+        idem_key = self.bulk_confirm_idempotency_key or f"bulk-{uuid4()}"
+        is_trash = self.docs_view_mode == "trash"
+        all_match = self.trash_all_matching if is_trash else self.active_all_matching
+        if all_match:
+            token = self.trash_selection_token if is_trash else self.active_selection_token
+            excluded = self.trash_excluded_ids if is_trash else self.active_excluded_ids
+            selection = {
+                "mode": "all_matching",
+                "selection_token": token,
+                "excluded_ids": list(excluded),
+            }
+        else:
+            ids = self.trash_selected_ids if is_trash else self.active_selected_ids
+            selection = {
+                "mode": "explicit",
+                "document_ids": list(ids),
+            }
+
+        self.bulk_submitting = True
+        self.bulk_error = ""
+        yield
+        try:
+            res = await self._call_authed(
+                lambda c: c.bulk_delete_documents(
+                    action=action,
+                    selection=selection,
+                    idempotency_key=idem_key,
+                    confirmed_count=confirmed_count,
+                )
+            )
+            if not res.ok:
+                if res.error_code == "SELECTION_CHANGED":
+                    new_count = int(res.error_detail.get("current_count") or 0)
+                    if new_count > 0:
+                        if all_match:
+                            if is_trash:
+                                self.trash_selection_total = new_count + len(self.trash_excluded_ids)
+                            else:
+                                self.active_selection_total = new_count + len(self.active_excluded_ids)
+                        self.docs_total_matching = max(self.docs_total_matching, new_count)
+                        self.bulk_confirm_count = new_count
+                        self.bulk_confirm_idempotency_key = f"bulk-{uuid4()}"
+                    self.bulk_error = res.error or "The selection changed. Please review the updated count and confirm again."
+                    yield rx.toast.warning(self.bulk_error, duration=4000)
+                elif res.error_code == "INVALID_SELECTION_TOKEN":
+                    self.bulk_confirm_open = False
+                    self._clear_bulk_selection(self.docs_view_mode)
+                    self.bulk_error = res.error
+                    yield rx.toast.warning("Selection expired. Please select documents again.", duration=4000)
+                else:
+                    # Preserve selection so the user can safely retry.
+                    self.bulk_error = res.error or "Could not start bulk operation."
+                    yield rx.toast.error(self.bulk_error, duration=4000)
+                return
+
+            payload = res.data if isinstance(res.data, dict) else {}
+            op_id = str(payload.get("operation_id") or "")
+            total = int(payload.get("total") or confirmed_count)
+            status = str(payload.get("status") or "queued")
+            op_item = _bulk_op_from_dict({
+                "operation_id": op_id,
+                "action": action,
+                "state": status,
+                "total": total,
+                "processed": 0,
+                "succeeded": 0,
+                "skipped": 0,
+                "failed": 0,
+                "pending_cleanup": 0,
+            })
+            self.bulk_operations = [
+                op_item,
+                *[o for o in self.bulk_operations if o.operation_id != op_id],
+            ][:8]
+            self.bulk_confirm_open = False
+            self._clear_bulk_selection(self.docs_view_mode)
+            verb = "move to Trash" if action == "move_to_trash" else "permanent deletion"
+            yield rx.toast.info(f"Queued {verb} for {total:,} {'document' if total == 1 else 'documents'}.", duration=3000)
+            self.bulk_polling_active = True
+            self.bulk_poll_generation += 1
+            yield AppState.poll_bulk_operations_loop(self.bulk_poll_generation)
+        finally:
+            self.bulk_submitting = False
+
+    @rx.event(background=True)
+    async def poll_bulk_operations_loop(self, generation: int = 0):
+        """Lightweight backoff+jitter polling for active bulk ops; stops on terminal state."""
+        failures = 0
+        while True:
+            async with self:
+                if not self.bulk_polling_active or self.bulk_poll_generation != generation:
+                    return
+                active_ids = [op.operation_id for op in self.bulk_operations if op.is_active]
+                if not active_ids:
+                    self.bulk_polling_active = False
+                    return
+                token = self.access_token
+                refresh_tok = self.refresh_token
+                only_deleted = self.docs_view_mode == "trash"
+                search = self.docs_search
+                state_filter = "all" if only_deleted else self.docs_state_filter
+                limit = self.docs_limit
+                offset = self.docs_offset
+
+            base_sleep = 1.0 if failures == 0 else min(20.0, 1.5 * (2 ** min(failures, 4)))
+            await asyncio.sleep(base_sleep * random.uniform(0.8, 1.2))
+
+            client = RagBackendClient(DEFAULT_BACKEND_URL, token)
+            results = await asyncio.gather(*(client.get_bulk_operation(oid) for oid in active_ids))
+            if any(r.status_code == 401 for r in results) and refresh_tok:
+                ref_res = await RagBackendClient(DEFAULT_BACKEND_URL).auth_refresh(refresh_tok)
+                if ref_res.ok and isinstance(ref_res.data, dict) and ref_res.data.get("access_token"):
+                    new_token = str(ref_res.data["access_token"])
+                    async with self:
+                        self._apply_session(ref_res.data)
+                    client = RagBackendClient(DEFAULT_BACKEND_URL, new_token)
+                    results = await asyncio.gather(*(client.get_bulk_operation(oid) for oid in active_ids))
+
+            if all(not r.ok for r in results):
+                if any(r.status_code in {0, 408, 429} or r.status_code >= 500 for r in results):
+                    failures += 1
+                    continue
+                async with self:
+                    self.bulk_polling_active = False
+                return
+
+            failures = 0
+            needs_refresh = False
+            toasts: list[tuple[str, str]] = []
+            async with self:
+                if not self.bulk_polling_active or self.bulk_poll_generation != generation:
+                    return
+                updated_map = {op.operation_id: op for op in self.bulk_operations}
+                reported = set(self.bulk_reported_terminal_ids)
+                refreshed_cleanup = set(self.bulk_refreshed_cleanup_ids)
+                for oid, res in zip(active_ids, results):
+                    if not res.ok or not isinstance(res.data, dict):
+                        continue
+                    op = _bulk_op_from_dict(res.data)
+                    updated_map[oid] = op
+                    if op.state == "pending_cleanup" and oid not in refreshed_cleanup:
+                        refreshed_cleanup.add(oid)
+                        needs_refresh = True
+                    if op.is_terminal and oid not in reported:
+                        reported.add(oid)
+                        needs_refresh = True
+                        level = "success" if op.state == "completed" else ("warning" if op.state == "completed_with_errors" else "error")
+                        toasts.append((level, op.summary))
+                self.bulk_operations = sorted(
+                    updated_map.values(),
+                    key=lambda o: (0 if o.is_active else 1, o.updated_at),
+                    reverse=False,
+                )[:8]
+                # Keep active ops first.
+                self.bulk_operations = [
+                    *[o for o in self.bulk_operations if o.is_active],
+                    *[o for o in self.bulk_operations if not o.is_active],
+                ]
+                self.bulk_reported_terminal_ids = list(reported)[-50:]
+                self.bulk_refreshed_cleanup_ids = list(refreshed_cleanup)[-50:]
+                still_active = any(op.is_active for op in self.bulk_operations)
+                if not still_active:
+                    self.bulk_polling_active = False
+
+            if needs_refresh:
+                docs_res, sum_res, opts_res = await asyncio.gather(
+                    client.list_documents(
+                        limit=limit,
+                        offset=offset,
+                        only_deleted=only_deleted,
+                        search=search,
+                        state=state_filter,
+                        include_meta=True,
+                    ),
+                    client.document_summary(),
+                    client.list_documents(limit=100, offset=0, only_deleted=False),
+                )
+                if docs_res.ok and isinstance(docs_res.data, dict):
+                    rows = docs_res.data.get("items") or []
+                    total = int(docs_res.data.get("total") or 0)
+                    if not rows and offset > 0 and total > 0:
+                        new_offset = max(0, ((total - 1) // max(1, limit)) * limit)
+                        retry_res = await client.list_documents(
+                            limit=limit,
+                            offset=new_offset,
+                            only_deleted=only_deleted,
+                            search=search,
+                            state=state_filter,
+                            include_meta=True,
+                        )
+                        if retry_res.ok:
+                            docs_res = retry_res
+                            offset = new_offset
+                async with self:
+                    if docs_res.ok:
+                        self.docs_offset = offset
+                        self._apply_docs_meta_payload(docs_res.data)
+                    if sum_res.ok and isinstance(sum_res.data, dict):
+                        self.docs_summary_total = int(sum_res.data.get("active_total") or 0)
+                        self.docs_summary_ready = int(sum_res.data.get("ready") or 0)
+                        self.docs_summary_pending = int(sum_res.data.get("pending") or 0)
+                        self.docs_summary_failed = int(sum_res.data.get("failed") or 0)
+                    if opts_res.ok and isinstance(opts_res.data, list):
+                        self.chat_source_options = [_doc_from_dict(r) for r in opts_res.data if isinstance(r, dict)]
+                        eligible_ids = {d.id for d in self.eligible_chat_documents}
+                        self.selected_doc_ids = [x for x in self.selected_doc_ids if x in eligible_ids]
+
+            for level, msg in toasts:
+                if level == "success":
+                    yield rx.toast.success(msg, duration=4000)
+                elif level == "warning":
+                    yield rx.toast.warning(msg, duration=5000)
+                else:
+                    yield rx.toast.error(msg, duration=5000)
+
+            if not still_active:
+                return
+
+    @rx.event
+    def dismiss_bulk_operation(self, operation_id: str) -> None:
+        """Dismiss progress card from UI — never cancels an accepted backend operation."""
+        if operation_id and operation_id not in self.bulk_dismissed_op_ids:
+            self.bulk_dismissed_op_ids = [*self.bulk_dismissed_op_ids, operation_id][-50:]
+
+    @rx.event
+    async def open_bulk_failures(self, operation_id: str):
+        self.bulk_failures_op_id = operation_id
+        self.bulk_failures_items = []
+        self.bulk_failures_loading = True
+        self.bulk_failures_open = True
+        yield
+        try:
+            res = await self._call_authed(lambda c: c.list_bulk_operation_items(operation_id, state="failed", limit=100))
+            if not res.ok or not isinstance(res.data, dict):
+                self.bulk_error = res.error or "Could not load failed items."
+                return
+            items = res.data.get("items") or []
+            self.bulk_failures_items = [
+                BulkFailedItem(
+                    document_id=str(it.get("document_id") or ""),
+                    document_name=str(it.get("document_name") or str(it.get("document_id") or "")[:8]),
+                    state=str(it.get("state") or "failed"),
+                    error_code=str(it.get("error_code") or "error"),
+                    error_message=str(it.get("error_message") or "Operation failed."),
+                    attempts=int(it.get("attempts") or 0),
+                )
+                for it in items if isinstance(it, dict)
+            ]
+        finally:
+            self.bulk_failures_loading = False
+
+    @rx.event
+    def close_bulk_failures(self, open_val: bool = False) -> None:
+        self.bulk_failures_open = bool(open_val)
+
+    @rx.event
+    async def retry_bulk_operation_failures(self, operation_id: str):
+        if not operation_id or self.bulk_retrying_op_id:
+            return
+        self.bulk_retrying_op_id = operation_id
+        yield
+        try:
+            res = await self._call_authed(lambda c: c.retry_bulk_operation(operation_id))
+            if not res.ok or not isinstance(res.data, dict):
+                yield rx.toast.error(res.error or "Could not retry failed items.")
+                return
+            op = _bulk_op_from_dict(res.data)
+            self.bulk_operations = [
+                op,
+                *[o for o in self.bulk_operations if o.operation_id != operation_id],
+            ][:8]
+            self.bulk_reported_terminal_ids = [x for x in self.bulk_reported_terminal_ids if x != operation_id]
+            self.bulk_dismissed_op_ids = [x for x in self.bulk_dismissed_op_ids if x != operation_id]
+            self.bulk_failures_open = False
+            yield rx.toast.info("Retrying failed items.", duration=2600)
+            self.bulk_polling_active = True
+            self.bulk_poll_generation += 1
+            yield AppState.poll_bulk_operations_loop(self.bulk_poll_generation)
+        finally:
+            self.bulk_retrying_op_id = ""
+
+    @rx.event(background=True)
+    async def poll_docs_loop(self, generation: int = 0):
+        """Lightly poll /v1/documents while any document is pending; stops automatically when settled."""
+        failures = 0
+        retry_delay = 0
+        while True:
+            async with self:
+                if not self.polling_active or self.poll_generation != generation:
+                    return
+                if self.docs_view_mode != "active" or not any(d.state == "pending" for d in self.documents):
+                    self.polling_active = False
+                    return
+                interval = max(max(3, min(10, self.poll_interval_sec)), retry_delay)
+                limit = self.docs_limit
+                offset = self.docs_offset
+                search = self.docs_search
+                state_filter = self.docs_state_filter
+                token = self.access_token
+                refresh_tok = self.refresh_token
+            await asyncio.sleep(interval)
+            client = RagBackendClient(DEFAULT_BACKEND_URL, token)
+            docs_res, sum_res = await asyncio.gather(
+                client.list_documents(
+                    limit=limit,
+                    offset=offset,
+                    only_deleted=False,
+                    search=search,
+                    state=state_filter,
+                    include_meta=True,
+                ),
+                client.document_summary(),
+            )
+            if docs_res.status_code == 401 and refresh_tok:
+                ref_res = await RagBackendClient(DEFAULT_BACKEND_URL).auth_refresh(refresh_tok)
+                if ref_res.ok and isinstance(ref_res.data, dict) and ref_res.data.get("access_token"):
+                    new_token = str(ref_res.data["access_token"])
+                    async with self:
+                        self._apply_session(ref_res.data)
+                    client = RagBackendClient(DEFAULT_BACKEND_URL, new_token)
+                    docs_res, sum_res = await asyncio.gather(
+                        client.list_documents(
+                            limit=limit,
+                            offset=offset,
+                            only_deleted=False,
+                            search=search,
+                            state=state_filter,
+                            include_meta=True,
+                        ),
+                        client.document_summary(),
+                    )
+            async with self:
+                if not self.polling_active or self.poll_generation != generation:
+                    return
+                if not docs_res.ok:
+                    if docs_res.status_code in {0, 408, 429} or docs_res.status_code >= 500:
+                        failures += 1
+                        retry_delay = min(30, 2 ** min(failures, 5))
+                        continue
+                    self.polling_active = False
+                    return
+                failures = 0
+                retry_delay = 0
+                self._apply_docs_meta_payload(docs_res.data)
+                if sum_res.ok and isinstance(sum_res.data, dict):
+                    self.docs_summary_total = int(sum_res.data.get("active_total") or 0)
+                    self.docs_summary_ready = int(sum_res.data.get("ready") or 0)
+                    self.docs_summary_pending = int(sum_res.data.get("pending") or 0)
+                    self.docs_summary_failed = int(sum_res.data.get("failed") or 0)
+                if not any(d.state == "pending" for d in self.documents):
+                    self.polling_active = False
+                    return
 
     @rx.event
     async def docs_next_page(self):
@@ -1514,11 +2814,17 @@ class AppState(rx.State):
         self.documents = [
             DocumentItem(
                 id=d.id, name=d.name, source_type=d.source_type, state=d.state,
-                cloud_public_id=d.cloud_public_id, chunk_count=d.chunk_count,
+                cloud_public_id=d.cloud_public_id, storage_mode=d.storage_mode,
+                part_count=d.part_count, chunk_count=d.chunk_count,
                 retrieval_enabled=enabled if d.id == doc_id else d.retrieval_enabled,
                 deleted_at=d.deleted_at, created_at=d.created_at,
                 process_images=d.process_images, chunk_size=d.chunk_size,
                 chunk_overlap=d.chunk_overlap, options_json=d.options_json,
+                job_id=d.job_id, job_state=d.job_state, job_stage=d.job_stage,
+                job_stage_label=d.job_stage_label, job_progress=d.job_progress,
+                job_work_count=d.job_work_count, job_error=d.job_error,
+                has_determinate_progress=d.has_determinate_progress,
+                bulk_busy=d.bulk_busy,
             )
             for d in self.documents
         ]
@@ -1544,60 +2850,95 @@ class AppState(rx.State):
     @rx.event
     async def confirm_trash_document(self):
         target_id = self.confirm_trash_id
-        self.confirm_trash_open = False
-        if target_id:
+        if not target_id or self.trashing_doc:
+            return
+        self.trashing_doc = True
+        self.busy_doc_id = target_id
+        yield
+        try:
             async for ev in self.trash_document(target_id):
                 yield ev
+            self.confirm_trash_open = False
+        finally:
+            self.trashing_doc = False
+            self.busy_doc_id = ""
 
     @rx.event
     async def confirm_purge_document(self):
         target_id = self.confirm_purge_id
-        self.confirm_purge_open = False
-        if target_id:
+        if not target_id or self.purging_doc:
+            return
+        self.purging_doc = True
+        self.busy_doc_id = target_id
+        yield
+        try:
             async for ev in self.purge_document_forever(target_id):
                 yield ev
+            self.confirm_purge_open = False
+        finally:
+            self.purging_doc = False
+            self.busy_doc_id = ""
 
     @rx.event
     async def trash_document(self, doc_id: str):
-        res = await self._call_authed(lambda c: c.soft_delete_document(doc_id))
-        if not res.ok:
-            yield rx.toast.error(res.error)
-            return
-        self.selected_doc_ids = [x for x in self.selected_doc_ids if x != doc_id]
-        yield rx.toast.success("Moved to Trash — excluded from retrieval", duration=2200)
-        if self.router.url.path.rstrip("/") == f"/documents/{doc_id}":
-            yield rx.redirect("/documents")
-        else:
-            async for ev in self.load_documents():
-                yield ev
+        self.busy_doc_id = doc_id
+        yield
+        try:
+            res = await self._call_authed(lambda c: c.soft_delete_document(doc_id))
+            if not res.ok:
+                yield rx.toast.error(res.error)
+                return
+            self.selected_doc_ids = [x for x in self.selected_doc_ids if x != doc_id]
+            yield rx.toast.success("Moved to Trash — excluded from retrieval", duration=2200)
+            if self.router.url.path.rstrip("/") == f"/documents/{doc_id}":
+                yield rx.redirect("/documents")
+            else:
+                async for ev in self.load_documents():
+                    yield ev
+        finally:
+            if not self.trashing_doc:
+                self.busy_doc_id = ""
 
     @rx.event
     async def restore_document(self, doc_id: str):
-        res = await self._call_authed(lambda c: c.restore_document(doc_id))
-        if not res.ok:
-            yield rx.toast.error(res.error)
-            return
-        yield rx.toast.success("Document restored from Trash", duration=2200)
-        if self.router.url.path.rstrip("/") == f"/documents/{doc_id}":
-            async for ev in self.load_document_detail():
-                yield ev
-        else:
-            async for ev in self.load_documents():
-                yield ev
+        self.restoring_doc = True
+        self.busy_doc_id = doc_id
+        yield
+        try:
+            res = await self._call_authed(lambda c: c.restore_document(doc_id))
+            if not res.ok:
+                yield rx.toast.error(res.error)
+                return
+            yield rx.toast.success("Document restored from Trash", duration=2200)
+            if self.router.url.path.rstrip("/") == f"/documents/{doc_id}":
+                async for ev in self.load_document_detail():
+                    yield ev
+            else:
+                async for ev in self.load_documents():
+                    yield ev
+        finally:
+            self.restoring_doc = False
+            self.busy_doc_id = ""
 
     @rx.event
     async def purge_document_forever(self, doc_id: str):
-        res = await self._call_authed(lambda c: c.purge_document(doc_id, force=False))
-        if not res.ok:
-            yield rx.toast.error(res.error)
-            return
-        deleted_chunks = int(res.data.get("deleted_chunks") or 0) if isinstance(res.data, dict) else 0
-        yield rx.toast.success(f"Permanently deleted ({deleted_chunks} embeddings removed)", duration=2600)
-        if self.router.url.path.rstrip("/") == f"/documents/{doc_id}":
-            yield rx.redirect("/documents")
-        else:
-            async for ev in self.load_documents():
-                yield ev
+        self.busy_doc_id = doc_id
+        yield
+        try:
+            res = await self._call_authed(lambda c: c.purge_document(doc_id, force=False))
+            if not res.ok:
+                yield rx.toast.error(res.error)
+                return
+            deleted_chunks = int(res.data.get("deleted_chunks") or 0) if isinstance(res.data, dict) else 0
+            yield rx.toast.success(f"Permanently deleted ({deleted_chunks} embeddings removed)", duration=2600)
+            if self.router.url.path.rstrip("/") == f"/documents/{doc_id}":
+                yield rx.redirect("/documents")
+            else:
+                async for ev in self.load_documents():
+                    yield ev
+        finally:
+            if not self.purging_doc:
+                self.busy_doc_id = ""
 
     # ------------------------------------------------------------------
     # Upload & YouTube
@@ -1612,6 +2953,239 @@ class AppState(rx.State):
         mb = max(1.0, self.upload_max_raw_split_bytes / (1024 * 1024))
         return f"{int(mb)} MB" if abs(mb - round(mb)) < 0.05 else f"{mb:.1f} MB"
 
+    @rx.var
+    def staged_upload_count(self) -> int:
+        return len(self.staged_uploads)
+
+    @rx.var
+    def visible_staged_uploads(self) -> list[StagedUploadFile]:
+        if len(self.staged_uploads) > _UPLOAD_VISIBLE_TILE_LIMIT:
+            return self.staged_uploads[:_UPLOAD_VISIBLE_TILE_LIMIT]
+        return self.staged_uploads
+
+    @rx.var
+    def overflow_staged_count(self) -> int:
+        return max(0, len(self.staged_uploads) - _UPLOAD_VISIBLE_TILE_LIMIT)
+
+    def _delete_staged_file(self, file_id: str) -> None:
+        entry = _STAGED_UPLOAD_PATHS.pop(file_id, None)
+        if entry and entry.get("path"):
+            Path(entry["path"]).unlink(missing_ok=True)
+
+    def _clear_all_staged_uploads(self) -> None:
+        for item in self.staged_uploads:
+            self._delete_staged_file(item.id)
+        self.staged_uploads = []
+        self.upload_preview_open = False
+        self.upload_preview_file = StagedUploadFile()
+        self.upload_preview_mode = "grid"
+
+    @rx.event
+    async def stage_upload_files(self, files: list[rx.UploadFile]):
+        """Stage dropped/selected files locally for instant preview, individual removal, and batch upload."""
+        if not files:
+            return
+        self.upload_error = ""
+        self.staging_files = True
+        yield
+        raw_limit_bytes = max(
+            int(self.upload_max_bytes or _MAX_FRONTEND_UPLOAD_BYTES),
+            int(self.upload_max_raw_split_bytes or _MAX_FRONTEND_RAW_SPLIT_BYTES),
+        )
+        raw_limit_label = self.upload_raw_limit_label
+        staged_dir = rx.get_upload_dir() / "staged"
+        staged_dir.mkdir(parents=True, exist_ok=True)
+        existing_keys = {(f.name, f.size_bytes) for f in self.staged_uploads}
+        added: list[StagedUploadFile] = []
+        errors: list[str] = []
+        try:
+            for file in files:
+                filename = file.filename or "upload"
+                suffix = Path(filename).suffix.lower()
+                if suffix not in SUPPORTED_FORMATS:
+                    errors.append(f"Unsupported file type: {suffix or filename}")
+                    continue
+                file_size = getattr(file, "size", None)
+                if file_size is not None and int(file_size) > raw_limit_bytes:
+                    errors.append(f"'{filename}' exceeds the maximum allowed size ({raw_limit_label}).")
+                    continue
+                data = await file.read(raw_limit_bytes + 1)
+                if len(data) > raw_limit_bytes:
+                    errors.append(f"'{filename}' exceeds the maximum allowed size ({raw_limit_label}).")
+                    continue
+                key = (filename, len(data))
+                if key in existing_keys:
+                    continue
+                token = uuid4().hex
+                rel_name = f"staged/{token}{suffix}"
+                disk_path = staged_dir / f"{token}{suffix}"
+                await asyncio.to_thread(disk_path.write_bytes, data)
+                validation_err = await asyncio.to_thread(_validate_staged_file, disk_path, filename)
+                if validation_err:
+                    disk_path.unlink(missing_ok=True)
+                    errors.append(validation_err)
+                    continue
+                kind = _classify_upload_kind(suffix)
+                text_preview = ""
+                if kind == "text":
+                    try:
+                        text_preview = data[:10_000].decode("utf-8", errors="replace")
+                    except Exception:
+                        text_preview = ""
+                elif suffix == ".docx":
+                    try:
+                        text_preview = await asyncio.to_thread(_extract_docx_preview, disk_path)
+                    except Exception:
+                        text_preview = ""
+                        disk_path.unlink(missing_ok=True)
+                        errors.append(f"'{filename}' appears to be damaged or unreadable.")
+                        continue
+                _STAGED_UPLOAD_PATHS[token] = {
+                    "path": str(disk_path),
+                    "owner": self.user_id or self.user_email,
+                    "created_at": time.monotonic(),
+                }
+                added.append(
+                    StagedUploadFile(
+                        id=token,
+                        name=filename,
+                        suffix=suffix.lstrip(".").upper() or "FILE",
+                        kind="text" if (suffix == ".docx" and text_preview) else kind,
+                        size_label=_format_file_size(len(data)),
+                        size_bytes=len(data),
+                        content_type=file.content_type or "application/octet-stream",
+                        preview_url=rel_name,
+                        text_preview=text_preview,
+                    )
+                )
+                existing_keys.add(key)
+            if added:
+                self.staged_uploads = [*self.staged_uploads, *added]
+            if errors:
+                self.upload_error = " ".join(errors[:2])
+        finally:
+            self.staging_files = False
+
+    @rx.event
+    def remove_staged_upload(self, file_id: str) -> None:
+        self._delete_staged_file(file_id)
+        remaining = [f for f in self.staged_uploads if f.id != file_id]
+        self.staged_uploads = remaining
+        if not remaining:
+            self.upload_preview_open = False
+            self.upload_preview_file = StagedUploadFile()
+            self.upload_preview_mode = "grid"
+        elif self.upload_preview_open and self.upload_preview_mode == "single" and self.upload_preview_file.id == file_id:
+            self.upload_preview_mode = "grid"
+            self.upload_preview_file = StagedUploadFile()
+
+    @rx.event
+    def open_upload_preview(self, file_id: str) -> None:
+        for item in self.staged_uploads:
+            if item.id == file_id:
+                self.upload_preview_file = item
+                self.upload_preview_mode = "single"
+                self.upload_preview_open = True
+                return
+
+    @rx.event
+    def open_upload_grid_preview(self) -> None:
+        if self.staged_uploads:
+            self.upload_preview_mode = "grid"
+            self.upload_preview_open = True
+
+    @rx.event
+    def close_upload_preview(self, open_val: bool = False) -> None:
+        self.upload_preview_open = bool(open_val)
+
+    @rx.event
+    async def submit_staged_uploads(self):
+        """Upload staged files using the existing validation and oversize confirmation flow."""
+        self.upload_error = ""
+        if not self.staged_uploads:
+            self.upload_error = "Select or drop at least one supported file."
+            return
+        if self.upload_chunk_overlap >= self.upload_chunk_size:
+            self.upload_error = "chunk_overlap must be smaller than chunk_size."
+            return
+        limit_bytes = max(1, int(self.upload_max_bytes or _MAX_FRONTEND_UPLOAD_BYTES))
+        self.uploading = True
+        yield
+        last_job_id = ""
+        uploaded_count = 0
+        try:
+            for item in list(self.staged_uploads):
+                entry = _STAGED_UPLOAD_PATHS.get(item.id)
+                if not entry or entry.get("owner") != (self.user_id or self.user_email):
+                    continue
+                disk_path = Path(entry["path"])
+                if not disk_path.is_file():
+                    self.remove_staged_upload(item.id)
+                    continue
+                suffix = Path(item.name).suffix.lower()
+                if suffix in IMAGE_FORMATS and not self.upload_process_images:
+                    self.upload_error = "Standalone images require 'Process images & OCR' to be enabled."
+                    return
+                data = disk_path.read_bytes()
+                if len(data) > limit_bytes:
+                    _cleanup_stale_pending_uploads()
+                    _PENDING_OVERSIZE_DIR.mkdir(parents=True, exist_ok=True)
+                    token = uuid4().hex
+                    tmp_path = _PENDING_OVERSIZE_DIR / f"{token}{suffix}"
+                    tmp_path.write_bytes(data)
+                    _PENDING_OVERSIZE_UPLOADS[token] = {
+                        "path": str(tmp_path),
+                        "filename": item.name,
+                        "content_type": item.content_type,
+                        "size": len(data),
+                        "owner": self.user_id or self.user_email,
+                        "created_at": time.monotonic(),
+                    }
+                    self.oversize_token = token
+                    self.oversize_filename = item.name
+                    self.oversize_size_mb = f"{len(data) / (1024 * 1024):.1f}"
+                    self.oversize_is_pdf = suffix == ".pdf"
+                    self.oversize_est_parts = max(2, math.ceil(len(data) / (9 * 1024 * 1024)))
+                    self.oversize_process_images = bool(self.upload_process_images)
+                    self.oversize_chunk_size = int(self.upload_chunk_size)
+                    self.oversize_chunk_overlap = int(self.upload_chunk_overlap)
+                    self.oversize_dialog_open = True
+                    self.remove_staged_upload(item.id)
+                    return
+                res = await self._call_authed(
+                    lambda c: c.upload_document(
+                        filename=item.name,
+                        content=data,
+                        content_type=item.content_type,
+                        process_images=self.upload_process_images,
+                        chunk_size=self.upload_chunk_size,
+                        chunk_overlap=self.upload_chunk_overlap,
+                        oversize_mode="reject",
+                    )
+                )
+                if not res.ok:
+                    self.upload_error = res.error
+                    return
+                payload = res.data if isinstance(res.data, dict) else {}
+                last_job_id = str(payload.get("job_id", ""))
+                doc_id = str(payload.get("document_id", ""))
+                if last_job_id:
+                    job_stub = JobItem(id=last_job_id, document_id=doc_id, state="queued", stage="queued", progress=0)
+                    self.recent_jobs = [job_stub, *[j for j in self.recent_jobs if j.id != last_job_id]][:8]
+                self.remove_staged_upload(item.id)
+                uploaded_count += 1
+        except Exception as exc:
+            self.upload_error = f"Upload failed: {exc}"
+            return
+        finally:
+            self.uploading = False
+        if uploaded_count == 1 and last_job_id:
+            yield rx.toast.success("Upload accepted — tracking ingestion job", duration=2500)
+            yield rx.redirect(f"/documents/jobs/{last_job_id}")
+        elif uploaded_count > 1:
+            yield rx.toast.success(f"{uploaded_count} files uploaded — tracking ingestion jobs", duration=2500)
+            yield rx.redirect("/documents")
+
     @rx.event
     async def on_upload_page_load(self):
         self.close_mobile_nav()
@@ -1620,8 +3194,13 @@ class AppState(rx.State):
             yield rx.redirect("/login")
             return
         self.upload_error = ""
+        yield sync_browser_meta(
+            "Upload Document · RAG Studio",
+            "Upload PDFs, Office files, Markdown, HTML, emails, or images with automatic text and visual extraction.",
+        )
         self.oversize_dialog_open = False
         self.oversize_token = ""
+        self._clear_all_staged_uploads()
         self._sync_prefs_from_storage()
         self.upload_process_images = self.default_process_images
         self.upload_chunk_size = self.default_chunk_size
@@ -1644,6 +3223,10 @@ class AppState(rx.State):
             yield rx.redirect("/login")
             return
         self.youtube_error = ""
+        yield sync_browser_meta(
+            "Import YouTube Video · RAG Studio",
+            "Index YouTube video transcripts with timestamps for searchable Q&A and grounded citations.",
+        )
         self._sync_prefs_from_storage()
         self.youtube_process_images = self.default_process_images
         self.youtube_chunk_size = self.default_chunk_size
@@ -1681,7 +3264,6 @@ class AppState(rx.State):
                         f"'{filename}' is {actual_mb:.1f} MB, which exceeds the maximum allowed size ({raw_limit_label}). "
                         "Upload was stopped and no further steps were started — please compress or split the file first."
                     )
-                    yield rx.clear_selected_files("doc_upload")
                     return
                 data = await file.read(raw_limit_bytes + 1)
                 if len(data) > raw_limit_bytes:
@@ -1689,7 +3271,6 @@ class AppState(rx.State):
                         f"'{filename}' exceeds the maximum allowed size ({raw_limit_label}). "
                         "Upload was stopped and no further steps were started — please compress or split the file first."
                     )
-                    yield rx.clear_selected_files("doc_upload")
                     return
                 ctype = file.content_type or "application/octet-stream"
                 # Hybrid A+B confirmation gate: pause instead of auto-uploading oversized files.
@@ -1728,8 +3309,6 @@ class AppState(rx.State):
                 )
                 if not res.ok:
                     self.upload_error = res.error
-                    if res.status_code == 413:
-                        yield rx.clear_selected_files("doc_upload")
                     return
                 payload = res.data if isinstance(res.data, dict) else {}
                 last_job_id = str(payload.get("job_id", ""))
@@ -1743,7 +3322,6 @@ class AppState(rx.State):
         finally:
             self.uploading = False
         if last_job_id:
-            yield rx.clear_selected_files("doc_upload")
             yield rx.toast.success("Upload accepted — tracking ingestion job", duration=2500)
             yield rx.redirect(f"/documents/jobs/{last_job_id}")
 
@@ -1757,7 +3335,6 @@ class AppState(rx.State):
             if entry and entry.get("path"):
                 Path(entry["path"]).unlink(missing_ok=True)
         self.upload_error = "Upload cancelled — no file was uploaded and no processing was started."
-        return rx.clear_selected_files("doc_upload")
 
     @rx.event
     async def confirm_oversize_upload(self, mode: str):
@@ -1773,12 +3350,10 @@ class AppState(rx.State):
             self.upload_error = "Pending upload expired. Please select the file again."
             if entry and entry.get("path"):
                 Path(entry["path"]).unlink(missing_ok=True)
-            yield rx.clear_selected_files("doc_upload")
             return
         tmp_path = Path(entry["path"])
         if not tmp_path.is_file():
             self.upload_error = "Pending upload file is no longer available. Please select it again."
-            yield rx.clear_selected_files("doc_upload")
             return
         self.upload_error = ""
         self.uploading = True
@@ -1799,7 +3374,6 @@ class AppState(rx.State):
             )
             if not res.ok:
                 self.upload_error = res.error
-                yield rx.clear_selected_files("doc_upload")
                 return
             payload = res.data if isinstance(res.data, dict) else {}
             last_job_id = str(payload.get("job_id", ""))
@@ -1819,7 +3393,6 @@ class AppState(rx.State):
                 if clean_mode == "split"
                 else "Accepted — indexing for Q&A (no cloud backup)"
             )
-            yield rx.clear_selected_files("doc_upload")
             yield rx.toast.success(msg, duration=3000)
             yield rx.redirect(f"/documents/jobs/{last_job_id}")
 
@@ -1971,6 +3544,8 @@ class AppState(rx.State):
         self.transcript_chunks = []
         self.transcript_error = ""
         self.doc_tech_details_open = False
+        self.doc_assets = []
+        self.doc_assets_loading = False
         doc_id = self._extract_route_document_id().strip()
         if not doc_id:
             self.doc_detail_error = "Missing document ID."
@@ -1986,8 +3561,37 @@ class AppState(rx.State):
         if isinstance(res.data, dict):
             doc = _doc_from_dict(res.data)
             self.active_document = doc
+            d_title, d_desc = document_meta(doc.name, doc.source_type)
+            yield sync_browser_meta(d_title, d_desc)
             async for ev in self.load_document_preview(doc.id):
                 yield ev
+            async for ev in self.load_document_assets(doc.id):
+                yield ev
+
+    @rx.event
+    async def load_document_assets(self, doc_id: str = ""):
+        target = (doc_id or self.active_document.id).strip()
+        if not target:
+            return
+        self.doc_assets_loading = True
+        yield
+        res = await self._call_authed(lambda c: c.get_document_assets(target))
+        self.doc_assets_loading = False
+        if res.ok and isinstance(res.data, dict):
+            raw = res.data.get("assets") or []
+            self.doc_assets = [_asset_from_dict(a) for a in raw if isinstance(a, dict)]
+        else:
+            self.doc_assets = []
+
+    @rx.event
+    def open_asset_lightbox(self, asset: AssetItem):
+        self.active_asset = asset
+        self.asset_lightbox_open = True
+
+    @rx.event
+    def close_asset_lightbox(self, open_state: bool = False):
+        if not open_state:
+            self.asset_lightbox_open = False
 
     @rx.event
     async def load_job_detail(self):
@@ -2021,6 +3625,8 @@ class AppState(rx.State):
         if isinstance(res.data, dict):
             job = _job_from_dict(res.data)
             self.active_job = job
+            j_title, j_desc = job_meta(job.document_name, job.state, job.progress, job.stage)
+            yield sync_browser_meta(j_title, j_desc)
             self.recent_jobs = [job, *[j for j in self.recent_jobs if j.id != job.id]][:8]
             if job.cloud_public_id and job.document_id:
                 async for ev in self.load_document_preview(job.document_id):
@@ -2107,32 +3713,52 @@ class AppState(rx.State):
     async def load_chat_threads(self, *, select_first: bool = False):
         self.chats_loading = True
         yield
-        res = await self._call_authed(lambda c: c.list_chat_threads(limit=50))
-        self.chats_loading = False
-        if not res.ok:
-            self.chat_error = res.error
-            return
-        rows = res.data if isinstance(res.data, list) else []
-        self.threads = [_thread_from_dict(r) for r in rows if isinstance(r, dict)]
-        if select_first and self.threads and not self.active_thread_id:
-            non_empty = next((t for t in self.threads if t.message_count > 0), None)
-            target = non_empty or self.threads[0]
-            self.active_thread_id = target.id
-            await self.load_active_thread_messages()
-        await self._cleanup_unused_empty_threads(keep_thread_id=self.active_thread_id)
+        try:
+            res = await self._call_authed(lambda c: c.list_chat_threads(limit=50))
+            if not res.ok:
+                self.chat_error = res.error
+                return
+            rows = res.data if isinstance(res.data, list) else []
+            self.threads = [_thread_from_dict(r) for r in rows if isinstance(r, dict)]
+            if select_first and self.threads and not self.active_thread_id:
+                non_empty = next((t for t in self.threads if t.message_count > 0), None)
+                target = non_empty or self.threads[0]
+                self.active_thread_id = target.id
+                self.chats_loaded = True
+                self.chats_loading = False
+                yield
+                async for ev in self.load_active_thread_messages():
+                    yield ev
+            await self._cleanup_unused_empty_threads(keep_thread_id=self.active_thread_id)
+        finally:
+            self.chats_loaded = True
+            self.chats_loading = False
 
     @rx.event
     async def load_active_thread_messages(self):
         if not self.active_thread_id:
             self.active_messages = []
+            self.thread_messages_loading = False
             return
-        res = await self._call_authed(lambda c: c.get_chat_thread(self.active_thread_id))
-        if not res.ok:
-            self.chat_error = res.error
-            return
-        if isinstance(res.data, dict):
-            raw_msgs = res.data.get("messages") or []
-            self.active_messages = [_message_from_dict(m) for m in raw_msgs if isinstance(m, dict)]
+        self.thread_messages_loading = True
+        yield
+        try:
+            res = await self._call_authed(lambda c: c.get_chat_thread(self.active_thread_id))
+            if not res.ok:
+                self.chat_error = res.error
+                return
+            if isinstance(res.data, dict):
+                raw_msgs = res.data.get("messages") or []
+                self.active_messages = [_message_from_dict(m) for m in raw_msgs if isinstance(m, dict)]
+                t_title = str(res.data.get("title") or self.active_thread_title or "New chat")
+                first_q = next(
+                    (str(m.get("content") or "") for m in raw_msgs if isinstance(m, dict) and m.get("role") == "user" and str(m.get("content") or "").strip()),
+                    "",
+                )
+                c_title, c_desc = chat_meta(t_title, first_q)
+                yield sync_browser_meta(c_title, c_desc)
+        finally:
+            self.thread_messages_loading = False
 
     async def _ensure_db_thread(self) -> str:
         if self.active_thread_id:
@@ -2147,23 +3773,168 @@ class AppState(rx.State):
         return ""
 
     @rx.event
+    async def load_sidebar_data(self):
+        """Bootstrap profile, sidebar chats, and sidebar widgets together on any app page."""
+        from rag_studio.widget_state import WidgetState
+
+        if self.sidebar_bootstrap_inflight:
+            return
+        widget_state = await self.get_state(WidgetState)
+        if self.chats_loaded and widget_state.sidebar_widgets_loaded and self.is_authenticated:
+            return
+
+        self.sidebar_bootstrap_inflight = True
+        if not self.is_authenticated:
+            self.auth_checking = True
+        if not self.chats_loaded and len(self.threads) == 0:
+            self.chats_loading = True
+        if not widget_state.sidebar_widgets_loaded and len(widget_state.sidebar_widgets) == 0:
+            widget_state.sidebar_widgets_loading = True
+        yield
+        try:
+            ok = await self._ensure_authenticated()
+            if not ok:
+                widget_state.sidebar_widgets = []
+                widget_state.sidebar_widgets_loading = False
+                widget_state.sidebar_widgets_loaded = False
+                self.chats_loading = False
+                return
+
+            need_chats = not self.chats_loaded
+            need_widgets = not widget_state.sidebar_widgets_loaded
+            if need_chats or need_widgets:
+                await self._fetch_sidebar_chats_and_widgets(
+                    widget_state,
+                    fetch_chats=need_chats,
+                    fetch_widgets=need_widgets,
+                )
+        finally:
+            self.sidebar_bootstrap_inflight = False
+
+    async def _fetch_sidebar_chats_and_widgets(
+        self,
+        widget_state,
+        *,
+        fetch_chats: bool = True,
+        fetch_widgets: bool = True,
+    ) -> None:
+        """Fetch sidebar conversations and widgets in parallel so neither waits behind the other."""
+        from rag_studio.widget_state import WidgetSummary
+
+        tasks = []
+        if fetch_chats:
+            self.chats_loading = True
+            tasks.append(("chats", self._call_authed(lambda c: c.list_chat_threads(limit=50))))
+        if fetch_widgets:
+            widget_state.sidebar_widgets_loading = True
+            tasks.append(("widgets", self._call_authed(lambda c: c.list_widgets())))
+        if not tasks:
+            return
+
+        results = await asyncio.gather(*(coro for _, coro in tasks), return_exceptions=True)
+        for (kind, _), res in zip(tasks, results):
+            if kind == "chats":
+                try:
+                    if not isinstance(res, Exception) and res.ok:
+                        rows = res.data if isinstance(res.data, list) else []
+                        self.threads = [_thread_from_dict(r) for r in rows if isinstance(r, dict)]
+                    elif not isinstance(res, Exception) and not self.chat_error:
+                        self.chat_error = res.error
+                finally:
+                    self.chats_loaded = True
+                    self.chats_loading = False
+            elif kind == "widgets":
+                try:
+                    if not isinstance(res, Exception) and res.ok and isinstance(res.data, list):
+                        widget_state.sidebar_widgets = [
+                            WidgetSummary(
+                                id=str(r.get("id") or ""),
+                                public_id=str(r.get("public_id") or ""),
+                                name=str(r.get("name") or ""),
+                                display_name=str(r.get("display_name") or r.get("name") or ""),
+                                status=str(r.get("status") or "draft"),
+                                is_enabled=bool(r.get("is_enabled", True)),
+                                published_version=int(r.get("published_version") or 0),
+                                primary_color=str(r.get("primary_color") or "#f97316"),
+                                launcher_icon=str(r.get("launcher_icon") or "message"),
+                                launcher_bg_color=str(r.get("launcher_bg_color") or r.get("primary_color") or "#f97316"),
+                                launcher_icon_color=str(r.get("launcher_icon_color") or "#ffffff"),
+                                updated_at=str(r.get("updated_at") or ""),
+                            )
+                            for r in res.data[:12]
+                        ]
+                finally:
+                    widget_state.sidebar_widgets_loaded = True
+                    widget_state.sidebar_widgets_loading = False
+
+    @rx.event
     async def on_chat_load(self):
+        from rag_studio.widget_state import WidgetState
+
         self.close_mobile_nav()
         self.polling_active = False
+        widget_state = await self.get_state(WidgetState)
+        if not self.is_authenticated:
+            self.auth_checking = True
+        if not self.chats_loaded and len(self.threads) == 0:
+            self.chats_loading = True
+        if not widget_state.sidebar_widgets_loaded and len(widget_state.sidebar_widgets) == 0:
+            widget_state.sidebar_widgets_loading = True
+        yield
+
         if not await self._ensure_authenticated():
+            widget_state.sidebar_widgets = []
+            widget_state.sidebar_widgets_loading = False
+            widget_state.sidebar_widgets_loaded = False
+            self.chats_loading = False
             yield rx.redirect("/login")
             return
+
         self.docs_view_mode = "active"
         self._sync_prefs_from_storage()
         self.query_k = self.default_k
-        self.query_mode = self.default_query_mode
-        async for ev in self.check_health():
-            yield ev
-        async for ev in self.load_documents():
-            yield ev
-        await self.load_document_summary_and_sources()
-        async for ev in self.load_chat_threads(select_first=True):
-            yield ev
+        # Always open chat on Smart Answer until the user switches modes.
+        self.query_mode = "answers"
+
+        # Load sidebar chats AND widgets FIRST in parallel — never block them behind health/docs!
+        await self._fetch_sidebar_chats_and_widgets(
+            widget_state,
+            fetch_chats=True,
+            fetch_widgets=True,
+        )
+        if self.threads and not self.active_thread_id:
+            non_empty = next((t for t in self.threads if t.message_count > 0), None)
+            target = non_empty or self.threads[0]
+            self.active_thread_id = target.id
+            yield
+            async for ev in self.load_active_thread_messages():
+                yield ev
+        else:
+            c_title, c_desc = chat_meta("New chat", "")
+            yield sync_browser_meta(c_title, c_desc)
+            yield
+        await self._cleanup_unused_empty_threads(keep_thread_id=self.active_thread_id)
+
+        # Fetch active documents once (no duplicate limit=20 + limit=100) and summary KPIs in parallel.
+        docs_res, sum_res = await asyncio.gather(
+            self._call_authed(lambda c: c.list_documents(limit=100, offset=0, only_deleted=False)),
+            self._call_authed(lambda c: c.document_summary()),
+        )
+        if docs_res.ok and isinstance(docs_res.data, list):
+            all_docs = [_doc_from_dict(r) for r in docs_res.data if isinstance(r, dict)]
+            self.chat_source_options = all_docs
+            self.documents = all_docs[: self.docs_limit]
+            self.docs_has_more = len(all_docs) > self.docs_limit
+            eligible_ids = {d.id for d in self.eligible_chat_documents}
+            if self.selected_doc_ids:
+                self.selected_doc_ids = [x for x in self.selected_doc_ids if x in eligible_ids]
+            elif self.auto_select_ready_docs and eligible_ids:
+                self.selected_doc_ids = [d.id for d in self.eligible_chat_documents][:10]
+        if sum_res.ok and isinstance(sum_res.data, dict):
+            self.docs_summary_total = int(sum_res.data.get("active_total") or 0)
+            self.docs_summary_ready = int(sum_res.data.get("ready") or 0)
+            self.docs_summary_pending = int(sum_res.data.get("pending") or 0)
+            self.docs_summary_failed = int(sum_res.data.get("failed") or 0)
         doc_param = self.router.url.query_parameters.get("doc", "")
         if doc_param:
             for d in self.eligible_chat_documents:
@@ -2196,6 +3967,9 @@ class AppState(rx.State):
         self.chat_error = ""
         self.editing_message_id = ""
         self.chat_input = ""
+        self.query_mode = "answers"
+        c_title, c_desc = chat_meta("New chat", "")
+        yield sync_browser_meta(c_title, c_desc)
         if old_id:
             await self._cleanup_unused_empty_threads(keep_thread_id="")
 
@@ -2203,24 +3977,36 @@ class AppState(rx.State):
     async def select_thread(self, thread_id: str):
         prev_id = self.active_thread_id
         self.active_thread_id = thread_id
+        self.active_messages = []
         self.chat_error = ""
         self.editing_message_id = ""
         self.skip_typing_flag = True
         self.chats_drawer_open = False
-        if prev_id and prev_id != thread_id:
-            await self._cleanup_unused_empty_threads(keep_thread_id=thread_id)
-        await self.load_active_thread_messages()
+        self.opening_thread_id = thread_id
+        yield
+        try:
+            if prev_id and prev_id != thread_id:
+                await self._cleanup_unused_empty_threads(keep_thread_id=thread_id)
+            async for ev in self.load_active_thread_messages():
+                yield ev
+        finally:
+            self.opening_thread_id = ""
 
     @rx.event
     async def toggle_pin_thread(self, thread: ChatThread):
         new_pin = not thread.is_pinned
-        res = await self._call_authed(lambda c: c.update_chat_thread(thread.id, is_pinned=new_pin))
-        if not res.ok:
-            yield rx.toast.error(res.error)
-            return
-        yield rx.toast.success("Chat pinned" if new_pin else "Chat unpinned", duration=1600)
-        async for ev in self.load_chat_threads(select_first=False):
-            yield ev
+        self.busy_thread_id = thread.id
+        yield
+        try:
+            res = await self._call_authed(lambda c: c.update_chat_thread(thread.id, is_pinned=new_pin))
+            if not res.ok:
+                yield rx.toast.error(res.error)
+                return
+            yield rx.toast.success("Chat pinned" if new_pin else "Chat unpinned", duration=1600)
+            async for ev in self.load_chat_threads(select_first=False):
+                yield ev
+        finally:
+            self.busy_thread_id = ""
 
     def prompt_rename_thread(self, thread: ChatThread) -> None:
         self.rename_chat_id = thread.id
@@ -2231,22 +4017,34 @@ class AppState(rx.State):
         self.rename_chat_title = value
 
     def close_rename_chat(self, open_val: bool = False) -> None:
-        self.rename_chat_open = open_val
+        if not self.renaming_chat:
+            self.rename_chat_open = open_val
 
     @rx.event
     async def confirm_rename_thread(self):
         new_title = self.rename_chat_title.strip()
         tid = self.rename_chat_id
-        if not tid or not new_title:
+        if not tid or not new_title or self.renaming_chat:
             return
-        self.rename_chat_open = False
-        res = await self._call_authed(lambda c: c.update_chat_thread(tid, title=new_title))
-        if not res.ok:
-            yield rx.toast.error(res.error)
-            return
-        yield rx.toast.success("Chat renamed", duration=1600)
-        async for ev in self.load_chat_threads(select_first=False):
-            yield ev
+        self.renaming_chat = True
+        self.busy_thread_id = tid
+        yield
+        try:
+            res = await self._call_authed(lambda c: c.update_chat_thread(tid, title=new_title))
+            if not res.ok:
+                yield rx.toast.error(res.error)
+                return
+            self.rename_chat_open = False
+            yield rx.toast.success("Chat renamed", duration=1600)
+            if self.active_thread_id == tid:
+                first_q = next((m.content for m in self.active_messages if m.role == "user" and m.content.strip()), "")
+                c_title, c_desc = chat_meta(new_title, first_q)
+                yield sync_browser_meta(c_title, c_desc)
+            async for ev in self.load_chat_threads(select_first=False):
+                yield ev
+        finally:
+            self.renaming_chat = False
+            self.busy_thread_id = ""
 
     def prompt_delete_thread(self, thread: ChatThread) -> None:
         self.delete_chat_id = thread.id
@@ -2254,63 +4052,82 @@ class AppState(rx.State):
         self.delete_chat_open = True
 
     def close_delete_chat(self, open_val: bool = False) -> None:
-        self.delete_chat_open = open_val
+        if not self.deleting_chat:
+            self.delete_chat_open = open_val
 
     @rx.event
     async def confirm_delete_thread(self):
         tid = self.delete_chat_id
-        self.delete_chat_open = False
-        if not tid:
+        if not tid or self.deleting_chat:
             return
-        res = await self._call_authed(lambda c: c.delete_chat_thread(tid))
-        if not res.ok:
-            yield rx.toast.error(res.error)
-            return
-        if self.active_thread_id == tid:
-            self.active_thread_id = ""
-            self.active_messages = []
-        yield rx.toast.success("Chat deleted", duration=1800)
-        async for ev in self.load_chat_threads(select_first=True):
-            yield ev
+        self.deleting_chat = True
+        self.busy_thread_id = tid
+        yield
+        try:
+            res = await self._call_authed(lambda c: c.delete_chat_thread(tid))
+            if not res.ok:
+                yield rx.toast.error(res.error)
+                return
+            self.delete_chat_open = False
+            if self.active_thread_id == tid:
+                self.active_thread_id = ""
+                self.active_messages = []
+            yield rx.toast.success("Chat deleted", duration=1800)
+            async for ev in self.load_chat_threads(select_first=True):
+                yield ev
+        finally:
+            self.deleting_chat = False
+            self.busy_thread_id = ""
 
     @rx.event
     async def duplicate_thread(self, thread_id: str):
-        res = await self._call_authed(lambda c: c.duplicate_chat_thread(thread_id))
-        if not res.ok or not isinstance(res.data, dict):
-            yield rx.toast.error(res.error or "Could not duplicate chat")
-            return
-        new_thread = _thread_from_dict(res.data)
-        self.active_thread_id = new_thread.id
-        yield rx.toast.success("Chat duplicated", duration=1800)
-        async for ev in self.load_chat_threads(select_first=False):
-            yield ev
-        await self.load_active_thread_messages()
+        self.busy_thread_id = thread_id
+        yield
+        try:
+            res = await self._call_authed(lambda c: c.duplicate_chat_thread(thread_id))
+            if not res.ok or not isinstance(res.data, dict):
+                yield rx.toast.error(res.error or "Could not duplicate chat")
+                return
+            new_thread = _thread_from_dict(res.data)
+            self.active_thread_id = new_thread.id
+            yield rx.toast.success("Chat duplicated", duration=1800)
+            async for ev in self.load_chat_threads(select_first=False):
+                yield ev
+            async for ev in self.load_active_thread_messages():
+                yield ev
+        finally:
+            self.busy_thread_id = ""
 
     @rx.event
     async def copy_thread_markdown(self, thread_id: str):
-        res = await self._call_authed(lambda c: c.get_chat_thread(thread_id))
-        if not res.ok or not isinstance(res.data, dict):
-            yield rx.toast.error(res.error or "Could not load chat to copy")
-            return
-        title = str(res.data.get("title") or "Chat")
-        lines = [f"# {title}", ""]
-        for m in res.data.get("messages") or []:
-            heading = "## You" if m.get("role") == "user" else f"## Assistant ({m.get('mode', 'answers')})"
-            lines.append(f"{heading} — {_fmt_timestamp(m.get('created_at'))}")
-            lines.append("")
-            lines.append(str(m.get("content") or m.get("error") or ""))
-            sources = m.get("sources") or []
-            if sources:
+        self.busy_thread_id = thread_id
+        yield
+        try:
+            res = await self._call_authed(lambda c: c.get_chat_thread(thread_id))
+            if not res.ok or not isinstance(res.data, dict):
+                yield rx.toast.error(res.error or "Could not load chat to copy")
+                return
+            title = str(res.data.get("title") or "Chat")
+            lines = [f"# {title}", ""]
+            for m in res.data.get("messages") or []:
+                heading = "## You" if m.get("role") == "user" else f"## Assistant ({m.get('mode', 'answers')})"
+                lines.append(f"{heading} — {_fmt_timestamp(m.get('created_at'))}")
                 lines.append("")
-                lines.append("**Citations:**")
-                for i, s in enumerate(sources, start=1):
-                    meta = s.get("metadata") or {}
-                    src = meta.get("source", s.get("document_id", ""))
-                    dist = float(s.get("distance") or 0.0)
-                    lines.append(f"- [{i}] {src} (chunk {s.get('ordinal', 0)}, d={dist:.3f})")
-            lines.append("")
-        yield rx.set_clipboard("\n".join(lines))
-        yield rx.toast.success("Chat copied as Markdown", duration=1800)
+                lines.append(str(m.get("content") or m.get("error") or ""))
+                sources = m.get("sources") or []
+                if sources:
+                    lines.append("")
+                    lines.append("**Citations:**")
+                    for i, s in enumerate(sources, start=1):
+                        meta = s.get("metadata") or {}
+                        src = meta.get("source", s.get("document_id", ""))
+                        dist = float(s.get("distance") or 0.0)
+                        lines.append(f"- [{i}] {src} (chunk {s.get('ordinal', 0)}, d={dist:.3f})")
+                lines.append("")
+            yield rx.set_clipboard("\n".join(lines))
+            yield rx.toast.success("Chat copied as Markdown", duration=1800)
+        finally:
+            self.busy_thread_id = ""
 
     def use_starter_prompt(self, prompt: str) -> None:
         self.chat_input = prompt
@@ -2440,9 +4257,11 @@ class AppState(rx.State):
 
         rewritten_query = ""
         source_provenance: list[dict] = []
+        raw_assets: list[dict] = []
         if mode == "answers" and isinstance(res.data, dict):
             answer_text = str(res.data.get("answer", ""))
             raw_sources = res.data.get("sources") or []
+            raw_assets = res.data.get("assets") or []
             source_provenance = res.data.get("source_provenance") or []
             rewritten_query = str(res.data.get("rewritten_query") or "")
         else:
@@ -2465,6 +4284,7 @@ class AppState(rx.State):
             else:
                 answer_text = "No matching passages were found in your selected sources."
 
+        live_assets = [_asset_from_dict(a) for a in raw_assets if isinstance(a, dict)]
         saved = await self._call_authed(
             lambda c: c.append_chat_message(
                 thread_id,
@@ -2472,16 +4292,18 @@ class AppState(rx.State):
                 content=answer_text,
                 mode=mode,
                 sources=raw_sources,
+                assets=raw_assets,
                 source_provenance=source_provenance,
             )
         )
         if saved.ok and isinstance(saved.data, dict):
-            final_msg = _message_from_dict(saved.data)
+            final_msg = _clone_message(_message_from_dict(saved.data), assets=live_assets)
         else:
             citations = [_citation_from_dict(i + 1, r) for i, r in enumerate(raw_sources) if isinstance(r, dict)]
             final_msg = ChatMessage(
                 role="assistant", content=answer_text, mode=mode,
                 sources=citations, unique_sources=_group_sources(citations),
+                assets=live_assets,
             )
 
         completed_steps = [s.rstrip("…") for s in live_steps[: step_idx + 1]]
@@ -2530,6 +4352,11 @@ class AppState(rx.State):
                 return
             self.active_messages = [*self.active_messages, _message_from_dict(saved.data)]
             self.chat_input = ""
+            c_title, c_desc = chat_meta(
+                self.active_thread_title if self.active_thread_title != "New chat" else auto_title,
+                q,
+            )
+            yield sync_browser_meta(c_title, c_desc)
         finally:
             self.is_sending = False
         async for ev in self._run_rag_turn(thread_id, q):
@@ -2544,21 +4371,26 @@ class AppState(rx.State):
         if not target or not self.active_thread_id:
             self.cancel_edit()
             return
-        rw = await self._call_authed(lambda c: c.rewind_chat_thread(self.active_thread_id, from_ordinal=target.ordinal, include_ordinal=False))
-        if not rw.ok:
-            self.chat_error = rw.error or "Could not rewind conversation. Please retry."
-            yield rx.toast.error(self.chat_error)
-            return
-        upd = await self._call_authed(lambda c: c.update_chat_message(self.active_thread_id, target.id, content=q))
-        if not upd.ok or not isinstance(upd.data, dict):
-            self.chat_error = upd.error or "Could not update message. Please retry."
-            yield rx.toast.error(self.chat_error)
-            return
-        kept = [m for m in self.active_messages if m.ordinal < target.ordinal]
-        kept.append(_message_from_dict(upd.data))
-        self.active_messages = kept
-        self.editing_message_id = ""
-        self.editing_content = ""
+        self.rewinding_message_id = target.id
+        yield
+        try:
+            rw = await self._call_authed(lambda c: c.rewind_chat_thread(self.active_thread_id, from_ordinal=target.ordinal, include_ordinal=False))
+            if not rw.ok:
+                self.chat_error = rw.error or "Could not rewind conversation. Please retry."
+                yield rx.toast.error(self.chat_error)
+                return
+            upd = await self._call_authed(lambda c: c.update_chat_message(self.active_thread_id, target.id, content=q))
+            if not upd.ok or not isinstance(upd.data, dict):
+                self.chat_error = upd.error or "Could not update message. Please retry."
+                yield rx.toast.error(self.chat_error)
+                return
+            kept = [m for m in self.active_messages if m.ordinal < target.ordinal]
+            kept.append(_message_from_dict(upd.data))
+            self.active_messages = kept
+            self.editing_message_id = ""
+            self.editing_content = ""
+        finally:
+            self.rewinding_message_id = ""
         async for ev in self._run_rag_turn(self.active_thread_id, q):
             yield ev
 
@@ -2574,12 +4406,17 @@ class AppState(rx.State):
         prompt = next((msgs[j].content for j in range(idx - 1, -1, -1) if msgs[j].role == "user"), "")
         if not prompt:
             return
-        rw = await self._call_authed(lambda c: c.rewind_chat_thread(self.active_thread_id, from_ordinal=target.ordinal, include_ordinal=True))
-        if not rw.ok:
-            self.chat_error = rw.error or "Could not regenerate response. Please retry."
-            yield rx.toast.error(self.chat_error)
-            return
-        self.active_messages = msgs[:idx]
+        self.rewinding_message_id = assistant_msg_id
+        yield
+        try:
+            rw = await self._call_authed(lambda c: c.rewind_chat_thread(self.active_thread_id, from_ordinal=target.ordinal, include_ordinal=True))
+            if not rw.ok:
+                self.chat_error = rw.error or "Could not regenerate response. Please retry."
+                yield rx.toast.error(self.chat_error)
+                return
+            self.active_messages = msgs[:idx]
+        finally:
+            self.rewinding_message_id = ""
         async for ev in self._run_rag_turn(self.active_thread_id, prompt):
             yield ev
 

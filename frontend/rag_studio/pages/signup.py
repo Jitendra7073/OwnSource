@@ -123,7 +123,7 @@ def signup_page() -> rx.Component:
                         spacing="3",
                         width="100%",
                     ),
-                    oauth_providers_section(),
+                    oauth_providers_section(show_last_used=False),
                     rx.hstack(
                         rx.text("Already have an account?", size="2", color=rx.color("gray", 10)),
                         rx.link(rx.text("Sign in", size="2", weight="medium", color=rx.color("orange", 11)), href="/login"),

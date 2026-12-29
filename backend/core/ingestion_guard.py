@@ -86,7 +86,31 @@ class ScreeningResult:
 
 
 class IngestionPolicyError(ValueError):
-    """Raised when an uploaded file violates format, signature, or resource-ceiling rules."""
+    """Raised when an uploaded file violates format, signature, structure, or resource-ceiling rules."""
+
+    def __init__(self, message: str, *, code: str = "FILE_CORRUPTED", http_status: int = 422) -> None:
+        super().__init__(message)
+        self.code = code
+        self.http_status = http_status
+
+
+# ECMA-376 OOXML and OpenDocument required package entries (never treat arbitrary ZIPs as valid Office docs).
+_OOXML_REQUIRED_ENTRIES: dict[str, tuple[str, ...]] = {
+    ".docx": ("[Content_Types].xml", "word/document.xml"),
+    ".pptx": ("[Content_Types].xml", "ppt/presentation.xml"),
+    ".xlsx": ("[Content_Types].xml", "xl/workbook.xml"),
+    ".odt": ("content.xml", "META-INF/manifest.xml"),
+    ".ods": ("content.xml", "META-INF/manifest.xml"),
+    ".odp": ("content.xml", "META-INF/manifest.xml"),
+}
+
+_TEXT_VALIDATION_EXTS = frozenset({
+    ".txt", ".log", ".json", ".jsonl", ".yaml", ".yml", ".xml",
+    ".html", ".htm", ".xhtml", ".md", ".markdown", ".csv",
+    ".adoc", ".asciidoc", ".vtt",
+})
+
+_MACRO_MARKERS = ("vbaproject.bin", "vbadata.xml")
 
 
 def compute_sha256(path: Path) -> str:
@@ -101,18 +125,32 @@ def validate_file_signature(path: Path) -> None:
     """Validate file header magic bytes match declared extension (prevents spoofing)."""
     suffix = path.suffix.lower()
     expected = _MAGIC_SIGNATURES.get(suffix)
-    if not expected:
-        return
+    if not path.is_file():
+        raise IngestionPolicyError("Uploaded file could not be read.", code="FILE_CORRUPTED", http_status=422)
     with path.open("rb") as fh:
         head = fh.read(16)
     if not head:
-        raise IngestionPolicyError("File is empty")
+        raise IngestionPolicyError(
+            "This file is empty. Please select a valid document.",
+            code="EMPTY_FILE",
+            http_status=422,
+        )
+    if not expected:
+        return
     if suffix == ".webp":
         if not (head.startswith(b"RIFF") and head[8:12] == b"WEBP"):
-            raise IngestionPolicyError("File content does not match WEBP signature")
+            raise IngestionPolicyError(
+                "The file content does not match its extension. Please verify the original file format.",
+                code="FILE_TYPE_MISMATCH",
+                http_status=422,
+            )
         return
     if not any(head.startswith(sig) for sig in expected):
-        raise IngestionPolicyError(f"File content does not match expected {suffix} signature")
+        raise IngestionPolicyError(
+            f"The file content does not match the expected {suffix} format. Please verify the original file.",
+            code="FILE_TYPE_MISMATCH",
+            http_status=422,
+        )
 
 
 def check_zip_expansion_bomb(
@@ -122,31 +160,73 @@ def check_zip_expansion_bomb(
     max_ratio: float = MAX_ZIP_RATIO,
     max_entries: int = MAX_ZIP_ENTRIES,
 ) -> None:
-    """Reject ZIP/OOXML archives exceeding expanded size, entry count, or compression ratio."""
-    if path.suffix.lower() not in _ZIP_BASED_EXTS:
+    """Reject ZIP/OOXML archives exceeding safety ceilings, containing macros, or missing required package entries."""
+    suffix = path.suffix.lower()
+    if suffix not in _ZIP_BASED_EXTS:
         return
     compressed_size = max(1, path.stat().st_size)
     try:
         with zipfile.ZipFile(path, "r") as zf:
             infos = zf.infolist()
             if len(infos) > max_entries:
-                raise IngestionPolicyError(f"Archive contains too many entries ({len(infos)} > {max_entries})")
+                raise IngestionPolicyError(
+                    f"Archive contains too many entries ({len(infos)} > {max_entries}).",
+                    code="ARCHIVE_LIMIT_EXCEEDED",
+                    http_status=422,
+                )
             total_uncompressed = 0
+            names_lower: set[str] = set()
             for info in infos:
+                norm_name = info.filename.replace("\\", "/")
                 # Reject zip-slip traversal paths inside archives.
-                if info.filename.startswith(("/", "\\")) or ".." in Path(info.filename.replace("\\", "/")).parts:
-                    raise IngestionPolicyError("Archive contains unsafe path traversal entry")
+                if info.filename.startswith(("/", "\\")) or ".." in Path(norm_name).parts:
+                    raise IngestionPolicyError(
+                        "Archive contains an unsafe path traversal entry.",
+                        code="UNSAFE_ARCHIVE_PATH",
+                        http_status=422,
+                    )
+                lower_name = norm_name.lower()
+                if any(lower_name.endswith(marker) for marker in _MACRO_MARKERS):
+                    raise IngestionPolicyError(
+                        "Macro-enabled Office documents are not allowed. Save an unlocked copy without macros and upload again.",
+                        code="MACRO_CONTENT_REJECTED",
+                        http_status=422,
+                    )
+                names_lower.add(lower_name)
                 total_uncompressed += max(0, info.file_size)
                 if total_uncompressed > max_expanded_bytes:
-                    raise IngestionPolicyError("Archive expanded content exceeds 200 MiB safety ceiling")
+                    raise IngestionPolicyError(
+                        "Archive expanded content exceeds the 200 MiB safety ceiling.",
+                        code="ARCHIVE_LIMIT_EXCEEDED",
+                        http_status=422,
+                    )
             if (total_uncompressed / compressed_size) > max_ratio:
-                raise IngestionPolicyError("Archive compression ratio exceeds safety ceiling")
-    except zipfile.BadZipFile as exc:
-        raise IngestionPolicyError("Malformed or corrupted archive file") from exc
+                raise IngestionPolicyError(
+                    "Archive compression ratio exceeds the safety ceiling.",
+                    code="ARCHIVE_LIMIT_EXCEEDED",
+                    http_status=422,
+                )
+            required = _OOXML_REQUIRED_ENTRIES.get(suffix)
+            if required:
+                missing = [req for req in required if req.lower() not in names_lower]
+                if missing:
+                    raise IngestionPolicyError(
+                        f"This file does not appear to be a valid {suffix.upper().lstrip('.')} document (missing package structure).",
+                        code="FILE_TYPE_MISMATCH",
+                        http_status=422,
+                    )
+    except IngestionPolicyError:
+        raise
+    except (zipfile.BadZipFile, EOFError, OSError, RuntimeError) as exc:
+        raise IngestionPolicyError(
+            "This document appears to be damaged or incomplete. Please open it on your device, save a new copy, and upload it again.",
+            code="FILE_CORRUPTED",
+            http_status=422,
+        ) from exc
 
 
 def check_pdf_limits(path: Path, *, max_pages: int = MAX_PAGES) -> None:
-    """Reject encrypted PDFs and PDFs exceeding the page ceiling when pypdf is installed."""
+    """Reject encrypted PDFs, unreadable PDFs, and PDFs exceeding the page ceiling when pypdf is installed."""
     if path.suffix.lower() != ".pdf":
         return
     try:
@@ -155,16 +235,34 @@ def check_pdf_limits(path: Path, *, max_pages: int = MAX_PAGES) -> None:
         logger.debug("pypdf unavailable; skipping PDF page/encryption inspection")
         return
     try:
-        reader = PdfReader(str(path))
+        reader = PdfReader(str(path), strict=False)
         if reader.is_encrypted:
-            raise IngestionPolicyError("Encrypted PDFs cannot be safely inspected and are rejected")
+            raise IngestionPolicyError(
+                "This document is password-protected. Please upload an unlocked copy.",
+                code="ENCRYPTED_FILE",
+                http_status=422,
+            )
         page_count = len(reader.pages)
+        if page_count == 0:
+            raise IngestionPolicyError(
+                "This PDF contains no readable pages. Please save a new copy and upload it again.",
+                code="FILE_CORRUPTED",
+                http_status=422,
+            )
         if page_count > max_pages:
-            raise IngestionPolicyError(f"PDF exceeds maximum page limit ({page_count} > {max_pages})")
+            raise IngestionPolicyError(
+                f"This PDF exceeds the maximum page limit ({page_count} > {max_pages} pages).",
+                code="FILE_TOO_LARGE",
+                http_status=413,
+            )
     except IngestionPolicyError:
         raise
     except Exception as exc:
-        raise IngestionPolicyError(f"Malformed or unreadable PDF: {type(exc).__name__}") from exc
+        raise IngestionPolicyError(
+            "This PDF appears to be damaged or incomplete. Please open it on your device, save a new copy, and upload it again.",
+            code="FILE_CORRUPTED",
+            http_status=422,
+        ) from exc
 
 
 def check_image_limits(
@@ -173,7 +271,7 @@ def check_image_limits(
     max_pixels: int = MAX_IMAGE_PIXELS,
     max_frames: int = MAX_IMAGE_FRAMES,
 ) -> None:
-    """Reject decompression-bomb images exceeding pixel or frame ceilings when Pillow is installed."""
+    """Reject decompression-bomb or unreadable images when Pillow is installed."""
     if path.suffix.lower() not in {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}:
         return
     try:
@@ -184,14 +282,49 @@ def check_image_limits(
         with Image.open(path) as img:
             w, h = img.size
             if w * h > max_pixels:
-                raise IngestionPolicyError(f"Image exceeds megapixel ceiling ({w}x{h} > {max_pixels} px)")
+                raise IngestionPolicyError(
+                    f"This image exceeds the maximum resolution ceiling ({w}x{h} > {max_pixels} px).",
+                    code="FILE_TOO_LARGE",
+                    http_status=413,
+                )
             frames = getattr(img, "n_frames", 1)
             if frames > max_frames:
-                raise IngestionPolicyError(f"Image exceeds frame ceiling ({frames} > {max_frames})")
+                raise IngestionPolicyError(
+                    f"This image exceeds the maximum frame ceiling ({frames} > {max_frames}).",
+                    code="FILE_TOO_LARGE",
+                    http_status=413,
+                )
+            img.verify()
     except IngestionPolicyError:
         raise
     except Exception as exc:
-        raise IngestionPolicyError(f"Malformed or unreadable image: {type(exc).__name__}") from exc
+        raise IngestionPolicyError(
+            "This image appears to be damaged or incomplete. Please re-export it and upload again.",
+            code="FILE_CORRUPTED",
+            http_status=422,
+        ) from exc
+
+
+def check_text_encoding(path: Path) -> None:
+    """Reject binary payloads masquerading as plain-text, CSV, or markup files."""
+    if path.suffix.lower() not in _TEXT_VALIDATION_EXTS:
+        return
+    with path.open("rb") as fh:
+        sample = fh.read(65_536)
+    if not sample:
+        raise IngestionPolicyError(
+            "This file is empty. Please select a valid document.",
+            code="EMPTY_FILE",
+            http_status=422,
+        )
+    # UTF-16 BOM legitimately contains NUL bytes; otherwise NUL indicates binary spoofing.
+    has_utf16_bom = sample.startswith((b"\xff\xfe", b"\xfe\xff"))
+    if not has_utf16_bom and b"\x00" in sample[:8192]:
+        raise IngestionPolicyError(
+            "The file content does not match a text document. Please verify the original file format.",
+            code="FILE_TYPE_MISMATCH",
+            http_status=422,
+        )
 
 
 def validate_file_before_parse(path: Path) -> None:
@@ -200,6 +333,7 @@ def validate_file_before_parse(path: Path) -> None:
     check_zip_expansion_bomb(path)
     check_pdf_limits(path)
     check_image_limits(path)
+    check_text_encoding(path)
 
 
 def strip_untrusted_security_metadata(metadata: dict | None) -> dict:

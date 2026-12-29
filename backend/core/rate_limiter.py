@@ -187,8 +187,8 @@ class RedisTokenBucket:
 
         self._client = Redis.from_url(
             redis_url,
-            socket_connect_timeout=1.0,
-            socket_timeout=1.0,
+            socket_connect_timeout=0.5,
+            socket_timeout=0.5,
             decode_responses=True,
         )
         self._script = self._client.register_script(_REDIS_TOKEN_BUCKET_LUA)
@@ -196,10 +196,24 @@ class RedisTokenBucket:
         self._key_prefix = key_prefix
         self._fail_closed_tiers = fail_closed_tiers
         self._fail_closed_on_error = fail_closed_on_error
+        self._circuit_breaker_sec = 30.0
+        self._redis_retry_after = 0.0
 
     def consume(self, key: str, rule: RateLimitRule) -> RateLimitResult:
         if rule.capacity <= 0 or rule.refill_per_sec <= 0:
             raise ValueError("Token bucket capacity and refill_per_sec must be positive")
+        retry_after_ts = getattr(self, "_redis_retry_after", 0.0)
+        if time.monotonic() < retry_after_ts:
+            if self._fail_closed_on_error and rule.name in self._fail_closed_tiers:
+                return RateLimitResult(
+                    allowed=False,
+                    limit=rule.capacity,
+                    remaining=0,
+                    retry_after=5,
+                    reset_after=5,
+                    backend_unavailable=True,
+                )
+            return self._fallback.consume(key, rule)
         ttl = max(60, math.ceil(rule.capacity / rule.refill_per_sec) * 2)
         try:
             allowed, remaining, retry_after, reset_after = self._script(
@@ -214,6 +228,9 @@ class RedisTokenBucket:
                 reset_after=max(0, int(reset_after)),
             )
         except Exception:
+            breaker_sec = getattr(self, "_circuit_breaker_sec", 0.0)
+            if breaker_sec > 0:
+                self._redis_retry_after = time.monotonic() + breaker_sec
             if self._fail_closed_on_error and rule.name in self._fail_closed_tiers:
                 return RateLimitResult(
                     allowed=False,
@@ -236,6 +253,7 @@ class RedisTokenBucket:
 _EXPENSIVE_PATHS = frozenset({
     "/v1/documents",
     "/v1/documents/youtube",
+    "/v1/documents/bulk-delete",
     "/v1/retrieve",
     "/v1/answers",
 })

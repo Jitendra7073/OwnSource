@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field, model_validator
 
 
 class IngestionOptions(BaseModel):
-    process_images: bool = False
+    process_images: bool = True
     chunk_size: int = Field(default=1000, ge=200, le=2000)
     chunk_overlap: int = Field(default=200, ge=0, le=500)
 
@@ -38,6 +38,40 @@ class RetrievalRequest(BaseModel):
 
 class RetrievalToggleRequest(BaseModel):
     retrieval_enabled: bool
+
+
+# --- Bulk Document Operation contracts ---
+
+class SelectionTokenRequest(BaseModel):
+    view: Literal["active", "trash"] = "active"
+    search: str = Field(default="", max_length=120)
+    state: Literal["all", "ready", "pending", "failed"] = "all"
+
+
+class ExplicitBulkSelection(BaseModel):
+    mode: Literal["explicit"]
+    document_ids: list[UUID] = Field(min_length=1, max_length=10000)
+
+
+class AllMatchingBulkSelection(BaseModel):
+    mode: Literal["all_matching"]
+    selection_token: str = Field(min_length=10, max_length=4096)
+    excluded_ids: list[UUID] = Field(default_factory=list, max_length=10000)
+
+
+class BulkDeleteRequest(BaseModel):
+    action: Literal["move_to_trash", "permanent_delete"]
+    selection: ExplicitBulkSelection | AllMatchingBulkSelection = Field(discriminator="mode")
+    confirmed_count: int | None = Field(default=None, ge=1, le=100000)
+
+
+class BulkDeleteAccepted(BaseModel):
+    operation_id: UUID
+    status: str
+    total: int
+    action: str
+    replayed: bool = False
+    status_url: str
 
 
 # --- Auth contracts (Supabase Auth proxy) ---
@@ -102,6 +136,7 @@ class ChatMessageCreate(BaseModel):
     mode: Literal["answers", "retrieve"] = "answers"
     error: str = Field(default="", max_length=2000)
     sources: list[dict] = Field(default_factory=list)
+    assets: list[dict] = Field(default_factory=list)
     source_provenance: list[dict] = Field(default_factory=list)
     auto_title: str | None = Field(default=None, max_length=120)
 
@@ -132,9 +167,27 @@ class SourceChunk(BaseModel):
     distance: float
 
 
+class AssetItem(BaseModel):
+    asset_id: str
+    document_id: str
+    document_name: str = "Document"
+    asset_type: str = "unknown"
+    title: str = "Document visual"
+    caption: str = ""
+    page: int | None = None
+    pages: list[int] = Field(default_factory=list)
+    width: int = 0
+    height: int = 0
+    mime_type: str = "image/png"
+    url: str = ""
+    download_url: str = ""
+    unavailable: bool = False
+
+
 class AnswerResponse(BaseModel):
     answer: str
     sources: list[SourceChunk]
+    assets: list[AssetItem] = Field(default_factory=list)
     source_provenance: list[dict] = Field(default_factory=list)
     rewritten_query: str | None = None
     intent: str = "needs_rag"

@@ -11,6 +11,7 @@ from core.config import clear_settings_cache, get_settings
 from core.rate_limiter import TokenBucketRateLimitMiddleware, close_shared_limiter
 from core.session_store import revocation_store
 from db.pool import pool
+from services.fetch_cache import fetch_cache
 
 logger = logging.getLogger(__name__)
 
@@ -21,9 +22,13 @@ async def lifespan(app: FastAPI):
     settings = get_settings()
     if settings.rate_limit_backend == "redis" and settings.redis_url:
         revocation_store.configure_redis(settings.redis_url)
+    if settings.fetch_cache_enabled and settings.fetch_cache_backend in {"auto", "redis"} and settings.redis_url:
+        if settings.fetch_cache_backend == "redis" or settings.rate_limit_backend == "redis":
+            fetch_cache.configure_redis(settings.redis_url)
     if not settings.supabase_url or not settings.supabase_anon_key:
         logger.warning("SUPABASE_URL / SUPABASE_ANON_KEY not set — auth endpoints will return 503 until configured.")
     yield
+    fetch_cache.close()
     close_shared_limiter()
     revocation_store.close()
     health.close_redis_client()
@@ -74,7 +79,7 @@ def create_app() -> FastAPI:
         allow_credentials=False,
         allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type", "X-Widget-Session", "X-CSRF-Token", "Idempotency-Key", "Accept"],
-        expose_headers=["X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset", "Retry-After", "ETag"],
+        expose_headers=["X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset", "Retry-After", "ETag", "X-Cache"],
         max_age=600,
     )
     application.include_router(health.router)

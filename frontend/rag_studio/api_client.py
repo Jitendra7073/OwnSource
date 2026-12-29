@@ -39,6 +39,8 @@ class ApiResult:
     status_code: int
     data: Any = None
     error: str = ""
+    error_code: str = ""
+    error_detail: dict[str, Any] = field(default_factory=dict)
     rate_limit: RateLimitSnapshot = field(default_factory=RateLimitSnapshot)
 
 
@@ -60,6 +62,8 @@ def _friendly_error(response: httpx.Response) -> str:
             raw = body.get("detail", "")
             if isinstance(raw, list):
                 detail = "; ".join(str(item.get("msg", item)) for item in raw)
+            elif isinstance(raw, dict):
+                detail = str(raw.get("message") or raw.get("code") or "")
             else:
                 detail = str(raw)
     except Exception:
@@ -176,10 +180,23 @@ class RagBackendClient:
             except Exception:
                 payload = response.text
             return ApiResult(ok=True, status_code=response.status_code, data=payload, rate_limit=rate)
+        error_code = ""
+        error_detail: dict[str, Any] = {}
+        try:
+            body = response.json()
+            if isinstance(body, dict):
+                raw_detail = body.get("detail")
+                if isinstance(raw_detail, dict):
+                    error_code = str(raw_detail.get("code") or "")
+                    error_detail = raw_detail
+        except Exception:
+            pass
         return ApiResult(
             ok=False,
             status_code=response.status_code,
             error=_friendly_error(response),
+            error_code=error_code,
+            error_detail=error_detail,
             rate_limit=rate,
         )
 
@@ -254,13 +271,19 @@ class RagBackendClient:
         include_deleted: bool = False,
         only_deleted: bool = False,
         search: str = "",
+        state: str = "all",
+        include_meta: bool = False,
     ) -> ApiResult:
         params: dict[str, Any] = {
             "limit": limit,
             "offset": offset,
             "include_deleted": str(include_deleted).lower(),
             "only_deleted": str(only_deleted).lower(),
+            "include_meta": str(include_meta).lower(),
         }
+        clean_state = (state or "all").strip().lower()
+        if clean_state in {"all", "ready", "pending", "failed"}:
+            params["state"] = clean_state
         clean_search = (search or "").strip()
         if clean_search:
             params["search"] = clean_search
@@ -268,6 +291,79 @@ class RagBackendClient:
             "GET",
             "/v1/documents",
             params=params,
+            timeout=20.0,
+        )
+
+    async def create_selection_token(
+        self,
+        *,
+        view: str,
+        search: str = "",
+        state: str = "all",
+    ) -> ApiResult:
+        return await self._request(
+            "POST",
+            "/v1/documents/selection-token",
+            json={"view": view, "search": (search or "").strip(), "state": state or "all"},
+            timeout=15.0,
+        )
+
+    async def bulk_delete_documents(
+        self,
+        *,
+        action: str,
+        selection: dict[str, Any],
+        idempotency_key: str,
+        confirmed_count: int | None = None,
+    ) -> ApiResult:
+        payload: dict[str, Any] = {"action": action, "selection": selection}
+        if confirmed_count is not None and confirmed_count >= 1:
+            payload["confirmed_count"] = int(confirmed_count)
+        return await self._request(
+            "POST",
+            "/v1/documents/bulk-delete",
+            json=payload,
+            headers={"Idempotency-Key": idempotency_key},
+            timeout=30.0,
+        )
+
+    async def list_bulk_operations(self, *, limit: int = 10) -> ApiResult:
+        return await self._request(
+            "GET",
+            "/v1/documents/bulk-operations",
+            params={"limit": limit},
+            timeout=15.0,
+        )
+
+    async def get_bulk_operation(self, operation_id: str) -> ApiResult:
+        return await self._request(
+            "GET",
+            f"/v1/documents/bulk-operations/{operation_id}",
+            timeout=15.0,
+        )
+
+    async def list_bulk_operation_items(
+        self,
+        operation_id: str,
+        *,
+        state: str = "failed",
+        limit: int = 50,
+        after_document_id: str | None = None,
+    ) -> ApiResult:
+        params: dict[str, Any] = {"state": state, "limit": limit}
+        if after_document_id:
+            params["after_document_id"] = after_document_id
+        return await self._request(
+            "GET",
+            f"/v1/documents/bulk-operations/{operation_id}/items",
+            params=params,
+            timeout=15.0,
+        )
+
+    async def retry_bulk_operation(self, operation_id: str) -> ApiResult:
+        return await self._request(
+            "POST",
+            f"/v1/documents/bulk-operations/{operation_id}/retry",
             timeout=20.0,
         )
 
@@ -299,6 +395,9 @@ class RagBackendClient:
 
     async def get_document_transcript(self, document_id: str) -> ApiResult:
         return await self._request("GET", f"/v1/documents/{document_id}/transcript", timeout=20.0)
+
+    async def get_document_assets(self, document_id: str) -> ApiResult:
+        return await self._request("GET", f"/v1/documents/{document_id}/assets", timeout=20.0)
 
     async def set_document_retrieval(self, document_id: str, enabled: bool) -> ApiResult:
         return await self._request(
@@ -425,6 +524,7 @@ class RagBackendClient:
         mode: str = "answers",
         error: str = "",
         sources: list[dict] | None = None,
+        assets: list[dict] | None = None,
         source_provenance: list[dict] | None = None,
         auto_title: str | None = None,
     ) -> ApiResult:
@@ -434,6 +534,7 @@ class RagBackendClient:
             "mode": mode,
             "error": error,
             "sources": sources or [],
+            "assets": assets or [],
         }
         if source_provenance:
             payload["source_provenance"] = source_provenance

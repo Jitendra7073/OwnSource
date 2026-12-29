@@ -13,7 +13,13 @@ from rag_studio.components.form_controls import (
     styled_textarea,
 )
 from rag_studio.components.layout import app_shell
-from rag_studio.components.ui import empty_state, error_banner, page_header
+from rag_studio.components.ui import (
+    empty_state,
+    error_banner,
+    page_header,
+    widget_card_skeleton_grid,
+    widget_detail_skeleton,
+)
 from rag_studio.widget_state import (
     WidgetDocOption,
     WidgetOriginItem,
@@ -1334,26 +1340,30 @@ def widgets_list_page() -> rx.Component:
         ),
         error_banner(WidgetState.error),
         rx.cond(
-            WidgetState.widgets.length() > 0,
-            rx.grid(
-                rx.foreach(WidgetState.widgets, _widget_list_card),
-                columns=rx.breakpoints(initial="1", sm="2", lg="3"),
-                spacing="4",
-                width="100%",
-            ),
-            rx.card(
-                empty_state(
-                    "message-square-code",
-                    "No embeddable widgets yet",
-                    "Create your first chatbot widget to customize its look, authorize domains, and embed it on any website.",
-                    action=rx.link(
-                        rx.button(rx.icon("plus", size=15), "Create Your First Widget", color_scheme="orange"),
-                        href="/widgets/new",
-                        underline="none",
-                    ),
+            WidgetState.loading & (WidgetState.widgets.length() == 0),
+            widget_card_skeleton_grid(),
+            rx.cond(
+                WidgetState.widgets.length() > 0,
+                rx.grid(
+                    rx.foreach(WidgetState.widgets, _widget_list_card),
+                    columns=rx.breakpoints(initial="1", sm="2", lg="3"),
+                    spacing="4",
+                    width="100%",
                 ),
-                variant="surface",
-                width="100%",
+                rx.card(
+                    empty_state(
+                        "message-square-code",
+                        "No embeddable widgets yet",
+                        "Create your first chatbot widget to customize its look, authorize domains, and embed it on any website.",
+                        action=rx.link(
+                            rx.button(rx.icon("plus", size=15), "Create Your First Widget", color_scheme="orange"),
+                            href="/widgets/new",
+                            underline="none",
+                        ),
+                    ),
+                    variant="surface",
+                    width="100%",
+                ),
             ),
         ),
         spacing="4",
@@ -1557,7 +1567,11 @@ def widget_detail_page() -> rx.Component:
         ),
         error_banner(WidgetState.error),
         # Status & primary action bar (wraps cleanly on mobile)
-        rx.card(
+        rx.cond(
+            WidgetState.loading & (WidgetState.widget_name == ""),
+            widget_detail_skeleton(),
+            rx.fragment(
+                rx.card(
             rx.hstack(
                 rx.vstack(
                     rx.hstack(
@@ -1638,6 +1652,8 @@ def widget_detail_page() -> rx.Component:
             gap="18px",
             width="100%",
             min_width="0",
+        ),
+            ),
         ),
         _revoke_dialog(),
         _delete_dialog(),

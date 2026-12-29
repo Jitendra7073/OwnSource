@@ -72,6 +72,92 @@ def get_document_counts(owner_id: UUID) -> dict:
         return row or {"active_total": 0, "ready": 0, "pending": 0, "failed": 0, "trashed": 0}
 
 
+def escape_ilike(raw: str) -> str:
+    """Escape SQL LIKE/ILIKE wildcards so literal user searches never widen or break queries."""
+    return (raw or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def build_document_filter_sql(
+    owner_id: UUID,
+    *,
+    include_deleted: bool = False,
+    only_deleted: bool = False,
+    search: str | None = None,
+    state: str | None = None,
+    snapshot_cutoff: str | None = None,
+    excluded_ids: list[UUID] | None = None,
+    alias: str = "d",
+) -> tuple[str, list, str]:
+    """Build identical owner-scoped WHERE/ORDER SQL for list, count, selection token, and bulk delete."""
+    prefix = f"{alias}." if alias else ""
+    clauses = [f"{prefix}owner_id=%s"]
+    params: list = [owner_id]
+
+    if only_deleted:
+        clauses.append(f"{prefix}deleted_at IS NOT NULL")
+        order = f"ORDER BY {prefix}deleted_at DESC, {prefix}id DESC"
+        if snapshot_cutoff:
+            clauses.append(f"{prefix}deleted_at <= %s::timestamptz")
+            params.append(snapshot_cutoff)
+    elif include_deleted:
+        order = f"ORDER BY {prefix}created_at DESC, {prefix}id DESC"
+        if snapshot_cutoff:
+            clauses.append(f"{prefix}created_at <= %s::timestamptz")
+            params.append(snapshot_cutoff)
+    else:
+        clauses.append(f"{prefix}deleted_at IS NULL")
+        order = f"ORDER BY {prefix}created_at DESC, {prefix}id DESC"
+        if snapshot_cutoff:
+            clauses.append(f"{prefix}created_at <= %s::timestamptz")
+            params.append(snapshot_cutoff)
+
+    clean_state = (state or "all").strip().lower()
+    if not only_deleted and clean_state in {"ready", "pending", "failed"}:
+        clauses.append(f"{prefix}state=%s")
+        params.append(clean_state)
+
+    clean_search = (search or "").strip()
+    if clean_search:
+        pattern = f"%{escape_ilike(clean_search)}%"
+        clauses.append(
+            f"({prefix}name ILIKE %s ESCAPE '\\' OR {prefix}id::text ILIKE %s ESCAPE '\\' OR {prefix}source_type ILIKE %s ESCAPE '\\')"
+        )
+        params.extend([pattern, pattern, pattern])
+
+    if excluded_ids:
+        clauses.append(f"NOT ({prefix}id = ANY(%s))")
+        params.append(list(excluded_ids))
+
+    return "WHERE " + " AND ".join(clauses), params, order
+
+
+def count_documents(
+    owner_id: UUID,
+    *,
+    include_deleted: bool = False,
+    only_deleted: bool = False,
+    search: str | None = None,
+    state: str | None = None,
+    snapshot_cutoff: str | None = None,
+    excluded_ids: list[UUID] | None = None,
+) -> int:
+    where, params, _ = build_document_filter_sql(
+        owner_id,
+        include_deleted=include_deleted,
+        only_deleted=only_deleted,
+        search=search,
+        state=state,
+        snapshot_cutoff=snapshot_cutoff,
+        excluded_ids=excluded_ids,
+    )
+    with pool().connection() as connection:
+        row = connection.execute(
+            f"SELECT COUNT(*)::int AS total FROM documents d {where}",
+            tuple(params),
+        ).fetchone()
+        return int(row["total"]) if row else 0
+
+
 def list_documents(
     owner_id: UUID,
     limit: int = 20,
@@ -80,31 +166,93 @@ def list_documents(
     include_deleted: bool = False,
     only_deleted: bool = False,
     search: str | None = None,
+    state: str | None = None,
 ):
-    params: list = [owner_id]
-    if only_deleted:
-        clauses = ["owner_id=%s", "deleted_at IS NOT NULL"]
-        order = "ORDER BY deleted_at DESC"
-    elif include_deleted:
-        clauses = ["owner_id=%s"]
-        order = "ORDER BY created_at DESC"
-    else:
-        clauses = ["owner_id=%s", "deleted_at IS NULL"]
-        order = "ORDER BY created_at DESC"
-    clean_search = (search or "").strip()
-    if clean_search:
-        clauses.append("name ILIKE %s")
-        params.append(f"%{clean_search}%")
+    where, params, order = build_document_filter_sql(
+        owner_id,
+        include_deleted=include_deleted,
+        only_deleted=only_deleted,
+        search=search,
+        state=state,
+    )
     params.extend([limit, offset])
-    where = "WHERE " + " AND ".join(clauses)
     with pool().connection() as connection:
         return connection.execute(
-            "SELECT id,name,source_type,state,cloud_public_id,storage_mode,storage_parts,chunk_count,"
-            "retrieval_enabled,classification,public_approved,lifecycle_state,content_version,policy_version,"
-            "screening_status,deleted_at,created_at "
-            f"FROM documents {where} {order} LIMIT %s OFFSET %s",
+            "SELECT d.id,d.name,d.source_type,d.state,d.cloud_public_id,d.storage_mode,d.storage_parts,d.chunk_count,"
+            "d.retrieval_enabled,d.classification,d.public_approved,d.lifecycle_state,d.content_version,d.policy_version,"
+            "d.screening_status,d.deleted_at,d.created_at,"
+            "j.id AS job_id, j.state AS job_state, j.stage AS job_stage, j.progress AS job_progress,"
+            "j.progress_detail AS job_progress_detail, j.error AS job_error "
+            "FROM documents d "
+            "LEFT JOIN LATERAL ("
+            "  SELECT id, state, stage, progress, progress_detail, error "
+            "  FROM jobs WHERE document_id = d.id ORDER BY created_at DESC LIMIT 1"
+            ") j ON TRUE "
+            f"{where} {order} LIMIT %s OFFSET %s",
             tuple(params),
         ).fetchall()
+
+
+def list_documents_with_meta(
+    owner_id: UUID,
+    limit: int = 20,
+    offset: int = 0,
+    *,
+    include_deleted: bool = False,
+    only_deleted: bool = False,
+    search: str | None = None,
+    state: str | None = None,
+) -> dict:
+    """Return paginated items + exact matching total + active bulk-operation lock IDs in one connection."""
+    where, params, order = build_document_filter_sql(
+        owner_id,
+        include_deleted=include_deleted,
+        only_deleted=only_deleted,
+        search=search,
+        state=state,
+    )
+    with pool().connection() as connection:
+        total_row = connection.execute(
+            f"SELECT COUNT(*)::int AS total FROM documents d {where}",
+            tuple(params),
+        ).fetchone()
+        total = int(total_row["total"]) if total_row else 0
+        page_params = [*params, limit, offset]
+        items = connection.execute(
+            "SELECT d.id,d.name,d.source_type,d.state,d.cloud_public_id,d.storage_mode,d.storage_parts,d.chunk_count,"
+            "d.retrieval_enabled,d.classification,d.public_approved,d.lifecycle_state,d.content_version,d.policy_version,"
+            "d.screening_status,d.deleted_at,d.created_at,"
+            "j.id AS job_id, j.state AS job_state, j.stage AS job_stage, j.progress AS job_progress,"
+            "j.progress_detail AS job_progress_detail, j.error AS job_error "
+            "FROM documents d "
+            "LEFT JOIN LATERAL ("
+            "  SELECT id, state, stage, progress, progress_detail, error "
+            "  FROM jobs WHERE document_id = d.id ORDER BY created_at DESC LIMIT 1"
+            ") j ON TRUE "
+            f"{where} {order} LIMIT %s OFFSET %s",
+            tuple(page_params),
+        ).fetchall()
+        busy_ids: set[str] = set()
+        if items:
+            page_ids = [r["id"] for r in items]
+            busy_rows = connection.execute(
+                "SELECT DISTINCT boi.document_id FROM bulk_operation_items boi "
+                "JOIN bulk_operations bo ON bo.id = boi.operation_id "
+                "WHERE bo.owner_id = %s AND boi.document_id = ANY(%s) "
+                "AND boi.state IN ('pending', 'pending_cleanup') "
+                "AND bo.state IN ('queued', 'processing', 'pending_cleanup')",
+                (owner_id, page_ids),
+            ).fetchall()
+            busy_ids = {str(r["document_id"]) for r in busy_rows}
+        for row in items:
+            row["bulk_busy"] = str(row["id"]) in busy_ids
+    return {
+        "items": items,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "has_more": (offset + len(items)) < total,
+    }
 
 
 def job_status(owner_id: UUID, job_id: UUID):
@@ -155,6 +303,10 @@ def set_document_retrieval(owner_id: UUID, document_id: UUID, enabled: bool):
                 "UPDATE chunks SET policy_version=%s WHERE document_id=%s",
                 (row["policy_version"], document_id),
             )
+            connection.execute(
+                "UPDATE document_assets SET policy_version=%s WHERE document_id=%s",
+                (row["policy_version"], document_id),
+            )
         return row
 
 
@@ -195,6 +347,10 @@ def set_document_classification(
                 "UPDATE chunks SET classification=%s, policy_version=%s WHERE document_id=%s",
                 (clean_class, row["policy_version"], document_id),
             )
+            connection.execute(
+                "UPDATE document_assets SET classification=%s, policy_version=%s WHERE document_id=%s",
+                (clean_class, row["policy_version"], document_id),
+            )
         return row
 
 
@@ -212,6 +368,10 @@ def soft_delete_document(owner_id: UUID, document_id: UUID):
             return None
         connection.execute(
             "UPDATE chunks SET policy_version=%s WHERE document_id=%s",
+            (row["policy_version"], document_id),
+        )
+        connection.execute(
+            "UPDATE document_assets SET policy_version=%s WHERE document_id=%s",
             (row["policy_version"], document_id),
         )
         connection.execute(
@@ -237,6 +397,10 @@ def restore_document(owner_id: UUID, document_id: UUID):
         if row:
             connection.execute(
                 "UPDATE chunks SET policy_version=%s WHERE document_id=%s",
+                (row["policy_version"], document_id),
+            )
+            connection.execute(
+                "UPDATE document_assets SET policy_version=%s WHERE document_id=%s",
                 (row["policy_version"], document_id),
             )
         return row
@@ -266,15 +430,24 @@ def permanently_delete_document(owner_id: UUID, document_id: UUID, *, require_tr
             "policy_version=policy_version+1 WHERE id=%s AND owner_id=%s",
             (document_id, owner_id),
         )
-        # Step 2: Persist durable cleanup manifest BEFORE deleting metadata/chunks.
+        # Step 2: Persist durable cleanup manifest BEFORE deleting metadata/chunks/assets.
+        asset_rows = connection.execute(
+            "SELECT storage_backend, storage_key FROM document_assets WHERE document_id=%s",
+            (document_id,),
+        ).fetchall()
+        asset_storage_keys = [
+            {"storage_backend": r["storage_backend"], "storage_key": r["storage_key"]}
+            for r in asset_rows
+            if r.get("storage_key")
+        ]
         deletion_job_id = uuid4()
         tenant_id = doc.get("tenant_id") or owner_id
         from psycopg.types.json import Jsonb
         connection.execute(
             "INSERT INTO deletion_jobs ("
             "id, tenant_id, document_id, owner_id, source_type, source_ref, "
-            "cloud_public_id, storage_parts, state, updated_at"
-            ") VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'in_progress',now())",
+            "cloud_public_id, storage_parts, asset_storage_keys, state, updated_at"
+            ") VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'in_progress',now())",
             (
                 deletion_job_id,
                 tenant_id,
@@ -284,15 +457,21 @@ def permanently_delete_document(owner_id: UUID, document_id: UUID, *, require_tr
                 doc.get("source_ref"),
                 doc.get("cloud_public_id"),
                 Jsonb(list(doc.get("storage_parts") or [])),
+                Jsonb(asset_storage_keys),
             ),
         )
-        # Step 3: Remove chunks and jobs atomically while retaining deletion_jobs manifest.
+        # Step 3: Remove chunks, jobs, assets (cascade), and document atomically while retaining deletion_jobs manifest.
         deleted_chunks = connection.execute(
             "DELETE FROM chunks WHERE document_id=%s", (document_id,)
         ).rowcount
         connection.execute("DELETE FROM jobs WHERE document_id=%s", (document_id,))
         connection.execute("DELETE FROM documents WHERE id=%s AND owner_id=%s", (document_id, owner_id))
-        return {**doc, "deleted_chunks": deleted_chunks, "deletion_job_id": deletion_job_id}, "deleted"
+        return {
+            **doc,
+            "asset_storage_keys": asset_storage_keys,
+            "deleted_chunks": deleted_chunks,
+            "deletion_job_id": deletion_job_id,
+        }, "deleted"
 
 
 def mark_deletion_job_result(deletion_job_id: UUID, *, succeeded: bool, error: str | None = None) -> None:
@@ -662,18 +841,19 @@ def duplicate_chat_thread(owner_id: UUID, thread_id: UUID):
             (new_thread_id, tenant_id, owner_id, new_title),
         ).fetchone()
         messages = connection.execute(
-            "SELECT ordinal, role, content, mode, error, feedback, sources, source_provenance, provenance_verified "
+            "SELECT ordinal, role, content, mode, error, feedback, sources, assets, source_provenance, provenance_verified "
             "FROM chat_messages WHERE thread_id=%s ORDER BY ordinal ASC",
             (thread_id,),
         ).fetchall()
         for msg in messages:
             connection.execute(
                 "INSERT INTO chat_messages ("
-                "id, thread_id, ordinal, role, content, mode, error, feedback, sources, source_provenance, provenance_verified"
-                ") VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                "id, thread_id, ordinal, role, content, mode, error, feedback, sources, assets, source_provenance, provenance_verified"
+                ") VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
                 (
                     uuid4(), new_thread_id, msg["ordinal"], msg["role"], msg["content"],
                     msg["mode"], msg["error"], msg["feedback"], Jsonb(msg["sources"] or []),
+                    Jsonb(msg.get("assets") or []),
                     Jsonb(msg.get("source_provenance") or []), bool(msg.get("provenance_verified")),
                 ),
             )
@@ -690,7 +870,7 @@ def get_chat_thread_with_messages(owner_id: UUID, thread_id: UUID):
         if not thread:
             return None
         messages = connection.execute(
-            "SELECT id, thread_id, ordinal, role, content, mode, error, feedback, sources, "
+            "SELECT id, thread_id, ordinal, role, content, mode, error, feedback, sources, assets, "
             "source_provenance, provenance_verified, created_at "
             "FROM chat_messages WHERE thread_id=%s ORDER BY ordinal ASC",
             (thread_id,),
@@ -726,6 +906,7 @@ def append_chat_message(
     mode: str = "answers",
     error: str = "",
     sources: list | None = None,
+    assets: list | None = None,
     source_provenance: list | None = None,
     message_id: UUID | None = None,
     auto_title: str | None = None,
@@ -745,11 +926,23 @@ def append_chat_message(
         ).fetchone()["next_ord"]
         row = connection.execute(
             "INSERT INTO chat_messages ("
-            "id, thread_id, ordinal, role, content, mode, error, sources, source_provenance, provenance_verified"
-            ") VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
-            "RETURNING id, thread_id, ordinal, role, content, mode, error, feedback, sources, "
+            "id, thread_id, ordinal, role, content, mode, error, sources, assets, source_provenance, provenance_verified"
+            ") VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+            "RETURNING id, thread_id, ordinal, role, content, mode, error, feedback, sources, assets, "
             "source_provenance, provenance_verified, created_at",
-            (message_id, thread_id, next_ord, role, content, mode, error, Jsonb(sources or []), Jsonb(prov), bool(prov)),
+            (
+                message_id,
+                thread_id,
+                next_ord,
+                role,
+                content,
+                mode,
+                error,
+                Jsonb(sources or []),
+                Jsonb(assets or []),
+                Jsonb(prov),
+                bool(prov),
+            ),
         ).fetchone()
         if auto_title and exists["title"] == "New chat":
             connection.execute(
@@ -883,3 +1076,148 @@ def fail_idempotency_key(tenant_id: UUID, scope: str, idempotency_key: str) -> N
             "WHERE tenant_id=%s AND scope=%s AND idempotency_key=%s AND state='in_progress'",
             (tenant_id, scope, idempotency_key),
         )
+
+
+# ---------------------------------------------------------------------------
+# Universal Visual Assets (migration 011)
+# ---------------------------------------------------------------------------
+
+def get_assets_by_ids(owner_id: UUID, asset_ids: list[UUID], *, public_only: bool = False):
+    if not asset_ids:
+        return []
+    public_clause = (
+        "AND d.classification = 'L0_PUBLIC' AND d.public_approved = true "
+        "AND a.classification = 'L0_PUBLIC' "
+        if public_only
+        else ""
+    )
+    with pool().connection() as connection:
+        return connection.execute(
+            "SELECT a.id, a.document_id, d.name AS document_name, a.asset_index, a.asset_type, "
+            "a.title, a.description, a.visible_text, a.search_tags, a.mime_type, a.width, a.height, "
+            "a.byte_size, a.page, a.occurrences, a.section, a.storage_backend, a.storage_key, "
+            "a.description_status, a.storage_status, a.is_retrievable, a.created_at "
+            "FROM document_assets a "
+            "JOIN documents d ON d.id = a.document_id "
+            "WHERE a.id = ANY(%s) AND a.owner_id = %s AND d.owner_id = %s "
+            "AND d.deleted_at IS NULL AND d.lifecycle_state = 'active' AND d.retrieval_enabled = true "
+            "AND a.storage_status = 'stored' AND a.is_retrievable = true "
+            f"{public_clause}"
+            "ORDER BY a.asset_index ASC",
+            (asset_ids, owner_id, owner_id),
+        ).fetchall()
+
+
+def get_assets_for_pages(
+    owner_id: UUID,
+    doc_page_pairs: list[tuple[UUID, int]],
+    *,
+    public_only: bool = False,
+    limit: int = 12,
+):
+    if not doc_page_pairs:
+        return []
+    doc_ids = list({pair[0] for pair in doc_page_pairs})
+    target_set = {(str(d), int(p)) for d, p in doc_page_pairs}
+    public_clause = (
+        "AND d.classification = 'L0_PUBLIC' AND d.public_approved = true "
+        "AND a.classification = 'L0_PUBLIC' "
+        if public_only
+        else ""
+    )
+    with pool().connection() as connection:
+        rows = connection.execute(
+            "SELECT a.id, a.document_id, d.name AS document_name, a.asset_index, a.asset_type, "
+            "a.title, a.description, a.visible_text, a.search_tags, a.mime_type, a.width, a.height, "
+            "a.byte_size, a.page, a.occurrences, a.section, a.storage_backend, a.storage_key, "
+            "a.description_status, a.storage_status, a.is_retrievable, a.created_at "
+            "FROM document_assets a "
+            "JOIN documents d ON d.id = a.document_id "
+            "WHERE a.document_id = ANY(%s) AND a.owner_id = %s AND d.owner_id = %s "
+            "AND d.deleted_at IS NULL AND d.lifecycle_state = 'active' AND d.retrieval_enabled = true "
+            "AND a.storage_status = 'stored' AND a.is_retrievable = true "
+            f"{public_clause}"
+            "ORDER BY COALESCE(a.page, 0) ASC, a.asset_index ASC",
+            (doc_ids, owner_id, owner_id),
+        ).fetchall()
+    matched = []
+    for r in rows:
+        did = str(r["document_id"])
+        pages = set()
+        if r.get("page") is not None:
+            pages.add(int(r["page"]))
+        for occ in r.get("occurrences") or []:
+            if isinstance(occ, dict) and occ.get("page") is not None:
+                try:
+                    pages.add(int(occ["page"]))
+                except (TypeError, ValueError):
+                    pass
+        if any((did, p) in target_set for p in pages):
+            matched.append(r)
+            if len(matched) >= limit:
+                break
+    return matched
+
+
+def list_assets_for_documents(
+    owner_id: UUID,
+    document_ids: list[UUID],
+    *,
+    public_only: bool = False,
+    limit: int = 12,
+):
+    if not document_ids:
+        return []
+    public_clause = (
+        "AND d.classification = 'L0_PUBLIC' AND d.public_approved = true "
+        "AND a.classification = 'L0_PUBLIC' "
+        if public_only
+        else ""
+    )
+    with pool().connection() as connection:
+        return connection.execute(
+            "SELECT a.id, a.document_id, d.name AS document_name, a.asset_index, a.asset_type, "
+            "a.title, a.description, a.visible_text, a.search_tags, a.mime_type, a.width, a.height, "
+            "a.byte_size, a.page, a.occurrences, a.section, a.storage_backend, a.storage_key, "
+            "a.description_status, a.storage_status, a.is_retrievable, a.created_at "
+            "FROM document_assets a "
+            "JOIN documents d ON d.id = a.document_id "
+            "WHERE a.document_id = ANY(%s) AND a.owner_id = %s AND d.owner_id = %s "
+            "AND d.deleted_at IS NULL AND d.lifecycle_state = 'active' AND d.retrieval_enabled = true "
+            "AND a.storage_status = 'stored' AND a.is_retrievable = true "
+            f"{public_clause}"
+            "ORDER BY COALESCE(a.page, 0) ASC, a.asset_index ASC LIMIT %s",
+            (document_ids, owner_id, owner_id, max(1, min(100, int(limit)))),
+        ).fetchall()
+
+
+def list_document_assets(owner_id: UUID, document_id: UUID):
+    with pool().connection() as connection:
+        return connection.execute(
+            "SELECT a.id, a.document_id, d.name AS document_name, a.asset_index, a.asset_type, "
+            "a.title, a.description, a.visible_text, a.search_tags, a.mime_type, a.width, a.height, "
+            "a.byte_size, a.page, a.occurrences, a.section, a.storage_backend, a.storage_key, "
+            "a.description_status, a.storage_status, a.is_retrievable, a.created_at "
+            "FROM document_assets a "
+            "JOIN documents d ON d.id = a.document_id "
+            "WHERE a.document_id = %s AND a.owner_id = %s AND d.owner_id = %s "
+            "AND d.deleted_at IS NULL AND d.lifecycle_state = 'active' "
+            "AND a.storage_status = 'stored' "
+            "ORDER BY COALESCE(a.page, 0) ASC, a.asset_index ASC",
+            (document_id, owner_id, owner_id),
+        ).fetchall()
+
+
+def get_document_asset(owner_id: UUID, document_id: UUID, asset_id: UUID):
+    with pool().connection() as connection:
+        return connection.execute(
+            "SELECT a.id, a.document_id, d.name AS document_name, a.asset_index, a.asset_type, "
+            "a.title, a.description, a.visible_text, a.search_tags, a.mime_type, a.width, a.height, "
+            "a.byte_size, a.page, a.occurrences, a.section, a.storage_backend, a.storage_key, "
+            "a.description_status, a.storage_status, a.is_retrievable, a.created_at "
+            "FROM document_assets a "
+            "JOIN documents d ON d.id = a.document_id "
+            "WHERE a.id = %s AND a.document_id = %s AND a.owner_id = %s AND d.owner_id = %s "
+            "AND d.deleted_at IS NULL AND d.lifecycle_state = 'active'",
+            (asset_id, document_id, owner_id, owner_id),
+        ).fetchone()

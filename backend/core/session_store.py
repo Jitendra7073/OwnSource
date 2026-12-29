@@ -46,6 +46,8 @@ class SessionRevocationStore:
         self._lock = Lock()
         self._revoked: OrderedDict[str, float] = OrderedDict()
         self._redis = None
+        self._redis_retry_after: float = 0.0
+        self._circuit_breaker_sec: float = 30.0
 
     def configure_redis(self, redis_url: str) -> None:
         if not redis_url:
@@ -54,13 +56,23 @@ class SessionRevocationStore:
             from redis import Redis
             self._redis = Redis.from_url(
                 redis_url,
-                socket_connect_timeout=1.0,
-                socket_timeout=1.0,
+                socket_connect_timeout=0.5,
+                socket_timeout=0.5,
                 decode_responses=True,
             )
+            self._redis_retry_after = 0.0
         except Exception:
             logger.warning("Could not initialize Redis session revocation store; using local store")
             self._redis = None
+
+    def _redis_available(self) -> bool:
+        return self._redis is not None and time.monotonic() >= self._redis_retry_after
+
+    def _trip_redis(self, message: str) -> None:
+        now = time.monotonic()
+        if now >= self._redis_retry_after:
+            logger.warning(message)
+        self._redis_retry_after = now + self._circuit_breaker_sec
 
     def _evict_expired(self, now: float) -> None:
         while self._revoked:
@@ -84,32 +96,43 @@ class SessionRevocationStore:
             self._revoked.move_to_end(digest)
             self._evict_expired(now)
 
-        if self._redis is not None:
+        if self._redis_available():
             try:
                 self._redis.setex(f"rag:revoked:{digest}", ttl, "1")
             except Exception:
-                logger.warning("Failed to persist session revocation in Redis; retained locally")
+                self._trip_redis("Failed to persist session revocation in Redis; retained locally for 30s")
 
     def is_revoked(self, identifier: str) -> bool:
-        raw = (identifier or "").strip()
-        if not raw:
-            return False
-        digest = _hash_session_key(raw)
+        return self.are_any_revoked([identifier])
+
+    def are_any_revoked(self, identifiers: list[str]) -> bool:
+        """Check multiple session/token identifiers using a single batched Redis MGET."""
+        digests: list[str] = []
         now = time.time()
+        for identifier in identifiers:
+            raw = (identifier or "").strip()
+            if not raw:
+                continue
+            digest = _hash_session_key(raw)
+            digests.append(digest)
+            with self._lock:
+                exp = self._revoked.get(digest)
+                if exp is not None:
+                    if exp > now:
+                        return True
+                    self._revoked.pop(digest, None)
 
-        with self._lock:
-            exp = self._revoked.get(digest)
-            if exp is not None:
-                if exp > now:
-                    return True
-                self._revoked.pop(digest, None)
-
-        if self._redis is not None:
-            try:
-                return bool(self._redis.exists(f"rag:revoked:{digest}"))
-            except Exception:
-                logger.warning("Redis revocation lookup unavailable; falling back to local cache")
-        return False
+        if not digests or not self._redis_available():
+            return False
+        try:
+            keys = [f"rag:revoked:{d}" for d in digests]
+            if len(keys) == 1:
+                return bool(self._redis.exists(keys[0]))
+            values = self._redis.mget(keys)
+            return any(v is not None for v in values)
+        except Exception:
+            self._trip_redis("Redis revocation lookup unavailable; falling back to local cache for 30s")
+            return False
 
     def clear(self) -> None:
         with self._lock:

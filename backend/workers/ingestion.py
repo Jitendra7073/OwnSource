@@ -4,7 +4,7 @@ import logging
 from pathlib import Path
 from threading import Event, Thread
 from time import monotonic
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import psycopg
 from psycopg.types.json import Jsonb
@@ -22,10 +22,20 @@ from core.policy import Classification
 from db.pool import CONNECTION_KWARGS, pool
 from services.models import embeddings
 from services.embedding_batches import embed_batches
-from services.storage import delete_original, restore_original_to_local, store_original
+from services.storage import delete_asset_storage, delete_original, restore_original_to_local, store_asset_bytes, store_original
 from workers.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_unlink(path: Path | str | None) -> None:
+    """Remove a temp file without aborting ingestion if Windows still holds a handle."""
+    if not path:
+        return
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError as exc:
+        logger.warning("Could not delete temp file %s (%s); will remain for later cleanup", path, type(exc).__name__)
 
 
 def _clean_chunk_metadata(metadata: dict | None) -> dict:
@@ -127,7 +137,7 @@ def ingest(job_id):
                         "Cloud storage rejected this file. Processing stopped — please check the file and try again."
                     )
                 if document and document.get("source_type") == "file" and document.get("source_ref"):
-                    Path(document["source_ref"]).unlink(missing_ok=True)
+                    _safe_unlink(document["source_ref"])
                 with pool().connection() as connection:
                     connection.execute(
                         "UPDATE jobs SET state='failed',error=%s,dispatched_at=NULL,updated_at=now() "
@@ -178,6 +188,42 @@ def run_ingestion(job, document):
         return
 
     options = document["options"]
+    extract_assets_enabled = bool(options.get("process_images", False)) and document["source_type"] == "file"
+    extracted_assets = []
+    seen_asset_shas: set[str] = set()
+
+    def _safe_extract_assets(file_path: Path, *, page_offset: int = 0) -> None:
+        if not extract_assets_enabled or len(extracted_assets) >= settings.max_assets_per_document:
+            return
+        try:
+            from services.asset_extractor import extract_document_assets
+
+            remaining = max(0, settings.max_assets_per_document - len(extracted_assets))
+            if remaining <= 0:
+                return
+            found = extract_document_assets(
+                file_path,
+                min_dimension_px=settings.min_asset_dimension_px,
+                max_assets=remaining,
+                max_asset_bytes=settings.max_asset_bytes,
+                page_offset=page_offset,
+            )
+            for item in found:
+                if item.sha256 in seen_asset_shas:
+                    continue
+                seen_asset_shas.add(item.sha256)
+                item.asset_index = len(extracted_assets)
+                extracted_assets.append(item)
+                if len(extracted_assets) >= settings.max_assets_per_document:
+                    break
+        except Exception as exc:
+            logger.warning(
+                "Asset extraction degraded gracefully for document %s (%s): %s",
+                document["id"],
+                file_path.name,
+                type(exc).__name__,
+            )
+
     def load_tracked_file(path, start=10, end=32):
         last_report = 0.0
         def parsing_progress(message, fraction, **counts):
@@ -187,7 +233,9 @@ def run_ingestion(job, document):
                 return
             report("parsing", start + int((end - start) * fraction), message=message, **counts)
             last_report = now
-        return load_local_file(path, process_images=options["process_images"], on_progress=parsing_progress)
+        # Text parsing uses existing flow; skip duplicate SmolVLM description pass because
+        # `services.asset_describer` handles all extracted visuals uniformly with fallbacks.
+        return load_local_file(path, process_images=False, on_progress=parsing_progress)
 
     report("storing", 5, message="Validating and storing the original document")
     local_staged_to_cleanup: Path | None = None
@@ -216,6 +264,7 @@ def run_ingestion(job, document):
                 raise FileNotFoundError("Staged input file is no longer available for rag_only retry")
             report("parsing", 10)
             docs = load_tracked_file(path)
+            _safe_extract_assets(path)
             rag_only_cleanup_after_publish = path
 
         elif storage_mode == "split" and settings.storage_backend == "cloudinary":
@@ -259,6 +308,7 @@ def run_ingestion(job, document):
                         document["storage_mode"] = "rag_only"
                         report("parsing", 10)
                         docs = load_tracked_file(path)
+                        _safe_extract_assets(path)
                         rag_only_cleanup_after_publish = path
                     else:
                         temp_part_paths.extend(p["path"] for p in raw_parts)
@@ -296,7 +346,7 @@ def run_ingestion(job, document):
                                 ),
                             )
                         # Remove original oversized temp file right after parts are safely stored in Cloudinary.
-                        path.unlink(missing_ok=True)
+                        _safe_unlink(path)
                         parts_meta = [
                             {**meta, "path": raw["path"]}
                             for meta, raw in zip(uploaded_parts, raw_parts, strict=True)
@@ -320,10 +370,11 @@ def run_ingestion(job, document):
                                 except (TypeError, ValueError):
                                     pass
                         docs.extend(part_docs)
+                        _safe_extract_assets(part["path"], page_offset=max(0, p_start - 1))
                         report("parsing", 10 + int(22 * (idx + 1) / max(1, total_parts)))
             finally:
                 for tp in temp_part_paths:
-                    tp.unlink(missing_ok=True)
+                    _safe_unlink(tp)
 
         else:
             if not document["cloud_public_id"]:
@@ -345,13 +396,14 @@ def run_ingestion(job, document):
             report("parsing", 10)
             try:
                 docs = load_tracked_file(path)
+                _safe_extract_assets(path)
             finally:
                 if local_staged_to_cleanup is not None:
-                    local_staged_to_cleanup.unlink(missing_ok=True)
+                    _safe_unlink(local_staged_to_cleanup)
     else:
         report("transcript", 10)
         docs = load_transcript_documents(document["source_ref"])
-    if not docs:
+    if not docs and not extracted_assets:
         raise ValueError("No readable content; image files require process_images=true")
     # Remove container paths and any untrusted security/ACL keys from extracted metadata (F06).
     for doc in docs:
@@ -391,15 +443,167 @@ def run_ingestion(job, document):
             rag_only_cleanup_after_publish.unlink(missing_ok=True)
         return
 
-    report("chunking", 35, message="Loading tokenizer and splitting text into searchable chunks")
-    chunks = chunk_documents(docs, options["chunk_size"], options["chunk_overlap"])
-    if not chunks:
-        raise ValueError("No chunks extracted")
-    enforce_chunk_ceiling(chunks)
+    # Describe & store extracted visual assets independently so asset errors never break text indexing.
+    asset_rows: list[tuple] = []
+    uploaded_asset_keys: list[dict] = []
+    asset_docs: list[Document] = []
     tenant_id = document.get("tenant_id") or document.get("owner_id")
     content_version = int(document.get("content_version") or 1)
     policy_version = int(document.get("policy_version") or 1)
     doc_classification = assigned_class.db_value()
+
+    if extracted_assets:
+        try:
+            from services.asset_describer import describe_assets, format_asset_chunk_text
+
+            report(
+                "describing_assets",
+                34,
+                message=f"Analyzing {len(extracted_assets)} extracted visual(s)",
+                completed=0,
+                total=len(extracted_assets),
+                unit="images",
+            )
+            descriptions = describe_assets(
+                extracted_assets,
+                document_name=document["name"],
+                backend=settings.asset_vision_backend,
+                enable_local_vlm_fallback=settings.asset_enable_local_vlm_fallback,
+                on_progress=lambda done, tot: report(
+                    "describing_assets",
+                    34,
+                    message=f"Analyzing {tot} extracted visual(s)",
+                    completed=done,
+                    total=tot,
+                    unit="images",
+                ),
+            )
+
+            # Screen OCR/description text BEFORE embedding or storing assets (F06).
+            asset_screening_texts = [
+                f"{d.title}\n{d.description}\n{d.visible_text}"
+                for d in descriptions
+                if d.title or d.description or d.visible_text
+            ]
+            if asset_screening_texts:
+                asset_screen = screen_extracted_text(
+                    asset_screening_texts,
+                    assigned_classification=assigned_class,
+                )
+                if asset_screen.verdict == "quarantined":
+                    logger.warning(
+                        "Quarantined document %s due to extracted image content findings=%s",
+                        document["id"],
+                        ",".join(asset_screen.findings),
+                    )
+                    with pool().connection() as connection:
+                        connection.execute(
+                            "UPDATE documents SET state='failed', lifecycle_state='quarantined', "
+                            "screening_status='quarantined', screening_findings=%s, quarantine_reason=%s, "
+                            "retrieval_enabled=false, public_approved=false, classification=%s WHERE id=%s",
+                            (
+                                Jsonb(list(asset_screen.findings)),
+                                asset_screen.quarantine_reason,
+                                asset_screen.suggested_classification.db_value(),
+                                document["id"],
+                            ),
+                        )
+                        connection.execute(
+                            "UPDATE jobs SET state='failed', error=%s, updated_at=now() WHERE id=%s AND state='running'",
+                            (asset_screen.quarantine_reason, job_id),
+                        )
+                    if rag_only_cleanup_after_publish is not None:
+                        _safe_unlink(rag_only_cleanup_after_publish)
+                    return
+
+            for asset, desc in zip(extracted_assets, descriptions, strict=True):
+                asset_id = uuid4()
+                storage_backend = settings.storage_backend
+                storage_key = ""
+                storage_status = "stored"
+                try:
+                    storage_backend, storage_key = store_asset_bytes(
+                        asset.data,
+                        document["id"],
+                        asset_id,
+                        owner_id=document.get("owner_id"),
+                        mime_type=asset.mime_type,
+                    )
+                    if storage_key:
+                        uploaded_asset_keys.append(
+                            {"storage_backend": storage_backend, "storage_key": storage_key}
+                        )
+                except Exception as exc:
+                    storage_status = "failed"
+                    logger.warning(
+                        "Asset upload failed for %s/%s: %s",
+                        document["id"],
+                        asset_id,
+                        type(exc).__name__,
+                    )
+
+                is_retrievable = (not desc.is_decorative) and storage_status == "stored"
+                asset_rows.append((
+                    asset_id,
+                    document["id"],
+                    tenant_id,
+                    document.get("owner_id"),
+                    asset.asset_index,
+                    desc.asset_type,
+                    desc.title,
+                    desc.description,
+                    desc.visible_text,
+                    Jsonb(list(desc.search_tags)),
+                    asset.mime_type,
+                    asset.width,
+                    asset.height,
+                    asset.byte_size,
+                    asset.sha256,
+                    asset.dhash,
+                    asset.page,
+                    Jsonb(list(asset.occurrences or [])),
+                    asset.section,
+                    asset.source_extractor,
+                    storage_backend,
+                    storage_key,
+                    desc.description_status,
+                    storage_status,
+                    is_retrievable,
+                    doc_classification,
+                    policy_version,
+                ))
+
+                if is_retrievable:
+                    pages = sorted({
+                        int(o["page"])
+                        for o in (asset.occurrences or [])
+                        if isinstance(o, dict) and o.get("page") is not None
+                    })
+                    meta = {
+                        "source": document["name"],
+                        "document_id": str(document["id"]),
+                        "content_type": "image_asset",
+                        "asset_id": str(asset_id),
+                        "asset_type": desc.asset_type,
+                        "title": desc.title,
+                        "format": Path(document["name"]).suffix.lower(),
+                    }
+                    if asset.page is not None:
+                        meta["page"] = asset.page
+                    if pages:
+                        meta["pages"] = pages
+                    if asset.section:
+                        meta["section"] = asset.section
+                    asset_docs.append(Document(page_content=format_asset_chunk_text(asset, desc), metadata=meta))
+        except Exception as exc:
+            logger.exception("Asset pipeline degraded for document %s: %s", document["id"], type(exc).__name__)
+
+    report("chunking", 35, message="Loading tokenizer and splitting text into searchable chunks")
+    chunks = chunk_documents(docs, options["chunk_size"], options["chunk_overlap"]) if docs else []
+    chunks.extend(asset_docs)
+    if not chunks:
+        raise ValueError("No chunks extracted")
+    enforce_chunk_ceiling(chunks)
     report("embedding", 40, message="Loading embedding model (first use may download model weights)", completed=0, total=len(chunks), unit="chunks")
     model = embeddings()
     rows = []
@@ -425,21 +629,40 @@ def run_ingestion(job, document):
     # Publish all chunks and readiness together; queries never see half an index.
     report("publishing", 95, message="Saving vectors and making the document searchable", completed=len(chunks), total=len(chunks), unit="chunks")
     with pool().connection() as connection:
+        # Lock document BEFORE job to match soft-delete / bulk-delete lock order and avoid deadlocks.
+        doc_row = connection.execute(
+            "SELECT deleted_at, lifecycle_state FROM documents WHERE id=%s FOR UPDATE",
+            (document["id"],),
+        ).fetchone()
         current = connection.execute(
-            "SELECT j.state, j.attempts, d.deleted_at, d.lifecycle_state FROM jobs j JOIN documents d ON d.id=j.document_id "
-            "WHERE j.id=%s FOR UPDATE OF j",
+            "SELECT state, attempts FROM jobs WHERE id=%s FOR UPDATE",
             (job_id,),
         ).fetchone()
-        if current["state"] != "running" or current["attempts"] != job["attempts"]:
+        if not current or current["state"] != "running" or current["attempts"] != job["attempts"]:
             raise RuntimeError("Job ownership changed; discarding stale result")
-        if current["deleted_at"] is not None or current.get("lifecycle_state") in {"tombstoned", "quarantined"}:
-            logger.info("Document %s trashed/quarantined mid-run; discarding chunks", document["id"])
+        if not doc_row or doc_row["deleted_at"] is not None or doc_row.get("lifecycle_state") in {"tombstoned", "quarantined"}:
+            logger.info("Document %s trashed/quarantined mid-run; discarding chunks and assets", document["id"])
             connection.execute("UPDATE jobs SET state='failed', error='Document moved to trash or quarantined', updated_at=now() WHERE id=%s", (job_id,))
+            if uploaded_asset_keys:
+                delete_asset_storage(uploaded_asset_keys, document_id=document["id"])
             if rag_only_cleanup_after_publish is not None:
-                rag_only_cleanup_after_publish.unlink(missing_ok=True)
+                _safe_unlink(rag_only_cleanup_after_publish)
             return
         connection.execute("DELETE FROM chunks WHERE document_id=%s", (document["id"],))
+        connection.execute("DELETE FROM document_assets WHERE document_id=%s", (document["id"],))
         with connection.cursor() as cursor:
+            if asset_rows:
+                cursor.executemany(
+                    "INSERT INTO document_assets("
+                    "id,document_id,tenant_id,owner_id,asset_index,asset_type,title,description,visible_text,"
+                    "search_tags,mime_type,width,height,byte_size,sha256,dhash,page,occurrences,section,"
+                    "source_extractor,storage_backend,storage_key,description_status,storage_status,"
+                    "is_retrievable,classification,policy_version"
+                    ") VALUES ("
+                    "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s"
+                    ")",
+                    asset_rows,
+                )
             cursor.executemany(
                 "INSERT INTO chunks("
                 "document_id,ordinal,content,metadata,embedding,embedding_model,"

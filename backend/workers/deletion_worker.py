@@ -31,7 +31,7 @@ def process_due_deletion_jobs(*, limit: int = 10) -> dict[str, int]:
         )
         rows = connection.execute(
             "SELECT id, tenant_id, document_id, source_type, source_ref, cloud_public_id, "
-            "storage_parts, attempts "
+            "storage_parts, asset_storage_keys, attempts "
             "FROM deletion_jobs "
             "WHERE state IN ('pending', 'failed') "
             "AND attempts < %s "
@@ -54,12 +54,19 @@ def process_due_deletion_jobs(*, limit: int = 10) -> dict[str, int]:
         err_msg = ""
         if row.get("source_type") == "file":
             try:
+                asset_keys = list(row.get("asset_storage_keys") or [])
                 res = delete_original(
                     row.get("cloud_public_id"),
                     row.get("source_ref"),
                     storage_parts=row.get("storage_parts"),
+                    asset_storage_keys=asset_keys,
+                    document_id=row.get("document_id"),
                 )
-                needs_cloud = bool(row.get("cloud_public_id") or row.get("storage_parts"))
+                has_cloud_assets = any(
+                    isinstance(k, dict) and k.get("storage_backend") == "cloudinary" and k.get("storage_key")
+                    for k in asset_keys
+                )
+                needs_cloud = bool(row.get("cloud_public_id") or row.get("storage_parts") or has_cloud_assets)
                 cleanup_ok = (not needs_cloud) or bool(res.get("cloud_deleted"))
                 if not cleanup_ok:
                     err_msg = "external_object_delete_incomplete"
@@ -117,6 +124,7 @@ def replay_tombstones_after_restore() -> int:
         if not doc_ids:
             return 0
         connection.execute("DELETE FROM chunks WHERE document_id = ANY(%s)", (doc_ids,))
+        connection.execute("DELETE FROM document_assets WHERE document_id = ANY(%s)", (doc_ids,))
         connection.execute("DELETE FROM jobs WHERE document_id = ANY(%s)", (doc_ids,))
         removed = connection.execute(
             "DELETE FROM documents WHERE id = ANY(%s)", (doc_ids,)

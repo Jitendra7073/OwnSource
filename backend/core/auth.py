@@ -97,8 +97,11 @@ def verify_supabase_token(token: str) -> AuthenticatedUser:
     avatar_url = str(user_meta.get("avatar_url") or user_meta.get("picture") or "")
     provider = str(app_meta.get("provider") or "email")
     session_id = str(claims.get("session_id") or "")
-    # F11: Reject immediately if this session ID or raw access token was revoked on logout.
-    if revocation_store.is_revoked(token) or (session_id and revocation_store.is_revoked(f"sid:{session_id}")):
+    # F11: Reject immediately if this session ID or raw access token was revoked on logout (single batched Redis MGET).
+    check_ids = [token]
+    if session_id:
+        check_ids.append(f"sid:{session_id}")
+    if revocation_store.are_any_revoked(check_ids):
         raise HTTPException(401, "Session has been revoked; please sign in again")
     return AuthenticatedUser(
         user_id=user_id,

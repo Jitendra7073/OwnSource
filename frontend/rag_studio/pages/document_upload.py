@@ -6,7 +6,7 @@ import reflex as rx
 
 from rag_studio.components.layout import app_shell
 from rag_studio.components.ui import api_key_notice, error_banner, page_header
-from rag_studio.state import AppState
+from rag_studio.state import AppState, StagedUploadFile
 
 
 def _source_switcher(active: str) -> rx.Component:
@@ -42,6 +42,442 @@ def _format_chip(label: str) -> rx.Component:
     return rx.badge(label, size="1", variant="surface", color_scheme="gray", radius="full")
 
 
+def _file_tile_visual(item: StagedUploadFile, icon_size: int = 30) -> rx.Component:
+    return rx.match(
+        item.kind,
+        (
+            "image",
+            rx.image(
+                src=rx.get_upload_url(item.preview_url),
+                width="100%",
+                height="100%",
+                object_fit="cover",
+                border_radius="10px",
+                alt=item.name,
+            ),
+        ),
+        (
+            "pdf",
+            rx.box(
+                rx.icon("file-text", size=icon_size, color=rx.color("red", 10)),
+                display="flex",
+                align_items="center",
+                justify_content="center",
+                width="100%",
+                height="100%",
+                border_radius="10px",
+                background=rx.color("red", 3),
+            ),
+        ),
+        (
+            "office",
+            rx.box(
+                rx.icon("file-spreadsheet", size=icon_size, color=rx.color("blue", 10)),
+                display="flex",
+                align_items="center",
+                justify_content="center",
+                width="100%",
+                height="100%",
+                border_radius="10px",
+                background=rx.color("blue", 3),
+            ),
+        ),
+        (
+            "text",
+            rx.box(
+                rx.icon("file-code", size=icon_size, color=rx.color("orange", 10)),
+                display="flex",
+                align_items="center",
+                justify_content="center",
+                width="100%",
+                height="100%",
+                border_radius="10px",
+                background=rx.color("orange", 3),
+            ),
+        ),
+        rx.box(
+            rx.icon("file", size=icon_size, color=rx.color("gray", 10)),
+            display="flex",
+            align_items="center",
+            justify_content="center",
+            width="100%",
+            height="100%",
+            border_radius="10px",
+            background=rx.color("gray", 3),
+        ),
+    )
+
+
+def _staged_file_tile(item: StagedUploadFile, *, full_width: bool = False) -> rx.Component:
+    return rx.box(
+        rx.vstack(
+            rx.box(
+                _file_tile_visual(item, icon_size=30),
+                width="100%",
+                height="76px",
+                overflow="hidden",
+                border_radius="10px",
+            ),
+            rx.vstack(
+                rx.text(
+                    item.name,
+                    size="1",
+                    weight="medium",
+                    width="100%",
+                    text_align="center",
+                    style={
+                        "overflow": "hidden",
+                        "textOverflow": "ellipsis",
+                        "whiteSpace": "nowrap",
+                    },
+                ),
+                rx.text(
+                    item.size_label,
+                    size="1",
+                    color=rx.color("gray", 10),
+                    width="100%",
+                    text_align="center",
+                ),
+                spacing="0",
+                width="100%",
+                align="center",
+            ),
+            spacing="2",
+            width="100%",
+            align="center",
+        ),
+        rx.icon_button(
+            rx.icon("x", size=12),
+            size="1",
+            variant="solid",
+            color_scheme="red",
+            radius="full",
+            aria_label=f"Remove {item.name}",
+            class_name="rag-upload-tile-close",
+            position="absolute",
+            top="-7px",
+            right="-7px",
+            width="22px",
+            height="22px",
+            padding="0",
+            z_index="2",
+            cursor="pointer",
+            on_click=[AppState.remove_staged_upload(item.id), rx.stop_propagation],
+        ),
+        class_name="rag-upload-tile",
+        position="relative",
+        width="100%" if full_width else "108px",
+        flex_shrink="0" if not full_width else "1",
+        padding="8px",
+        border_radius="14px",
+        background=rx.color("gray", 2),
+        border=f"1px solid {rx.color('gray', 5)}",
+        cursor="pointer",
+        _hover={"border_color": rx.color("orange", 8), "background": rx.color("gray", 3)},
+        transition="border-color 0.14s ease, background 0.14s ease",
+        on_click=AppState.open_upload_preview(item.id),
+    )
+
+
+def _overflow_count_tile() -> rx.Component:
+    return rx.box(
+        rx.vstack(
+            rx.box(
+                rx.text(
+                    f"+{AppState.overflow_staged_count}",
+                    size="5",
+                    weight="bold",
+                    color=rx.color("orange", 11),
+                ),
+                display="flex",
+                align_items="center",
+                justify_content="center",
+                width="100%",
+                height="76px",
+                border_radius="10px",
+                background=rx.color("orange", 3),
+            ),
+            rx.vstack(
+                rx.text(
+                    "View all",
+                    size="1",
+                    weight="medium",
+                    color=rx.color("gray", 12),
+                    text_align="center",
+                ),
+                rx.text(
+                    f"{AppState.staged_upload_count} files",
+                    size="1",
+                    color=rx.color("gray", 10),
+                    text_align="center",
+                ),
+                spacing="0",
+                width="100%",
+                align="center",
+            ),
+            spacing="2",
+            width="100%",
+            align="center",
+        ),
+        width="108px",
+        flex_shrink="0",
+        padding="8px",
+        border_radius="14px",
+        background=rx.color("gray", 2),
+        border=f"1px dashed {rx.color('orange', 7)}",
+        cursor="pointer",
+        _hover={"border_color": rx.color("orange", 9), "background": rx.color("orange", 2)},
+        transition="border-color 0.14s ease, background 0.14s ease",
+        on_click=AppState.open_upload_grid_preview,
+    )
+
+
+def _selected_files_tray() -> rx.Component:
+    return rx.cond(
+        AppState.staged_upload_count > 0,
+        rx.vstack(
+            rx.hstack(
+                rx.text(
+                    rx.cond(
+                        AppState.staged_upload_count == 1,
+                        "1 file selected",
+                        f"{AppState.staged_upload_count} files selected",
+                    ),
+                    size="1",
+                    weight="medium",
+                    color=rx.color("gray", 10),
+                ),
+                rx.spacer(),
+                rx.cond(
+                    AppState.staged_upload_count > 1,
+                    rx.button(
+                        "View all",
+                        variant="ghost",
+                        color_scheme="orange",
+                        size="1",
+                        on_click=AppState.open_upload_grid_preview,
+                    ),
+                ),
+                width="100%",
+                align="center",
+            ),
+            rx.flex(
+                rx.foreach(AppState.visible_staged_uploads, lambda item: _staged_file_tile(item, full_width=False)),
+                rx.cond(AppState.overflow_staged_count > 0, _overflow_count_tile()),
+                wrap="wrap",
+                gap="14px",
+                width="100%",
+                padding_top="6px",
+                padding_bottom="4px",
+            ),
+            spacing="2",
+            width="100%",
+        ),
+    )
+
+
+def _upload_preview_modal() -> rx.Component:
+    item = AppState.upload_preview_file
+    return rx.dialog.root(
+        rx.dialog.content(
+            rx.cond(
+                AppState.upload_preview_mode == "grid",
+                rx.vstack(
+                    rx.hstack(
+                        rx.vstack(
+                            rx.dialog.title(f"Selected files ({AppState.staged_upload_count})", margin="0"),
+                            rx.dialog.description(
+                                "Click any file to preview it, or hover and press × to remove.",
+                                size="2",
+                                color=rx.color("gray", 10),
+                                margin="0",
+                            ),
+                            spacing="1",
+                            align="start",
+                        ),
+                        rx.spacer(),
+                        rx.icon_button(
+                            rx.icon("x", size=16),
+                            variant="ghost",
+                            color_scheme="gray",
+                            size="2",
+                            on_click=AppState.close_upload_preview(False),
+                            aria_label="Close",
+                        ),
+                        width="100%",
+                        align="start",
+                    ),
+                    rx.box(
+                        rx.grid(
+                            rx.foreach(AppState.staged_uploads, lambda f: _staged_file_tile(f, full_width=True)),
+                            columns=rx.breakpoints(initial="2", sm="3", md="4"),
+                            gap="14px",
+                            width="100%",
+                            padding="10px 6px",
+                        ),
+                        max_height="62vh",
+                        overflow_y="auto",
+                        width="100%",
+                    ),
+                    rx.hstack(
+                        rx.spacer(),
+                        rx.button(
+                            "Done",
+                            variant="soft",
+                            color_scheme="gray",
+                            on_click=AppState.close_upload_preview(False),
+                        ),
+                        width="100%",
+                    ),
+                    spacing="4",
+                    width="100%",
+                ),
+                rx.vstack(
+                    rx.hstack(
+                        rx.vstack(
+                            rx.dialog.title(item.name, margin="0", style={"wordBreak": "break-word"}),
+                            rx.hstack(
+                                rx.badge(item.suffix, size="1", variant="soft", color_scheme="orange", radius="full"),
+                                rx.text(item.size_label, size="1", color=rx.color("gray", 10)),
+                                spacing="2",
+                                align="center",
+                            ),
+                            spacing="1",
+                            align="start",
+                            flex="1",
+                            min_width="0",
+                        ),
+                        rx.icon_button(
+                            rx.icon("x", size=16),
+                            variant="ghost",
+                            color_scheme="gray",
+                            size="2",
+                            on_click=AppState.close_upload_preview(False),
+                            aria_label="Close",
+                        ),
+                        width="100%",
+                        align="start",
+                        spacing="3",
+                    ),
+                    rx.match(
+                        item.kind,
+                        (
+                            "image",
+                            rx.center(
+                                rx.image(
+                                    src=rx.get_upload_url(item.preview_url),
+                                    max_height="60vh",
+                                    max_width="100%",
+                                    object_fit="contain",
+                                    border_radius="12px",
+                                    alt=item.name,
+                                ),
+                                width="100%",
+                                padding="12px",
+                                border_radius="12px",
+                                background=rx.color("gray", 2),
+                                border=f"1px solid {rx.color('gray', 4)}",
+                            ),
+                        ),
+                        (
+                            "pdf",
+                            rx.box(
+                                rx.el.iframe(
+                                    src=rx.get_upload_url(item.preview_url),
+                                    title=item.name,
+                                    width="100%",
+                                    height="600px",
+                                    style={"border": "none", "borderRadius": "12px"},
+                                ),
+                                width="100%",
+                                border_radius="12px",
+                                overflow="hidden",
+                                background=rx.color("gray", 2),
+                                border=f"1px solid {rx.color('gray', 5)}",
+                            ),
+                        ),
+                        (
+                            "text",
+                            rx.box(
+                                rx.text(
+                                    item.text_preview,
+                                    size="1",
+                                    class_name="rag-code-mono",
+                                    style={"whiteSpace": "pre-wrap", "wordBreak": "break-word"},
+                                ),
+                                width="100%",
+                                max_height="55vh",
+                                overflow_y="auto",
+                                padding="14px 16px",
+                                border_radius="12px",
+                                background=rx.color("gray", 2),
+                                border=f"1px solid {rx.color('gray', 4)}",
+                            ),
+                        ),
+                        rx.vstack(
+                            rx.box(
+                                _file_tile_visual(item, icon_size=40),
+                                width="88px",
+                                height="88px",
+                            ),
+                            rx.text(item.name, size="2", weight="medium", align="center"),
+                            rx.text(
+                                "Preview isn’t available for this file format before upload.",
+                                size="2",
+                                color=rx.color("gray", 10),
+                                align="center",
+                            ),
+                            spacing="3",
+                            align="center",
+                            justify="center",
+                            width="100%",
+                            padding_y="44px",
+                            border_radius="12px",
+                            background=rx.color("gray", 2),
+                            border=f"1px solid {rx.color('gray', 4)}",
+                        ),
+                    ),
+                    rx.hstack(
+                        rx.cond(
+                            AppState.staged_upload_count > 1,
+                            rx.button(
+                                rx.icon("layout-grid", size=14),
+                                f"All files ({AppState.staged_upload_count})",
+                                variant="soft",
+                                color_scheme="gray",
+                                on_click=AppState.open_upload_grid_preview,
+                            ),
+                        ),
+                        rx.spacer(),
+                        rx.button(
+                            rx.icon("trash-2", size=14),
+                            "Remove",
+                            variant="soft",
+                            color_scheme="red",
+                            on_click=AppState.remove_staged_upload(item.id),
+                        ),
+                        rx.button(
+                            "Close",
+                            variant="soft",
+                            color_scheme="gray",
+                            on_click=AppState.close_upload_preview(False),
+                        ),
+                        width="100%",
+                        spacing="2",
+                        wrap="wrap",
+                    ),
+                    spacing="4",
+                    width="100%",
+                ),
+            ),
+            max_width=rx.cond(AppState.upload_preview_mode == "grid", "680px", "720px"),
+            width="95vw",
+        ),
+        open=AppState.upload_preview_open,
+        on_open_change=AppState.close_upload_preview,
+    )
+
+
 def document_upload_page() -> rx.Component:
     breadcrumb = rx.hstack(
         rx.link(rx.text("Knowledge Base", size="1", color=rx.color("gray", 10)), href="/documents"),
@@ -54,7 +490,7 @@ def document_upload_page() -> rx.Component:
     body = rx.vstack(
         page_header(
             "Add to Knowledge Base",
-            "Upload a document so RAG Studio can read it and answer your questions.",
+            "Upload documents so RAG Studio can read them and answer your questions.",
             breadcrumb=breadcrumb,
             actions=rx.link(
                 rx.button(rx.icon("arrow-left", size=14), "Back", variant="soft", color_scheme="gray"),
@@ -74,9 +510,9 @@ def document_upload_page() -> rx.Component:
                             border_radius="9999px",
                             background=rx.color("orange", 3),
                         ),
-                        rx.text("Drop your file here, or click to browse", size="3", weight="bold", align="center"),
+                        rx.text("Drop your files here, or click to browse", size="3", weight="bold", align="center"),
                         rx.text(
-                            f"One file at a time · ≤ {AppState.upload_limit_label} stored directly (larger PDFs up to {AppState.upload_raw_limit_label} can be split with confirmation)",
+                            f"≤ {AppState.upload_limit_label} stored directly · larger PDFs up to {AppState.upload_raw_limit_label} can be split with confirmation",
                             size="2",
                             color=rx.color("gray", 10),
                             align="center",
@@ -97,11 +533,12 @@ def document_upload_page() -> rx.Component:
                         ),
                         spacing="2",
                         align="center",
-                        padding_y=["36px", "48px", "56px"],
+                        padding_y=["32px", "44px", "52px"],
                         padding_x="20px",
                     ),
                     id="doc_upload",
-                    multiple=False,
+                    multiple=True,
+                    on_drop=AppState.stage_upload_files(rx.upload_files(upload_id="doc_upload")),
                     border=f"1.5px dashed {rx.color('gray', 7)}",
                     border_radius="16px",
                     background=rx.color("gray", 2),
@@ -111,48 +548,21 @@ def document_upload_page() -> rx.Component:
                     transition="border-color 0.15s ease, background 0.15s ease",
                 ),
                 rx.cond(
-                    rx.selected_files("doc_upload").length() > 0,
-                    rx.foreach(
-                        rx.selected_files("doc_upload"),
-                        lambda name: rx.hstack(
-                            rx.box(
-                                rx.icon("file-check", size=17, color=rx.color("green", 10)),
-                                padding="9px",
-                                border_radius="10px",
-                                background=rx.color("green", 3),
-                                flex_shrink="0",
-                            ),
-                            rx.vstack(
-                                rx.text(name, size="2", weight="medium", truncate=True),
-                                rx.text("Ready to upload", size="1", color=rx.color("green", 10)),
-                                spacing="0",
-                                align="start",
-                                flex="1",
-                                min_width="0",
-                            ),
-                            rx.button(
-                                "Remove",
-                                size="1",
-                                variant="ghost",
-                                color_scheme="gray",
-                                on_click=rx.clear_selected_files("doc_upload"),
-                            ),
-                            width="100%",
-                            padding="12px 14px",
-                            border_radius="12px",
-                            background=rx.color("gray", 2),
-                            border=f"1px solid {rx.color('gray', 5)}",
-                            align="center",
-                            spacing="3",
-                        ),
+                    AppState.staging_files,
+                    rx.hstack(
+                        rx.spinner(size="1", style={"color": rx.color("orange", 10)}),
+                        rx.text("Preparing previews…", size="1", color=rx.color("gray", 10)),
+                        spacing="2",
+                        align="center",
                     ),
                 ),
+                _selected_files_tray(),
                 rx.box(
                     rx.hstack(
                         rx.vstack(
-                            rx.text("Read text inside images & charts", size="2", weight="medium"),
+                            rx.text("Extract & index images, diagrams, charts, logos & scans", size="2", weight="medium"),
                             rx.text(
-                                "Turn this on for scanned PDFs, screenshots, or standalone images.",
+                                "Recommended ON so visual content can be found and shown directly in chat (deduplicated & capped safely).",
                                 size="1",
                                 color=rx.color("gray", 10),
                             ),
@@ -255,13 +665,21 @@ def document_upload_page() -> rx.Component:
                 ),
                 rx.button(
                     rx.icon("upload", size=15),
-                    rx.cond(AppState.uploading, "Uploading…", "Upload file"),
+                    rx.cond(
+                        AppState.uploading,
+                        "Uploading…",
+                        rx.cond(
+                            AppState.staged_upload_count > 1,
+                            f"Upload {AppState.staged_upload_count} files",
+                            "Upload file",
+                        ),
+                    ),
                     color_scheme="orange",
                     size="3",
                     width="100%",
                     loading=AppState.uploading,
-                    disabled=AppState.uploading | AppState.upload_overlap_invalid | (rx.selected_files("doc_upload").length() == 0),
-                    on_click=AppState.handle_document_upload(rx.upload_files(upload_id="doc_upload")),
+                    disabled=AppState.uploading | AppState.staging_files | AppState.upload_overlap_invalid | (AppState.staged_upload_count == 0),
+                    on_click=AppState.submit_staged_uploads,
                 ),
                 spacing="4",
                 width="100%",
@@ -270,6 +688,7 @@ def document_upload_page() -> rx.Component:
             padding=["18px", "24px", "28px"],
             variant="surface",
         ),
+        _upload_preview_modal(),
         rx.dialog.root(
             rx.dialog.content(
                 rx.vstack(

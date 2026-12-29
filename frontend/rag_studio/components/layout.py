@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import reflex as rx
 
-from rag_studio.components.ui import brand_mark, theme_menu
+from rag_studio.components.ui import (
+    brand_mark,
+    profile_card_skeleton,
+    sidebar_chat_skeleton_list,
+    sidebar_widget_skeleton_list,
+    theme_menu,
+)
 from rag_studio.state import AppState, ChatThread
 from rag_studio.widget_state import WidgetGroup, WidgetState, WidgetSummary
 
@@ -42,6 +48,7 @@ def _nav_item(label: str, icon_name: str, href: str, active: bool = False) -> rx
 
 def _thread_row(thread: ChatThread) -> rx.Component:
     is_active = AppState.active_thread_id == thread.id
+    is_busy = (AppState.busy_thread_id == thread.id) | (AppState.opening_thread_id == thread.id)
     return rx.hstack(
         rx.hstack(
             rx.cond(
@@ -66,17 +73,20 @@ def _thread_row(thread: ChatThread) -> rx.Component:
             cursor="pointer",
             on_click=AppState.open_thread_and_navigate(thread.id),
         ),
-        rx.dropdown_menu.root(
-            rx.dropdown_menu.trigger(
-                rx.icon_button(
-                    rx.icon("ellipsis", size=14),
-                    size="1",
-                    variant="ghost",
-                    color_scheme="gray",
-                    aria_label="Chat options",
-                )
-            ),
-            rx.dropdown_menu.content(
+        rx.cond(
+            is_busy,
+            rx.center(rx.spinner(size="1"), width="24px", height="24px", flex_shrink="0"),
+            rx.dropdown_menu.root(
+                rx.dropdown_menu.trigger(
+                    rx.icon_button(
+                        rx.icon("ellipsis", size=14),
+                        size="1",
+                        variant="ghost",
+                        color_scheme="gray",
+                        aria_label="Chat options",
+                    )
+                ),
+                rx.dropdown_menu.content(
                 rx.dropdown_menu.item(
                     rx.hstack(
                         rx.cond(thread.is_pinned, rx.icon("pin-off", size=13), rx.icon("pin", size=13)),
@@ -108,6 +118,7 @@ def _thread_row(thread: ChatThread) -> rx.Component:
                 align="start",
                 width="192px",
             ),
+            ),
         ),
         width="100%",
         padding_x="9px",
@@ -135,11 +146,12 @@ def _rename_chat_dialog() -> rx.Component:
                     width="100%",
                 ),
                 rx.hstack(
-                    rx.button("Cancel", variant="soft", color_scheme="gray", on_click=AppState.close_rename_chat(False)),
+                    rx.button("Cancel", variant="soft", color_scheme="gray", disabled=AppState.renaming_chat, on_click=AppState.close_rename_chat(False)),
                     rx.button(
                         "Save",
                         color_scheme="orange",
-                        disabled=AppState.rename_chat_title.strip() == "",
+                        loading=AppState.renaming_chat,
+                        disabled=AppState.renaming_chat | (AppState.rename_chat_title.strip() == ""),
                         on_click=AppState.confirm_rename_thread,
                     ),
                     spacing="2",
@@ -168,10 +180,14 @@ def _delete_chat_dialog() -> rx.Component:
             ),
             rx.flex(
                 rx.alert_dialog.cancel(
-                    rx.button("Cancel", variant="soft", color_scheme="gray", on_click=AppState.close_delete_chat(False))
+                    rx.button("Cancel", variant="soft", color_scheme="gray", disabled=AppState.deleting_chat, on_click=AppState.close_delete_chat(False))
                 ),
-                rx.alert_dialog.action(
-                    rx.button("Delete chat", color_scheme="red", on_click=AppState.confirm_delete_thread)
+                rx.button(
+                    "Delete chat",
+                    color_scheme="red",
+                    loading=AppState.deleting_chat,
+                    disabled=AppState.deleting_chat,
+                    on_click=AppState.confirm_delete_thread,
                 ),
                 spacing="3",
                 margin_top="16px",
@@ -184,7 +200,10 @@ def _delete_chat_dialog() -> rx.Component:
 
 
 def _profile_card_menu() -> rx.Component:
-    return rx.dropdown_menu.root(
+    return rx.cond(
+        AppState.auth_checking & ~AppState.is_authenticated,
+        profile_card_skeleton(),
+        rx.dropdown_menu.root(
         rx.dropdown_menu.trigger(
             rx.box(
                 rx.hstack(
@@ -274,8 +293,14 @@ def _profile_card_menu() -> rx.Component:
             rx.cond(
                 AppState.is_authenticated,
                 rx.dropdown_menu.item(
-                    rx.hstack(rx.icon("log-out", size=14), rx.text("Sign out"), spacing="2", align="center"),
+                    rx.hstack(
+                        rx.cond(AppState.signing_out, rx.spinner(size="1"), rx.icon("log-out", size=14)),
+                        rx.cond(AppState.signing_out, rx.text("Signing out…"), rx.text("Sign out")),
+                        spacing="2",
+                        align="center",
+                    ),
                     color_scheme="red",
+                    disabled=AppState.signing_out,
                     on_click=AppState.sign_out,
                 ),
                 rx.dropdown_menu.item(
@@ -290,6 +315,7 @@ def _profile_card_menu() -> rx.Component:
             side="top",
             align="start",
             width="236px",
+        ),
         ),
     )
 
@@ -327,8 +353,12 @@ def _sidebar_widget_row(w: WidgetSummary) -> rx.Component:
                 class_name="rag-thread-title",
             ),
             rx.cond(
-                w.status == "published",
-                rx.badge("live", size="1", color_scheme="green", variant="soft", radius="full", flex_shrink="0"),
+                WidgetState.opening_widget_id == w.id,
+                rx.spinner(size="1", flex_shrink="0"),
+                rx.cond(
+                    w.status == "published",
+                    rx.badge("live", size="1", color_scheme="green", variant="soft", radius="full", flex_shrink="0"),
+                ),
             ),
             spacing="2",
             align="center",
@@ -621,45 +651,53 @@ def _sidebar_content(active_nav: str) -> rx.Component:
                     rx.cond(
                         AppState.sidebar_widgets_open,
                         rx.cond(
-                            WidgetState.visible_sidebar_widgets.length() > 0,
+                            (
+                                WidgetState.sidebar_widgets_loading
+                                | AppState.auth_checking
+                                | (~WidgetState.sidebar_widgets_loaded & AppState.is_authenticated)
+                            )
+                            & (WidgetState.sidebar_widgets.length() == 0),
+                            sidebar_widget_skeleton_list(),
                             rx.cond(
-                                WidgetState.sidebar_widgets_group_by != "none",
-                                rx.vstack(
-                                    rx.foreach(WidgetState.sidebar_widget_groups, _sidebar_widget_group_section),
-                                    spacing="1",
-                                    width="100%",
-                                ),
-                                rx.vstack(
-                                    rx.foreach(WidgetState.visible_sidebar_widgets, _sidebar_widget_row),
-                                    spacing="1",
-                                    width="100%",
-                                ),
-                            ),
-                            rx.link(
-                                rx.text(
-                                    rx.cond(
-                                        WidgetState.sidebar_search != "",
-                                        "No matching widgets",
-                                        rx.cond(
-                                            WidgetState.sidebar_widgets_filter != "all",
-                                            "No widgets match this filter",
-                                            "No active widgets yet",
-                                        ),
+                                WidgetState.visible_sidebar_widgets.length() > 0,
+                                rx.cond(
+                                    WidgetState.sidebar_widgets_group_by != "none",
+                                    rx.vstack(
+                                        rx.foreach(WidgetState.sidebar_widget_groups, _sidebar_widget_group_section),
+                                        spacing="1",
+                                        width="100%",
                                     ),
-                                    size="1",
-                                    color=rx.color("gray", 9),
-                                    padding_x="8px",
-                                    padding_y="4px",
+                                    rx.vstack(
+                                        rx.foreach(WidgetState.visible_sidebar_widgets, _sidebar_widget_row),
+                                        spacing="1",
+                                        width="100%",
+                                    ),
                                 ),
-                                href="/widgets",
-                                underline="none",
-                                on_click=AppState.close_mobile_nav,
+                                rx.link(
+                                    rx.text(
+                                        rx.cond(
+                                            WidgetState.sidebar_search != "",
+                                            "No matching widgets",
+                                            rx.cond(
+                                                WidgetState.sidebar_widgets_filter != "all",
+                                                "No widgets match this filter",
+                                                "No active widgets yet",
+                                            ),
+                                        ),
+                                        size="1",
+                                        color=rx.color("gray", 9),
+                                        padding_x="8px",
+                                        padding_y="4px",
+                                    ),
+                                    href="/widgets",
+                                    underline="none",
+                                    on_click=AppState.close_mobile_nav,
+                                ),
                             ),
                         ),
                     ),
                     spacing="1",
                     width="100%",
-                    on_mount=WidgetState.load_sidebar_widgets,
                 ),
                 rx.separator(margin_y="2"),
                 rx.cond(
@@ -699,12 +737,33 @@ def _sidebar_content(active_nav: str) -> rx.Component:
                 ),
                 rx.cond(
                     (AppState.pinned_threads.length() == 0) & (AppState.unpinned_threads.length() == 0),
-                    rx.text(
-                        rx.cond(AppState.chat_search != "", "No matching chats", "Your conversations will appear here."),
-                        size="1",
-                        color=rx.color("gray", 9),
-                        padding_x="8px",
-                        padding_y="12px",
+                    rx.cond(
+                        AppState.chats_loading
+                        | AppState.auth_checking
+                        | (~AppState.chats_loaded & AppState.is_authenticated),
+                        rx.vstack(
+                            _sidebar_section_header(
+                                "Conversations",
+                                AppState.sidebar_chats_open,
+                                AppState.toggle_sidebar_chats,
+                                trailing=_sidebar_icon_action(
+                                    "plus",
+                                    "New Conversation",
+                                    on_click=AppState.start_new_chat_and_navigate,
+                                ),
+                                padding_top="8px",
+                            ),
+                            sidebar_chat_skeleton_list(),
+                            spacing="1",
+                            width="100%",
+                        ),
+                        rx.text(
+                            rx.cond(AppState.chat_search != "", "No matching chats", "Your conversations will appear here."),
+                            size="1",
+                            color=rx.color("gray", 9),
+                            padding_x="8px",
+                            padding_y="12px",
+                        ),
                     ),
                 ),
                 spacing="1",
@@ -855,4 +914,5 @@ def app_shell(content: rx.Component, *, active_nav: str = "chat", full_bleed: bo
         overflow_x="hidden",
         min_height="100vh",
         background=rx.color("gray", 2),
+        on_mount=AppState.load_sidebar_data,
     )

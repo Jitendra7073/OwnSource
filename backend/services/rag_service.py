@@ -147,6 +147,25 @@ def sanitize_public_sources(sources: list[dict], *, include_snippets: bool = Tru
     return safe
 
 
+_INTERNAL_ASSET_TAG_RE = re.compile(r"\[Visual Asset(?::[^\]]*)?\]\s*", re.IGNORECASE)
+
+
+def _clean_internal_asset_tags(text: str, assets: list[dict]) -> str:
+    """Never expose raw internal `[Visual Asset: ...]` chunk markers to end users."""
+    if not text or "[visual asset" not in text.lower():
+        return text
+    cleaned = _INTERNAL_ASSET_TAG_RE.sub("", text).strip()
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    if assets and (not cleaned or cleaned.startswith("(")):
+        first = assets[0]
+        label = str(first.get("title") or "the matching visual").strip()
+        page = f" (page {first['page']})" if first.get("page") is not None else ""
+        doc = str(first.get("document_name") or "").strip()
+        doc_part = f" from {doc}" if doc else ""
+        return f"Here is {label}{page}{doc_part}, displayed below."
+    return cleaned
+
+
 def _check_reauthorization(
     reauthorize_fn: Callable[[str], bool] | None,
     stage: str,
@@ -183,8 +202,16 @@ def load_and_prepare_context(
         if not thread_id:
             return "needs_rag", question, "No prior conversation.", None
         settings = get_settings()
-        recent = repository.get_recent_chat_messages(
-            owner_id, thread_id, limit=max(2, settings.chat_history_turns + 1)
+        history_limit = max(2, settings.chat_history_turns + 1)
+        from services.fetch_cache import fetch_cache
+
+        recent = fetch_cache.fetch(
+            namespace="chats",
+            scope=owner_id,
+            key=f"recent:{thread_id}:{history_limit}",
+            loader=lambda: repository.get_recent_chat_messages(
+                owner_id, thread_id, limit=history_limit
+            ),
         )
         if recent is None:
             raise HTTPException(404, "Chat thread not found")
@@ -520,6 +547,7 @@ def run_rag_answer(
             return {
                 "answer": empty_message,
                 "sources": [],
+                "assets": [],
                 "source_provenance": [{"kind": "no_source"}],
                 "rewritten_query": rewritten_display,
                 "intent": intent,
@@ -533,9 +561,37 @@ def run_rag_answer(
             public_only=public_channel,
         )
         if not sources:
+            fallback_assets: list[dict] = []
+            try:
+                from services.asset_service import collect_and_sign_assets, is_visual_query
+
+                if is_visual_query(standalone_query):
+                    fallback_assets = collect_and_sign_assets(
+                        owner_id,
+                        standalone_query,
+                        [],
+                        document_ids,
+                        public_only=public_channel,
+                    )
+            except Exception:
+                logger.warning("Visual asset fallback lookup failed", exc_info=True)
+            if not fallback_assets:
+                return {
+                    "answer": empty_message,
+                    "sources": [],
+                    "assets": [],
+                    "source_provenance": [{"kind": "no_source"}],
+                    "rewritten_query": rewritten_display,
+                    "intent": intent,
+                }
+            asset_list_desc = ", ".join(
+                f"{a['title']}" + (f" (page {a['page']})" if a.get("page") is not None else "")
+                for a in fallback_assets
+            )
             return {
-                "answer": empty_message,
+                "answer": f"Here are the matching visual assets found in the selected documents: {asset_list_desc}.",
                 "sources": [],
+                "assets": fallback_assets,
                 "source_provenance": [{"kind": "no_source"}],
                 "rewritten_query": rewritten_display,
                 "intent": intent,
@@ -552,6 +608,7 @@ def run_rag_answer(
         return {
             "answer": SAFE_UNAVAILABLE_MESSAGE,
             "sources": [],
+            "assets": [],
             "rewritten_query": None,
             "intent": "denied",
             "blocked": True,
@@ -569,6 +626,7 @@ def run_rag_answer(
         return {
             "answer": SAFE_UNAVAILABLE_MESSAGE,
             "sources": [],
+            "assets": [],
             "rewritten_query": None,
             "intent": "denied",
             "blocked": True,
@@ -578,17 +636,35 @@ def run_rag_answer(
         return {
             "answer": validation.text,
             "sources": [],
+            "assets": [],
             "rewritten_query": None,
             "intent": intent,
             "blocked": True,
         }
 
+    matched_assets: list[dict] = []
+    if intent == "needs_rag" and document_ids:
+        try:
+            from services.asset_service import collect_and_sign_assets
+
+            matched_assets = collect_and_sign_assets(
+                owner_id,
+                standalone_query,
+                sources,
+                document_ids,
+                public_only=public_channel,
+            )
+        except Exception:
+            logger.warning("Asset signing failed; returning answer without visual attachments", exc_info=True)
+
     prov = build_source_provenance(sources)
     if not prov and intent == "chitchat":
         prov = [{"kind": "no_source"}]
+    answer_text = _clean_internal_asset_tags(validation.text, matched_assets)
     return {
-        "answer": validation.text,
+        "answer": answer_text,
         "sources": sources,
+        "assets": matched_assets,
         "source_provenance": prov,
         "rewritten_query": rewritten_display,
         "intent": intent,
@@ -728,9 +804,24 @@ def iter_rag_answer_chunks(
         return
 
     safe_sources = sanitize_public_sources(sources)
-    approved_answer = validation.text
+    safe_assets: list[dict] = []
+    if intent == "needs_rag" and document_ids:
+        try:
+            from services.asset_service import collect_and_sign_assets
+
+            safe_assets = collect_and_sign_assets(
+                owner_id,
+                standalone_query,
+                sources,
+                document_ids,
+                public_only=public_channel,
+            )
+        except Exception:
+            logger.warning("Asset signing failed during stream; continuing without attachments", exc_info=True)
+    approved_answer = _clean_internal_asset_tags(validation.text, safe_assets)
     yield "meta", {
         "sources": safe_sources,
+        "assets": safe_assets,
         "intent": intent,
         "rewritten_query": None if public_channel else rewritten_display,
     }
@@ -741,6 +832,7 @@ def iter_rag_answer_chunks(
     yield "done", {
         "answer": approved_answer,
         "sources": safe_sources,
+        "assets": safe_assets,
         "source_provenance": prov,
         "intent": intent,
     }

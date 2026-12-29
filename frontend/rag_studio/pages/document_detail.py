@@ -6,7 +6,7 @@ import reflex as rx
 
 from rag_studio.components.layout import app_shell
 from rag_studio.components.ui import error_banner, source_type_badge, stat_card, state_badge
-from rag_studio.state import AppState
+from rag_studio.state import AppState, AssetItem
 
 
 def _meta_row(label: str, value: rx.Component) -> rx.Component:
@@ -319,6 +319,93 @@ def _preview_panel() -> rx.Component:
     )
 
 
+def _extracted_asset_card(asset: AssetItem) -> rx.Component:
+    return rx.box(
+        rx.vstack(
+            rx.cond(
+                asset.unavailable | (asset.url == ""),
+                rx.center(
+                    rx.icon("image-off", size=20, color=rx.color("gray", 8)),
+                    width="100%",
+                    height="120px",
+                    border_radius="8px",
+                    background=rx.color("gray", 3),
+                ),
+                rx.image(
+                    src=asset.url,
+                    alt=asset.title,
+                    width="100%",
+                    height="120px",
+                    object_fit="contain",
+                    border_radius="8px",
+                    background=rx.color("gray", 1),
+                    cursor="pointer",
+                    on_click=AppState.open_asset_lightbox(asset),
+                ),
+            ),
+            rx.hstack(
+                rx.badge(asset.asset_type, size="1", variant="soft", color_scheme="orange"),
+                rx.cond(asset.page_label != "", rx.badge(asset.page_label, size="1", variant="surface", color_scheme="gray")),
+                spacing="1",
+                wrap="wrap",
+            ),
+            rx.text(asset.title, size="1", weight="medium", truncate=True, width="100%"),
+            spacing="2",
+            width="100%",
+        ),
+        padding="10px",
+        border_radius="12px",
+        border=f"1px solid {rx.color('gray', 5)}",
+        background=rx.color("gray", 2),
+        class_name="rag-asset-card",
+    )
+
+
+def _extracted_assets_panel() -> rx.Component:
+    return rx.card(
+        rx.vstack(
+            rx.hstack(
+                rx.icon("images", size=16, color=rx.color("orange", 10)),
+                rx.text("Extracted visuals", size="3", weight="bold"),
+                rx.badge(AppState.doc_assets.length(), size="1", variant="soft", color_scheme="orange"),
+                rx.spacer(),
+                rx.button(
+                    rx.icon("refresh-cw", size=13),
+                    "Reload",
+                    size="1",
+                    variant="soft",
+                    color_scheme="gray",
+                    loading=AppState.doc_assets_loading,
+                    on_click=AppState.load_document_assets(AppState.active_document.id),
+                ),
+                width="100%",
+                align="center",
+            ),
+            rx.cond(
+                AppState.doc_assets_loading,
+                rx.center(rx.spinner(size="2"), padding_y="24px", width="100%"),
+                rx.cond(
+                    AppState.doc_assets.length() > 0,
+                    rx.box(
+                        rx.foreach(AppState.doc_assets, _extracted_asset_card),
+                        class_name="rag-asset-grid",
+                        width="100%",
+                    ),
+                    rx.text(
+                        "No extracted visual assets stored for this document yet.",
+                        size="2",
+                        color=rx.color("gray", 10),
+                    ),
+                ),
+            ),
+            spacing="3",
+            width="100%",
+        ),
+        width="100%",
+        variant="surface",
+    )
+
+
 def document_detail_page() -> rx.Component:
     doc = AppState.active_document
 
@@ -333,10 +420,11 @@ def document_detail_page() -> rx.Component:
     actions_menu = rx.dropdown_menu.root(
         rx.dropdown_menu.trigger(
             rx.icon_button(
-                rx.icon("ellipsis", size=16),
+                rx.cond(AppState.busy_doc_id == doc.id, rx.spinner(size="1"), rx.icon("ellipsis", size=16)),
                 size="2",
                 variant="surface",
                 color_scheme="gray",
+                disabled=AppState.busy_doc_id == doc.id,
                 aria_label="More actions",
                 cursor="pointer",
             )
@@ -494,6 +582,8 @@ def document_detail_page() -> rx.Component:
                 ),
                 # Full-width Preview panel
                 _preview_panel(),
+                # Extracted visual assets gallery
+                _extracted_assets_panel(),
                 # Collapsed-by-default Technical details
                 rx.card(
                     rx.vstack(
@@ -545,4 +635,60 @@ def document_detail_page() -> rx.Component:
         spacing="4",
         width="100%",
     )
-    return app_shell(body, active_nav="documents")
+    return app_shell(
+        rx.fragment(
+            body,
+            rx.dialog.root(
+                rx.dialog.content(
+                    rx.vstack(
+                        rx.hstack(
+                            rx.dialog.title(AppState.active_asset.title, margin="0", size="4"),
+                            rx.spacer(),
+                            rx.dialog.close(rx.icon_button(rx.icon("x", size=16), variant="ghost", size="1", color_scheme="gray")),
+                            width="100%",
+                            align="center",
+                        ),
+                        rx.cond(
+                            ~AppState.active_asset.unavailable & (AppState.active_asset.url != ""),
+                            rx.center(
+                                rx.image(
+                                    src=AppState.active_asset.url,
+                                    alt=AppState.active_asset.title,
+                                    max_height="62vh",
+                                    max_width="100%",
+                                    object_fit="contain",
+                                    border_radius="10px",
+                                ),
+                                width="100%",
+                                padding="12px",
+                                background=rx.color("gray", 2),
+                                border_radius="12px",
+                            ),
+                        ),
+                        rx.cond(
+                            AppState.active_asset.caption != "",
+                            rx.text(AppState.active_asset.caption, size="2", color=rx.color("gray", 11)),
+                        ),
+                        rx.cond(
+                            ~AppState.active_asset.unavailable & (AppState.active_asset.download_url != ""),
+                            rx.hstack(
+                                rx.spacer(),
+                                rx.link(
+                                    rx.button(rx.icon("download", size=14), "Download image", size="2", color_scheme="orange"),
+                                    href=AppState.active_asset.download_url,
+                                    is_external=True,
+                                ),
+                                width="100%",
+                            ),
+                        ),
+                        spacing="3",
+                        width="100%",
+                    ),
+                    max_width="760px",
+                ),
+                open=AppState.asset_lightbox_open,
+                on_open_change=AppState.close_asset_lightbox,
+            ),
+        ),
+        active_nav="documents",
+    )

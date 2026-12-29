@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 import reflex as rx
 
 from rag_studio.api_client import ApiResult, RagBackendClient
+from rag_studio.meta import sync_browser_meta, widget_meta
 from rag_studio.components.form_controls import highlight_code_vscode
 from rag_studio.state import AppState, DEFAULT_BACKEND_URL
 
@@ -247,6 +248,9 @@ class WidgetState(rx.State):
 
     # Sidebar quick-access list of widgets & display options
     sidebar_widgets: list[WidgetSummary] = []
+    sidebar_widgets_loading: bool = False
+    sidebar_widgets_loaded: bool = False
+    opening_widget_id: str = ""
     sidebar_widgets_group_by: str = "none"          # "none" | "status" | "availability" | "icon"
     sidebar_widgets_sort_by: str = "updated_desc"   # "updated_desc" | "updated_asc" | "name_asc" | "name_desc" | "status"
     sidebar_widgets_filter: str = "all"             # "all" | "published" | "draft" | "active" | "paused"
@@ -568,6 +572,8 @@ class WidgetState(rx.State):
             for r in rows
         ]
         self.sidebar_widgets = list(self.widgets[:12])
+        self.sidebar_widgets_loaded = True
+        self.sidebar_widgets_loading = False
         return True, 200, backend_url
 
     @rx.event
@@ -575,6 +581,11 @@ class WidgetState(rx.State):
         self.loading = True
         self.error = ""
         self.preview_panel_open = False
+        yield sync_browser_meta(
+            "Embed Widgets · RAG Studio",
+            "Create, customize, publish, and manage embeddable RAG chatbot widgets for your websites.",
+        )
+        yield
         ok, status, _ = await self._fetch_widgets_list()
         self.loading = False
         if status == 401:
@@ -590,6 +601,11 @@ class WidgetState(rx.State):
         self.new_widget_desc = ""
         self.new_allow_localhost_dev = False
         self.new_selected_doc_ids = []
+        yield sync_browser_meta(
+            "New Embed Widget · RAG Studio",
+            "Configure a new embeddable chatbot widget with custom branding, allowed origins, and knowledge sources.",
+        )
+        yield
         docs_res, _ = await self._call_authed(lambda c: c.list_documents(limit=100))
         if docs_res.status_code == 401:
             self.loading = False
@@ -628,6 +644,7 @@ class WidgetState(rx.State):
         self.error = ""
         self.preview_panel_open = False
         self.selected_id = target_id
+        yield
         _, status, backend_url = await self._fetch_widgets_list()
         if status == 401:
             self.loading = False
@@ -651,7 +668,10 @@ class WidgetState(rx.State):
             ]
         async for ev in self._load_selected(target_id):
             yield ev
+        w_title, w_desc = widget_meta(self.widget_name, self.widget_desc)
+        yield sync_browser_meta(w_title, w_desc)
         self.loading = False
+        self.opening_widget_id = ""
 
     async def _load_selected(self, widget_id: str):
         res, _ = await self._call_authed(lambda c: c.get_widget(widget_id))
@@ -818,29 +838,39 @@ class WidgetState(rx.State):
 
     @rx.event
     async def load_sidebar_widgets(self):
+        if not self.sidebar_widgets_loaded:
+            self.sidebar_widgets_loading = True
+            yield
         app_state = await self.get_state(AppState)
-        if not app_state.access_token:
+        if not await app_state._ensure_authenticated():
+            self.sidebar_widgets = []
+            self.sidebar_widgets_loading = False
+            self.sidebar_widgets_loaded = False
             return
-        res, _ = await self._call_authed(lambda c: c.list_widgets())
-        if not res.ok or not isinstance(res.data, list):
-            return
-        self.sidebar_widgets = [
-            WidgetSummary(
-                id=str(r.get("id") or ""),
-                public_id=str(r.get("public_id") or ""),
-                name=str(r.get("name") or ""),
-                display_name=str(r.get("display_name") or r.get("name") or ""),
-                status=str(r.get("status") or "draft"),
-                is_enabled=bool(r.get("is_enabled", True)),
-                published_version=int(r.get("published_version") or 0),
-                primary_color=str(r.get("primary_color") or "#f97316"),
-                launcher_icon=str(r.get("launcher_icon") or "message"),
-                launcher_bg_color=str(r.get("launcher_bg_color") or r.get("primary_color") or "#f97316"),
-                launcher_icon_color=str(r.get("launcher_icon_color") or "#ffffff"),
-                updated_at=str(r.get("updated_at") or ""),
-            )
-            for r in res.data[:12]
-        ]
+        try:
+            res, _ = await self._call_authed(lambda c: c.list_widgets())
+            if not res.ok or not isinstance(res.data, list):
+                return
+            self.sidebar_widgets = [
+                WidgetSummary(
+                    id=str(r.get("id") or ""),
+                    public_id=str(r.get("public_id") or ""),
+                    name=str(r.get("name") or ""),
+                    display_name=str(r.get("display_name") or r.get("name") or ""),
+                    status=str(r.get("status") or "draft"),
+                    is_enabled=bool(r.get("is_enabled", True)),
+                    published_version=int(r.get("published_version") or 0),
+                    primary_color=str(r.get("primary_color") or "#f97316"),
+                    launcher_icon=str(r.get("launcher_icon") or "message"),
+                    launcher_bg_color=str(r.get("launcher_bg_color") or r.get("primary_color") or "#f97316"),
+                    launcher_icon_color=str(r.get("launcher_icon_color") or "#ffffff"),
+                    updated_at=str(r.get("updated_at") or ""),
+                )
+                for r in res.data[:12]
+            ]
+        finally:
+            self.sidebar_widgets_loaded = True
+            self.sidebar_widgets_loading = False
 
     def _filtered_sorted_sidebar_widgets(self) -> list[WidgetSummary]:
         q = self.sidebar_search.strip().lower()
@@ -957,8 +987,10 @@ class WidgetState(rx.State):
     async def open_widget_from_sidebar(self, widget_id: str):
         app_state = await self.get_state(AppState)
         app_state.mobile_nav_open = False
+        self.opening_widget_id = widget_id
         self.selected_id = widget_id
         self.preview_panel_open = False
+        yield
         yield rx.redirect(f"/widgets/{widget_id}?tab=appearance")
 
     # ------------------------------------------------------------------

@@ -5,8 +5,15 @@ from __future__ import annotations
 import reflex as rx
 
 from rag_studio.components.layout import app_shell
-from rag_studio.components.ui import api_key_notice, brand_mark, error_banner, theme_menu, thinking_accordion
-from rag_studio.state import AppState, ChatMessage, DocumentItem, RequestMarker, SourceCitation, SourceGroup
+from rag_studio.components.ui import (
+    api_key_notice,
+    brand_mark,
+    chat_messages_skeleton,
+    error_banner,
+    theme_menu,
+    thinking_accordion,
+)
+from rag_studio.state import AppState, AssetItem, ChatMessage, DocumentItem, RequestMarker, SourceCitation, SourceGroup
 
 
 _ENTER_SEND_SCRIPT = """
@@ -748,7 +755,8 @@ def _user_message_bubble(msg: ChatMessage) -> rx.Component:
                                 "Save & re-run",
                                 size="1",
                                 color_scheme="orange",
-                                disabled=AppState.is_thinking | AppState.is_typing,
+                                loading=AppState.rewinding_message_id == msg.id,
+                                disabled=AppState.is_thinking | AppState.is_typing | (AppState.rewinding_message_id == msg.id),
                                 on_click=AppState.save_edit_and_resend,
                             ),
                             spacing="2",
@@ -805,6 +813,164 @@ def _user_message_bubble(msg: ChatMessage) -> rx.Component:
     )
 
 
+def _asset_card(asset: AssetItem) -> rx.Component:
+    return rx.box(
+        rx.vstack(
+            rx.cond(
+                asset.unavailable | (asset.url == ""),
+                rx.center(
+                    rx.vstack(
+                        rx.icon("image-off", size=22, color=rx.color("gray", 8)),
+                        rx.text("Image unavailable", size="1", color=rx.color("gray", 9)),
+                        spacing="1",
+                        align="center",
+                    ),
+                    width="100%",
+                    height="140px",
+                    border_radius="8px",
+                    background=rx.color("gray", 3),
+                ),
+                rx.box(
+                    rx.image(
+                        src=asset.url,
+                        alt=asset.title,
+                        width="100%",
+                        height="140px",
+                        object_fit="contain",
+                        border_radius="8px",
+                        background=rx.color("gray", 1),
+                    ),
+                    width="100%",
+                    cursor="pointer",
+                    on_click=AppState.open_asset_lightbox(asset),
+                ),
+            ),
+            rx.vstack(
+                rx.hstack(
+                    rx.badge(asset.asset_type, size="1", variant="soft", color_scheme="orange", radius="full"),
+                    rx.cond(
+                        asset.page_label != "",
+                        rx.badge(asset.page_label, size="1", variant="surface", color_scheme="gray", radius="full"),
+                    ),
+                    spacing="1",
+                    wrap="wrap",
+                ),
+                rx.text(asset.title, size="2", weight="medium", color=rx.color("gray", 12), truncate=True, width="100%"),
+                rx.text(asset.document_name, size="1", color=rx.color("gray", 9), truncate=True, width="100%"),
+                spacing="1",
+                align="start",
+                width="100%",
+            ),
+            rx.cond(
+                ~asset.unavailable & (asset.download_url != ""),
+                rx.hstack(
+                    rx.button(
+                        rx.icon("maximize-2", size=12),
+                        "View",
+                        size="1",
+                        variant="soft",
+                        color_scheme="gray",
+                        on_click=AppState.open_asset_lightbox(asset),
+                    ),
+                    rx.spacer(),
+                    rx.link(
+                        rx.button(rx.icon("download", size=12), "Download", size="1", variant="soft", color_scheme="orange"),
+                        href=asset.download_url,
+                        is_external=True,
+                    ),
+                    width="100%",
+                    align="center",
+                ),
+            ),
+            spacing="2",
+            width="100%",
+        ),
+        padding="10px",
+        border_radius="12px",
+        border=f"1px solid {rx.color('gray', 5)}",
+        background=rx.color("gray", 2),
+        class_name="rag-asset-card",
+    )
+
+
+def _asset_lightbox_modal() -> rx.Component:
+    a = AppState.active_asset
+    return rx.dialog.root(
+        rx.dialog.content(
+            rx.vstack(
+                rx.hstack(
+                    rx.vstack(
+                        rx.dialog.title(a.title, margin="0", size="4"),
+                        rx.hstack(
+                            rx.badge(a.asset_type, size="1", variant="soft", color_scheme="orange"),
+                            rx.cond(a.page_label != "", rx.badge(a.page_label, size="1", variant="surface", color_scheme="gray")),
+                            rx.text(a.document_name, size="1", color=rx.color("gray", 10)),
+                            spacing="2",
+                            align="center",
+                            wrap="wrap",
+                        ),
+                        spacing="1",
+                        align="start",
+                    ),
+                    rx.spacer(),
+                    rx.dialog.close(rx.icon_button(rx.icon("x", size=16), variant="ghost", size="1", color_scheme="gray")),
+                    width="100%",
+                    align="start",
+                ),
+                rx.cond(
+                    ~a.unavailable & (a.url != ""),
+                    rx.center(
+                        rx.image(
+                            src=a.url,
+                            alt=a.title,
+                            max_height="62vh",
+                            max_width="100%",
+                            object_fit="contain",
+                            border_radius="10px",
+                        ),
+                        width="100%",
+                        padding="12px",
+                        background=rx.color("gray", 2),
+                        border_radius="12px",
+                        border=f"1px solid {rx.color('gray', 4)}",
+                    ),
+                    rx.callout("This image is no longer available.", icon="image-off", color_scheme="amber", width="100%"),
+                ),
+                rx.cond(
+                    a.caption != "",
+                    rx.text(a.caption, size="2", color=rx.color("gray", 11), line_height="1.5"),
+                ),
+                rx.hstack(
+                    rx.cond(
+                        a.document_id != "",
+                        rx.link(
+                            rx.button(rx.icon("external-link", size=14), "Open document", size="2", variant="soft", color_scheme="gray"),
+                            href=f"/documents/{a.document_id}",
+                            on_click=AppState.close_asset_lightbox(False),
+                        ),
+                    ),
+                    rx.spacer(),
+                    rx.cond(
+                        ~a.unavailable & (a.download_url != ""),
+                        rx.link(
+                            rx.button(rx.icon("download", size=14), "Download image", size="2", color_scheme="orange"),
+                            href=a.download_url,
+                            is_external=True,
+                        ),
+                    ),
+                    width="100%",
+                    align="center",
+                ),
+                spacing="3",
+                width="100%",
+            ),
+            max_width="760px",
+        ),
+        open=AppState.asset_lightbox_open,
+        on_open_change=AppState.close_asset_lightbox,
+    )
+
+
 def _assistant_message_bubble(msg: ChatMessage) -> rx.Component:
     return rx.vstack(
         rx.cond(
@@ -823,7 +989,16 @@ def _assistant_message_bubble(msg: ChatMessage) -> rx.Component:
                 rx.hstack(
                     rx.text(msg.error, size="2"),
                     rx.spacer(),
-                    rx.button(rx.icon("rotate-ccw", size=12), "Retry", size="1", variant="soft", color_scheme="red", on_click=AppState.regenerate_answer(msg.id)),
+                    rx.button(
+                        rx.icon("rotate-ccw", size=12),
+                        "Retry",
+                        size="1",
+                        variant="soft",
+                        color_scheme="red",
+                        loading=AppState.rewinding_message_id == msg.id,
+                        disabled=AppState.rewinding_message_id == msg.id,
+                        on_click=AppState.regenerate_answer(msg.id),
+                    ),
                     width="100%",
                     align="center",
                     wrap="wrap",
@@ -841,6 +1016,25 @@ def _assistant_message_bubble(msg: ChatMessage) -> rx.Component:
                 padding_bottom="0px",
                 background="transparent",
                 border="none",
+            ),
+        ),
+        rx.cond(
+            (msg.assets.length() > 0) & (~msg.is_typing) & (msg.error == ""),
+            rx.vstack(
+                rx.hstack(
+                    rx.icon("images", size=13, color=rx.color("orange", 10)),
+                    rx.text("Matched visuals from your documents:", size="1", weight="medium", color=rx.color("gray", 10)),
+                    spacing="1",
+                    align="center",
+                ),
+                rx.box(
+                    rx.foreach(msg.assets, _asset_card),
+                    class_name="rag-asset-grid",
+                    width="100%",
+                ),
+                spacing="2",
+                width="100%",
+                padding_top="10px",
             ),
         ),
         rx.cond(
@@ -878,7 +1072,17 @@ def _assistant_message_bubble(msg: ChatMessage) -> rx.Component:
                 ),
                 rx.hstack(
                     rx.tooltip(rx.icon_button(rx.icon("copy", size=13), size="1", variant="ghost", color_scheme="gray", on_click=AppState.copy_text(msg.content, "Answer copied")), content="Copy answer"),
-                    rx.tooltip(rx.icon_button(rx.icon("refresh-cw", size=13), size="1", variant="ghost", color_scheme="gray", disabled=AppState.is_thinking | AppState.is_typing, on_click=AppState.regenerate_answer(msg.id)), content="Regenerate"),
+                    rx.tooltip(
+                        rx.icon_button(
+                            rx.cond(AppState.rewinding_message_id == msg.id, rx.spinner(size="1"), rx.icon("refresh-cw", size=13)),
+                            size="1",
+                            variant="ghost",
+                            color_scheme="gray",
+                            disabled=AppState.is_thinking | AppState.is_typing | (AppState.rewinding_message_id == msg.id),
+                            on_click=AppState.regenerate_answer(msg.id),
+                        ),
+                        content="Regenerate",
+                    ),
                     rx.tooltip(rx.icon_button(rx.icon("thumbs-up", size=13), size="1", variant="ghost", color_scheme=rx.cond(msg.feedback == "up", "green", "gray"), on_click=AppState.set_message_feedback(msg.id, "up")), content="Helpful"),
                     rx.tooltip(rx.icon_button(rx.icon("thumbs-down", size=13), size="1", variant="ghost", color_scheme=rx.cond(msg.feedback == "down", "red", "gray"), on_click=AppState.set_message_feedback(msg.id, "down")), content="Needs improvement"),
                     rx.cond(
@@ -1031,7 +1235,7 @@ def chat_page() -> rx.Component:
     # Pixel-faithful centered Cognivo welcome hero WITH integrated composer & 3 starter cards!
     hero_welcome = rx.center(
         rx.vstack(
-            api_key_notice(AppState.is_authenticated),
+            rx.cond(~AppState.auth_checking, api_key_notice(AppState.is_authenticated)),
             error_banner(AppState.chat_error),
             # rx.badge(
             #     rx.hstack(
@@ -1102,9 +1306,13 @@ def chat_page() -> rx.Component:
         rx.box(
             rx.box(
                 rx.vstack(
-                    api_key_notice(AppState.is_authenticated),
+                    rx.cond(~AppState.auth_checking, api_key_notice(AppState.is_authenticated)),
                     error_banner(AppState.chat_error),
-                    rx.foreach(AppState.active_messages, _message_item),
+                    rx.cond(
+                        AppState.thread_messages_loading & (AppState.active_messages.length() == 0),
+                        chat_messages_skeleton(),
+                        rx.foreach(AppState.active_messages, _message_item),
+                    ),
                     rx.cond(
                         AppState.is_thinking,
                         thinking_accordion(
@@ -1171,9 +1379,22 @@ def chat_page() -> rx.Component:
     content = rx.vstack(
         rx.script(_ENTER_SEND_SCRIPT),
         top_bar,
-        rx.cond(AppState.active_messages.length() == 0, hero_welcome, active_thread_view),
+        rx.cond(
+            AppState.thread_messages_loading,
+            rx.box(
+                chat_messages_skeleton(),
+                flex="1",
+                width="100%",
+                overflow_y="auto",
+                padding_x=["14px", "24px", "44px"],
+                padding_y="24px",
+                class_name="rag-scroll",
+            ),
+            rx.cond(AppState.active_messages.length() == 0, hero_welcome, active_thread_view),
+        ),
         disclaimer_footer,
         _citation_modal(),
+        _asset_lightbox_modal(),
         _source_picker_modal(),
         height="100vh",
         width="100%",

@@ -110,6 +110,23 @@ class Settings:
     rate_limit_health_refill_per_sec: float
     rate_limit_max_buckets: int
     rate_limit_bucket_ttl_sec: int
+    fetch_cache_enabled: bool
+    fetch_cache_backend: str
+    fetch_cache_default_ttl_sec: int
+    fetch_cache_max_entries: int
+    fetch_cache_max_value_bytes: int
+    max_assets_per_document: int
+    max_asset_bytes: int
+    min_asset_dimension_px: int
+    asset_vision_backend: str
+    asset_enable_local_vlm_fallback: bool
+    asset_url_ttl_sec: int
+    asset_extract_default: bool
+    bulk_delete_batch_size: int
+    bulk_delete_max_explicit_ids: int
+    bulk_delete_max_targets: int
+    bulk_selection_token_ttl_sec: int
+    bulk_delete_cleanup_batch_size: int
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -162,6 +179,23 @@ class Settings:
             rate_limit_health_refill_per_sec=float(os.getenv("RATE_LIMIT_HEALTH_REFILL_PER_SEC", "2.0")),
             rate_limit_max_buckets=int(os.getenv("RATE_LIMIT_MAX_BUCKETS", "10000")),
             rate_limit_bucket_ttl_sec=int(os.getenv("RATE_LIMIT_BUCKET_TTL_SEC", "600")),
+            fetch_cache_enabled=_env_bool("FETCH_CACHE_ENABLED", True),
+            fetch_cache_backend=os.getenv("FETCH_CACHE_BACKEND", "auto").strip().lower(),
+            fetch_cache_default_ttl_sec=max(1, min(600, int(os.getenv("FETCH_CACHE_DEFAULT_TTL_SEC", "30")))),
+            fetch_cache_max_entries=max(32, min(50_000, int(os.getenv("FETCH_CACHE_MAX_ENTRIES", "1024")))),
+            fetch_cache_max_value_bytes=max(1024, min(2_097_152, int(os.getenv("FETCH_CACHE_MAX_VALUE_BYTES", "524288")))),
+            max_assets_per_document=max(1, min(200, int(os.getenv("MAX_ASSETS_PER_DOCUMENT", "50")))),
+            max_asset_bytes=max(262144, min(15728640, int(os.getenv("MAX_ASSET_BYTES", "5242880")))),
+            min_asset_dimension_px=max(16, min(256, int(os.getenv("MIN_ASSET_DIMENSION_PX", "48")))),
+            asset_vision_backend=os.getenv("ASSET_VISION_BACKEND", "gemini").strip().lower(),
+            asset_enable_local_vlm_fallback=_env_bool("ASSET_ENABLE_LOCAL_VLM_FALLBACK", False),
+            asset_url_ttl_sec=max(60, min(3600, int(os.getenv("ASSET_URL_TTL_SEC", "900")))),
+            asset_extract_default=_env_bool("ASSET_EXTRACT_DEFAULT", True),
+            bulk_delete_batch_size=max(10, min(500, int(os.getenv("BULK_DELETE_BATCH_SIZE", "200")))),
+            bulk_delete_max_explicit_ids=max(10, min(50000, int(os.getenv("BULK_DELETE_MAX_EXPLICIT_IDS", "10000")))),
+            bulk_delete_max_targets=max(10, min(100000, int(os.getenv("BULK_DELETE_MAX_TARGETS", "50000")))),
+            bulk_selection_token_ttl_sec=max(60, min(3600, int(os.getenv("BULK_SELECTION_TOKEN_TTL_SEC", "900")))),
+            bulk_delete_cleanup_batch_size=max(1, min(100, int(os.getenv("BULK_DELETE_CLEANUP_BATCH_SIZE", "25")))),
         )
 
 

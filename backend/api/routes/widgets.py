@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 
 from api.dependencies import CurrentUser, protected
@@ -15,6 +15,7 @@ from core.policy import Classification, Principal, ResourceAttributes, authorize
 from core.widget_config import default_widget_config_dict, to_public_widget_config, validate_widget_config
 from core.widget_security import build_frame_ancestors_csp, normalize_origin_rule
 from db import widget_repository
+from services.fetch_cache import build_cache_key, fetch_cache
 from services.widget_cache import widget_cache
 
 router = APIRouter(prefix="/v1/widgets", tags=["widgets"], dependencies=protected)
@@ -184,33 +185,43 @@ def _validate_config_or_422(raw: dict | None) -> dict | None:
 @router.get("")
 def list_widgets(
     user: CurrentUser,
+    response: Response,
     include_archived: Annotated[bool, Query()] = False,
 ):
-    rows = widget_repository.list_widgets(user.user_id, include_archived=include_archived)
-    return [
-        {
-            "id": str(r["id"]),
-            "public_id": str(r["public_id"]),
-            "name": r["name"],
-            "description": r.get("description") or "",
-            "status": r["status"],
-            "is_enabled": bool(r["is_enabled"]),
-            "revoked_at": r.get("revoked_at"),
-            "published_version": int(r.get("published_version") or 0),
-            "published_at": r.get("published_at"),
-            "allow_localhost_dev": bool(r.get("allow_localhost_dev")),
-            "document_count": int(r.get("document_count") or 0),
-            "origin_count": int(r.get("origin_count") or 0),
-            "active_session_count": int(r.get("active_session_count") or 0),
-            "primary_color": (r.get("draft_config") or {}).get("appearance", {}).get("primary_color", "#f97316"),
-            "launcher_icon": (r.get("draft_config") or {}).get("appearance", {}).get("launcher_icon", "message"),
-            "launcher_bg_color": (r.get("draft_config") or {}).get("appearance", {}).get("launcher_bg_color", "#f97316"),
-            "launcher_icon_color": (r.get("draft_config") or {}).get("appearance", {}).get("launcher_icon_color", "#ffffff"),
-            "display_name": (r.get("draft_config") or {}).get("appearance", {}).get("display_name", r["name"]),
-            "updated_at": r.get("updated_at"),
-        }
-        for r in rows
-    ]
+    def _load_widgets():
+        rows = widget_repository.list_widgets(user.user_id, include_archived=include_archived)
+        return [
+            {
+                "id": str(r["id"]),
+                "public_id": str(r["public_id"]),
+                "name": r["name"],
+                "description": r.get("description") or "",
+                "status": r["status"],
+                "is_enabled": bool(r["is_enabled"]),
+                "revoked_at": r.get("revoked_at"),
+                "published_version": int(r.get("published_version") or 0),
+                "published_at": r.get("published_at"),
+                "allow_localhost_dev": bool(r.get("allow_localhost_dev")),
+                "document_count": int(r.get("document_count") or 0),
+                "origin_count": int(r.get("origin_count") or 0),
+                "active_session_count": int(r.get("active_session_count") or 0),
+                "primary_color": (r.get("draft_config") or {}).get("appearance", {}).get("primary_color", "#f97316"),
+                "launcher_icon": (r.get("draft_config") or {}).get("appearance", {}).get("launcher_icon", "message"),
+                "launcher_bg_color": (r.get("draft_config") or {}).get("appearance", {}).get("launcher_bg_color", "#f97316"),
+                "launcher_icon_color": (r.get("draft_config") or {}).get("appearance", {}).get("launcher_icon_color", "#ffffff"),
+                "display_name": (r.get("draft_config") or {}).get("appearance", {}).get("display_name", r["name"]),
+                "updated_at": r.get("updated_at"),
+            }
+            for r in rows
+        ]
+
+    return fetch_cache.fetch(
+        namespace="widgets",
+        scope=user.user_id,
+        key=build_cache_key("list", include_archived),
+        loader=_load_widgets,
+        response=response,
+    )
 
 
 @router.post("", status_code=201)
@@ -236,15 +247,28 @@ def create_widget(user: CurrentUser, body: WidgetCreateRequest):
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
+    fetch_cache.invalidate_namespace("widgets", user.user_id)
     return _format_widget(row)
 
 
 @router.get("/{widget_id}")
-def get_widget(user: CurrentUser, widget_id: UUID):
-    row = widget_repository.get_widget(user.user_id, widget_id)
-    if not row:
+def get_widget(user: CurrentUser, widget_id: UUID, response: Response):
+    def _load_widget():
+        row = widget_repository.get_widget(user.user_id, widget_id)
+        if not row:
+            return None
+        return _format_widget(row)
+
+    payload = fetch_cache.fetch(
+        namespace="widgets",
+        scope=user.user_id,
+        key=f"detail:{widget_id}",
+        loader=_load_widget,
+        response=response,
+    )
+    if not payload:
         raise HTTPException(404, "Widget not found")
-    return _format_widget(row)
+    return payload
 
 
 @router.patch("/{widget_id}")
@@ -270,6 +294,7 @@ def update_widget(user: CurrentUser, widget_id: UUID, body: WidgetUpdateRequest)
     if not row:
         raise HTTPException(404, "Widget not found")
     widget_cache.invalidate(row["public_id"])
+    fetch_cache.invalidate_namespace("widgets", user.user_id)
     return _format_widget(row)
 
 
@@ -319,6 +344,7 @@ def publish_widget(user: CurrentUser, widget_id: UUID):
     if not row:
         raise HTTPException(404, "Widget not found")
     widget_cache.invalidate(row["public_id"])
+    fetch_cache.invalidate_namespace("widgets", user.user_id)
     emit_audit_event(
         "widget_published",
         decision="allow",
@@ -332,19 +358,29 @@ def publish_widget(user: CurrentUser, widget_id: UUID):
 
 
 @router.get("/{widget_id}/versions")
-def list_versions(user: CurrentUser, widget_id: UUID):
-    rows = widget_repository.list_widget_versions(user.user_id, widget_id)
-    if rows is None:
-        raise HTTPException(404, "Widget not found")
-    return [
-        {
-            "id": str(r["id"]),
-            "version": int(r["version"]),
-            "config": r["config"],
-            "published_at": r["published_at"],
-        }
-        for r in rows
-    ]
+def list_versions(user: CurrentUser, widget_id: UUID, response: Response):
+    def _load_versions():
+        rows = widget_repository.list_widget_versions(user.user_id, widget_id)
+        if rows is None:
+            raise HTTPException(404, "Widget not found")
+        return [
+            {
+                "id": str(r["id"]),
+                "version": int(r["version"]),
+                "config": r["config"],
+                "published_at": r["published_at"],
+            }
+            for r in rows
+        ]
+
+    return fetch_cache.fetch(
+        namespace="widgets",
+        scope=user.user_id,
+        key=f"versions:{widget_id}",
+        loader=_load_versions,
+        ttl_sec=60,
+        response=response,
+    )
 
 
 @router.post("/{widget_id}/rollback")
@@ -399,6 +435,7 @@ def rollback_widget(user: CurrentUser, widget_id: UUID, body: WidgetRollbackRequ
     if not row:
         raise HTTPException(404, "Widget not found")
     widget_cache.invalidate(row["public_id"])
+    fetch_cache.invalidate_namespace("widgets", user.user_id)
     emit_audit_event(
         "widget_rolled_back",
         decision="allow",
@@ -425,6 +462,7 @@ def enable_widget(user: CurrentUser, widget_id: UUID):
             "Widget cannot be enabled (not found, archived, or revoked — publish again to reactivate a revoked widget)",
         )
     widget_cache.invalidate(row["public_id"])
+    fetch_cache.invalidate_namespace("widgets", user.user_id)
     return _format_widget(row)
 
 
@@ -434,6 +472,7 @@ def disable_widget(user: CurrentUser, widget_id: UUID):
     if not row:
         raise HTTPException(404, "Widget not found")
     widget_cache.invalidate(row["public_id"])
+    fetch_cache.invalidate_namespace("widgets", user.user_id)
     return _format_widget(row)
 
 
@@ -443,6 +482,7 @@ def revoke_widget(user: CurrentUser, widget_id: UUID):
     if not row:
         raise HTTPException(404, "Widget not found")
     widget_cache.invalidate(row["public_id"])
+    fetch_cache.invalidate_namespace("widgets", user.user_id)
     emit_audit_event("widget_revoked", decision="allow", tenant_id=user.user_id, resource_type="widget", resource_id=widget_id)
     return _format_widget(row)
 
@@ -457,23 +497,44 @@ def delete_widget(
     if not ok:
         raise HTTPException(404, "Widget not found")
     widget_cache.invalidate(public_id)
+    fetch_cache.invalidate_namespace("widgets", user.user_id)
     return {"status": "deleted" if permanent else "archived", "widget_id": str(widget_id)}
 
 
 @router.get("/{widget_id}/integration")
-def get_integration(user: CurrentUser, widget_id: UUID):
-    row = widget_repository.get_widget(user.user_id, widget_id)
-    if not row:
-        raise HTTPException(404, "Widget not found")
-    return _build_integration_payload(row)
+def get_integration(user: CurrentUser, widget_id: UUID, response: Response):
+    def _load_integration():
+        row = widget_repository.get_widget(user.user_id, widget_id)
+        if not row:
+            raise HTTPException(404, "Widget not found")
+        return _build_integration_payload(row)
+
+    return fetch_cache.fetch(
+        namespace="widgets",
+        scope=user.user_id,
+        key=f"integration:{widget_id}",
+        loader=_load_integration,
+        ttl_sec=60,
+        response=response,
+    )
 
 
 @router.get("/{widget_id}/analytics")
-def get_analytics(user: CurrentUser, widget_id: UUID):
-    stats = widget_repository.get_widget_analytics(user.user_id, widget_id)
-    if stats is None:
-        raise HTTPException(404, "Widget not found")
-    return stats
+def get_analytics(user: CurrentUser, widget_id: UUID, response: Response):
+    def _load_analytics():
+        stats = widget_repository.get_widget_analytics(user.user_id, widget_id)
+        if stats is None:
+            raise HTTPException(404, "Widget not found")
+        return stats
+
+    return fetch_cache.fetch(
+        namespace="widgets",
+        scope=user.user_id,
+        key=f"analytics:{widget_id}",
+        loader=_load_analytics,
+        ttl_sec=15,
+        response=response,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -481,22 +542,31 @@ def get_analytics(user: CurrentUser, widget_id: UUID):
 # ---------------------------------------------------------------------------
 
 @router.get("/{widget_id}/origins")
-def list_origins(user: CurrentUser, widget_id: UUID):
-    rows = widget_repository.list_widget_origins(user.user_id, widget_id)
-    if rows is None:
-        raise HTTPException(404, "Widget not found")
-    return [
-        {
-            "id": str(o["id"]),
-            "origin_pattern": o["origin_pattern"],
-            "match_type": o["match_type"],
-            "is_dev": bool(o["is_dev"]),
-            "is_enabled": bool(o["is_enabled"]),
-            "label": o.get("label") or "",
-            "created_at": o.get("created_at"),
-        }
-        for o in rows
-    ]
+def list_origins(user: CurrentUser, widget_id: UUID, response: Response):
+    def _load_origins():
+        rows = widget_repository.list_widget_origins(user.user_id, widget_id)
+        if rows is None:
+            raise HTTPException(404, "Widget not found")
+        return [
+            {
+                "id": str(o["id"]),
+                "origin_pattern": o["origin_pattern"],
+                "match_type": o["match_type"],
+                "is_dev": bool(o["is_dev"]),
+                "is_enabled": bool(o["is_enabled"]),
+                "label": o.get("label") or "",
+                "created_at": o.get("created_at"),
+            }
+            for o in rows
+        ]
+
+    return fetch_cache.fetch(
+        namespace="widgets",
+        scope=user.user_id,
+        key=f"origins:{widget_id}",
+        loader=_load_origins,
+        response=response,
+    )
 
 
 @router.post("/{widget_id}/origins", status_code=201)
@@ -516,6 +586,7 @@ def add_origin(user: CurrentUser, widget_id: UUID, body: OriginCreateRequest):
     if not row:
         raise HTTPException(404, "Widget not found")
     widget_cache.invalidate(public_id)
+    fetch_cache.invalidate_namespace("widgets", user.user_id)
     return {
         "id": str(row["id"]),
         "origin_pattern": row["origin_pattern"],
@@ -541,6 +612,7 @@ def update_origin(user: CurrentUser, widget_id: UUID, origin_id: UUID, body: Ori
     if not row:
         raise HTTPException(404, "Origin not found or no fields provided")
     widget_cache.invalidate(public_id)
+    fetch_cache.invalidate_namespace("widgets", user.user_id)
     return {
         "id": str(row["id"]),
         "origin_pattern": row["origin_pattern"],
@@ -560,4 +632,5 @@ def delete_origin(user: CurrentUser, widget_id: UUID, origin_id: UUID):
     if not deleted:
         raise HTTPException(404, "Origin not found")
     widget_cache.invalidate(public_id)
+    fetch_cache.invalidate_namespace("widgets", user.user_id)
     return {"status": "deleted", "origin_id": str(origin_id)}

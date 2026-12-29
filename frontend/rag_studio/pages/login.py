@@ -31,9 +31,36 @@ _GITHUB_ICON_SVG = """<svg width="16" height="16" viewBox="0 0 24 24" fill="curr
 </svg>"""
 
 
-def _oauth_button(label: str, provider: str, icon_svg: str, color_scheme: str = "gray") -> rx.Component:
+def _last_used_badge() -> rx.Component:
+    return rx.box(
+        rx.badge(
+            "Last used",
+            color_scheme="orange",
+            variant="soft",
+            size="1",
+            radius="full",
+        ),
+        display="inline-flex",
+        position="absolute",
+        top="-9px",
+        right="10px",
+        z_index="1",
+        pointer_events="none",
+        background="var(--color-panel-solid)",
+        border_radius="9999px",
+        line_height="1",
+    )
+
+
+def _oauth_button(
+    label: str,
+    provider: str,
+    icon_svg: str,
+    color_scheme: str = "gray",
+    show_last_used: bool = True,
+) -> rx.Component:
     enabled = AppState.enabled_oauth_providers.contains(provider)
-    return rx.button(
+    button = rx.button(
         rx.hstack(
             rx.html(
                 icon_svg,
@@ -56,9 +83,17 @@ def _oauth_button(label: str, provider: str, icon_svg: str, color_scheme: str = 
         on_click=AppState.start_oauth_login(provider),
         cursor="pointer",
     )
+    if not show_last_used:
+        return button
+    return rx.box(
+        button,
+        rx.cond(AppState.valid_last_auth_method == provider, _last_used_badge()),
+        position="relative",
+        width="100%",
+    )
 
 
-def oauth_providers_section() -> rx.Component:
+def oauth_providers_section(show_last_used: bool = True) -> rx.Component:
     return rx.vstack(
         rx.hstack(
             rx.separator(flex="1"),
@@ -69,9 +104,9 @@ def oauth_providers_section() -> rx.Component:
             spacing="3",
         ),
         rx.vstack(
-            _oauth_button("Continue with Google", "google", _GOOGLE_ICON_SVG, "gray"),
-            _oauth_button("Continue with GitHub", "github", _GITHUB_ICON_SVG, "gray"),
-            spacing="2",
+            _oauth_button("Continue with Google", "google", _GOOGLE_ICON_SVG, "gray", show_last_used=show_last_used),
+            _oauth_button("Continue with GitHub", "github", _GITHUB_ICON_SVG, "gray", show_last_used=show_last_used),
+            spacing="3",
             width="100%",
         ),
         rx.cond(
@@ -153,13 +188,18 @@ def login_page() -> rx.Component:
                             spacing="1",
                             width="100%",
                         ),
-                        rx.button(
-                            rx.cond(AppState.auth_loading, "Signing in…", "Sign in"),
-                            color_scheme="orange",
-                            size="3",
+                        rx.box(
+                            rx.button(
+                                rx.cond(AppState.auth_loading, "Signing in…", "Sign in"),
+                                color_scheme="orange",
+                                size="3",
+                                width="100%",
+                                loading=AppState.auth_loading,
+                                on_click=AppState.submit_login,
+                            ),
+                            rx.cond(AppState.valid_last_auth_method == "email", _last_used_badge()),
+                            position="relative",
                             width="100%",
-                            loading=AppState.auth_loading,
-                            on_click=AppState.submit_login,
                         ),
                         spacing="3",
                         width="100%",

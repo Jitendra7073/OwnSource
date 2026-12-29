@@ -53,6 +53,7 @@ def dispatch_once():
 
 
 def main():
+    from workers.bulk_deletion_worker import has_active_bulk_work, run_bulk_worker_tick
     from workers.deletion_worker import process_due_deletion_jobs
 
     logging.basicConfig(level=logging.INFO)
@@ -62,14 +63,22 @@ def main():
             dispatch_once()
         except Exception:
             logger.exception("Dispatch failed; durable jobs will be retried")
-        # Periodically retry durable storage cleanup manifests (F07).
-        if tick % 6 == 0:
+
+        bulk_busy = False
+        try:
+            bulk_res = run_bulk_worker_tick(max_batches=3)
+            bulk_busy = bulk_res.get("batches_run", 0) > 0 or has_active_bulk_work()
+        except Exception:
+            logger.exception("Bulk deletion worker tick failed; operations remain durable")
+
+        # Periodically retry durable storage cleanup manifests (F07) even when no bulk op is active.
+        if not bulk_busy and tick % 6 == 0:
             try:
                 process_due_deletion_jobs(limit=10)
             except Exception:
                 logger.exception("Deletion cleanup pass failed; manifests remain pending")
         tick += 1
-        time.sleep(5)
+        time.sleep(0.5 if bulk_busy else 3.0)
 
 
 if __name__ == "__main__":

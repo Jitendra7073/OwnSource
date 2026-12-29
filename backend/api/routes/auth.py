@@ -24,6 +24,7 @@ from core.session_store import (
     generate_csrf_token,
     revocation_store,
 )
+from services.fetch_cache import fetch_cache
 
 router = APIRouter(prefix="/v1/auth", tags=["auth"])
 
@@ -105,16 +106,26 @@ def _proxy_post(path: str, json_body: dict, *, bearer: str | None = None) -> htt
 
 
 @router.get("/config")
-def auth_config():
+def auth_config(response: Response):
     """Public auth configuration telling the frontend which providers are active."""
-    settings = get_settings()
-    enabled = [p for p in settings.oauth_enabled_providers if p in _PROVIDER_MAP]
-    return {
-        "configured": bool(settings.supabase_url and settings.supabase_anon_key),
-        "supabase_url": settings.supabase_url,
-        "oauth_providers": enabled,
-        "frontend_callback_url": f"{settings.frontend_base_url}/auth/callback",
-    }
+    def _load_config():
+        settings = get_settings()
+        enabled = [p for p in settings.oauth_enabled_providers if p in _PROVIDER_MAP]
+        return {
+            "configured": bool(settings.supabase_url and settings.supabase_anon_key),
+            "supabase_url": settings.supabase_url,
+            "oauth_providers": enabled,
+            "frontend_callback_url": f"{settings.frontend_base_url}/auth/callback",
+        }
+
+    return fetch_cache.fetch(
+        namespace="global",
+        scope="global",
+        key="auth_config",
+        loader=_load_config,
+        ttl_sec=300,
+        response=response,
+    )
 
 
 @router.get("/me")
