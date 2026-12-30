@@ -632,6 +632,33 @@ def run_ingestion(job, document):
     report("chunking", 35, message="Loading tokenizer and splitting text into searchable chunks")
     chunks = chunk_documents(docs, options["chunk_size"], options["chunk_overlap"]) if docs else []
 
+    # Layer 1: Auto-extract per-document acronyms, aliases, and implicit definitions (zero word lists).
+    if settings.auto_glossary_enabled and chunks:
+        try:
+            from services.glossary_extractor import build_glossary_documents
+
+            glossary_docs = build_glossary_documents(
+                chunks,
+                document_name=document["name"],
+                document_id=str(document["id"]),
+                max_entries=settings.auto_glossary_max_entries,
+                use_llm=settings.auto_glossary_use_llm,
+            )
+            for gd in glossary_docs:
+                chunks.extend(
+                    split_document_for_embedding(
+                        gd,
+                        chunk_size=options["chunk_size"],
+                        chunk_overlap=options["chunk_overlap"],
+                    )
+                )
+        except Exception as exc:
+            logger.warning(
+                "Auto-glossary step degraded gracefully for document %s (%s)",
+                document["id"],
+                type(exc).__name__,
+            )
+
     # Backfill page -> (section, subsection) onto visual assets and split oversized descriptions
     # so image chunks receive weight-A search_tsv hits and never truncate past the embedder limit.
     if asset_docs and chunks:

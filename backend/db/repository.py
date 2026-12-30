@@ -749,6 +749,55 @@ def get_chunks_by_ranges(
         ).fetchall()
 
 
+def get_ambient_chunks(
+    owner_id: UUID,
+    document_ids,
+    *,
+    embedding_model: str | None = None,
+    public_only: bool = False,
+    max_glossary_per_doc: int = 2,
+) -> list[dict]:
+    """Fetch document glossary chunks and intro (`ordinal = 0`) with identical security predicates."""
+    if not document_ids:
+        return []
+    if embedding_model is None:
+        from rag_pipeline.Indexing import EMBEDDING_MODEL_NAME
+        embedding_model = EMBEDDING_MODEL_NAME
+    class_filter = (
+        "AND d.classification='L0_PUBLIC' AND d.public_approved=true "
+        if public_only
+        else "AND d.classification=ANY(%s) "
+    )
+    params: list = [document_ids, owner_id, embedding_model]
+    if not public_only:
+        params.append(list(_LAUNCH_CLASSIFICATIONS))
+    with pool().connection() as connection:
+        rows = connection.execute(
+            "SELECT c.document_id, c.ordinal, c.content, c.metadata, 0.0::float AS distance, "
+            "       d.classification, d.content_version, d.policy_version "
+            "FROM chunks c JOIN documents d ON d.id = c.document_id "
+            "WHERE c.document_id=ANY(%s) AND d.owner_id=%s AND d.state='ready' "
+            "AND d.deleted_at IS NULL AND d.lifecycle_state='active' AND d.retrieval_enabled=true "
+            f"AND c.embedding_model=%s {class_filter}"
+            "AND (c.ordinal = 0 OR c.metadata->>'content_type' = 'glossary') "
+            "ORDER BY CASE WHEN c.metadata->>'content_type' = 'glossary' THEN 0 ELSE 1 END, "
+            "c.document_id, c.ordinal ASC",
+            tuple(params),
+        ).fetchall()
+    glossary_counts: dict[str, int] = {}
+    bounded: list[dict] = []
+    for row in rows:
+        meta = row.get("metadata") or {}
+        if isinstance(meta, dict) and meta.get("content_type") == "glossary":
+            doc_key = str(row["document_id"])
+            count = glossary_counts.get(doc_key, 0)
+            if count >= max(0, int(max_glossary_per_doc)):
+                continue
+            glossary_counts[doc_key] = count + 1
+        bounded.append(row)
+    return bounded
+
+
 def get_all_document_chunks_if_small(
     owner_id: UUID,
     document_ids,

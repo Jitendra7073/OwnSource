@@ -102,6 +102,16 @@ class Settings:
     reranker_enabled: bool
     reranker_model: str
     reranker_candidate_pool: int
+    auto_glossary_enabled: bool
+    auto_glossary_use_llm: bool
+    auto_glossary_max_entries: int
+    ambient_context_enabled: bool
+    ambient_max_chars: int
+    prf_enabled: bool
+    prf_max_terms: int
+    prf_trigger_distance: float
+    always_rewrite_turn1: bool
+    multi_query_enabled: bool
     trust_proxy_headers: bool
     rate_limit_enabled: bool
     rate_limit_backend: str
@@ -184,6 +194,16 @@ class Settings:
             ).strip()
             or "cross-encoder/ms-marco-MiniLM-L-6-v2",
             reranker_candidate_pool=max(5, min(80, int(os.getenv("RERANKER_CANDIDATE_POOL", "24")))),
+            auto_glossary_enabled=_env_bool("AUTO_GLOSSARY_ENABLED", True),
+            auto_glossary_use_llm=_env_bool("AUTO_GLOSSARY_USE_LLM", True),
+            auto_glossary_max_entries=max(10, min(300, int(os.getenv("AUTO_GLOSSARY_MAX_ENTRIES", "80")))),
+            ambient_context_enabled=_env_bool("AMBIENT_CONTEXT_ENABLED", True),
+            ambient_max_chars=max(0, min(6000, int(os.getenv("AMBIENT_MAX_CHARS", "2000")))),
+            prf_enabled=_env_bool("PRF_ENABLED", True),
+            prf_max_terms=max(2, min(16, int(os.getenv("PRF_MAX_TERMS", "6")))),
+            prf_trigger_distance=max(0.0, min(1.5, float(os.getenv("PRF_TRIGGER_DISTANCE", "0.45")))),
+            always_rewrite_turn1=_env_bool("ALWAYS_REWRITE_TURN1", False),
+            multi_query_enabled=_env_bool("MULTI_QUERY_ENABLED", True),
             trust_proxy_headers=_env_bool("TRUST_PROXY_HEADERS", False),
             rate_limit_enabled=_env_bool("RATE_LIMIT_ENABLED", True),
             rate_limit_backend=os.getenv("RATE_LIMIT_BACKEND", "memory").strip().lower(),

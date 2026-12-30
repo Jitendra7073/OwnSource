@@ -7,6 +7,7 @@ prompt construction, and LLM answer generation (including safe streaming).
 from __future__ import annotations
 
 import logging
+import math
 import re
 from typing import Callable, Iterator
 from uuid import UUID
@@ -236,10 +237,12 @@ _HINGLISH_MARKER_RE = re.compile(
 
 
 def _needs_turn1_rewrite(question: str) -> bool:
-    """Run query normalization on turn 1 when non-ASCII, romanized non-English, or long."""
+    """Run query normalization on turn 1 when configured globally, non-ASCII, or romanized non-English."""
     q = (question or "").strip()
     if not q:
         return False
+    if get_settings().always_rewrite_turn1:
+        return True
     if any(ord(ch) > 127 for ch in q):
         return True
     if _HINGLISH_MARKER_RE.search(q):
@@ -247,7 +250,57 @@ def _needs_turn1_rewrite(question: str) -> bool:
     return False
 
 
-def load_and_prepare_context(
+def extract_prf_terms(
+    query: str,
+    rows: list[dict],
+    *,
+    max_terms: int = 6,
+    max_feedback_docs: int = 5,
+) -> list[str]:
+    """Select corpus-grounded feedback terms using RM3-inspired score-weighted TF*DF weighting.
+
+    Ranks candidate terms from the top pseudo-relevant chunks by
+    `sum_d(weight_d * P(t|d)) * (1 + log(df_t))`, excluding original query tokens and
+    reusing `bm25_search.tokenize_bm25` (zero domain word lists).
+    """
+    if not rows or max_terms <= 0:
+        return []
+    from services.bm25_search import tokenize_bm25
+
+    query_tokens = set(tokenize_bm25(query))
+    feedback_rows = rows[:max(1, int(max_feedback_docs))]
+    rm_scores: dict[str, float] = {}
+    doc_freq: dict[str, int] = {}
+
+    for row in feedback_rows:
+        text = str(row.get("content") or "")
+        tokens = tokenize_bm25(text)
+        if not tokens:
+            continue
+        dl = len(tokens)
+        # Weight each feedback doc using bounded similarity/rank proxy (RM3 feedback prior).
+        dist = max(0.0, min(1.5, float(row.get("distance") if row.get("distance") is not None else 0.75)))
+        doc_weight = max(0.1, 1.5 - dist)
+        counts: dict[str, int] = {}
+        for tok in tokens:
+            if tok in query_tokens or (tok.isdigit() and len(tok) <= 1):
+                continue
+            counts[tok] = counts.get(tok, 0) + 1
+        for tok, tf in counts.items():
+            rm_scores[tok] = rm_scores.get(tok, 0.0) + doc_weight * (tf / dl)
+            doc_freq[tok] = doc_freq.get(tok, 0) + 1
+
+    if not rm_scores:
+        return []
+    ranked = sorted(
+        rm_scores.items(),
+        key=lambda kv: (kv[1] * (1.0 + math.log(doc_freq[kv[0]])), doc_freq[kv[0]], kv[0]),
+        reverse=True,
+    )
+    return [tok for tok, _ in ranked[:max_terms]]
+
+
+def prepare_context_with_queries(
     owner_id: UUID,
     question: str,
     thread_id: UUID | None,
@@ -256,19 +309,20 @@ def load_and_prepare_context(
     recent_messages: list[dict] | None = None,
     authorized_doc_versions: dict[str, tuple[int, int]] | None = None,
     strict_provenance: bool = False,
-) -> tuple[str, str, str, str | None]:
-    """Load bounded history, strip revoked assistant turns (F04), normalize/rewrite query, and classify intent."""
+) -> tuple[str, str, str, str | None, list[str]]:
+    """Load bounded history, strip revoked assistant turns (F04), rewrite query + optional extra queries."""
     from rag_pipeline.Augmentation import (
         create_query_rewrite_prompt,
+        escape_prompt_delimiters,
         format_conversation_history,
-        parse_rewrite_response,
+        parse_rewrite_with_queries,
     )
     from rag_pipeline.Generation import generate_answer
 
     if recent_messages is None:
         if not thread_id:
             if not _needs_turn1_rewrite(question):
-                return "needs_rag", question, "No prior conversation.", None
+                return "needs_rag", question, "No prior conversation.", None, []
             recent = []
             settings = get_settings()
         else:
@@ -304,7 +358,7 @@ def load_and_prepare_context(
 
     is_turn1 = not recent
     if is_turn1 and not _needs_turn1_rewrite(question):
-        return "needs_rag", question, "No prior conversation.", None
+        return "needs_rag", question, "No prior conversation.", None, []
 
     history_text = "No prior conversation." if is_turn1 else format_conversation_history(recent[-settings.chat_history_turns:])
     if llm_model is None:
@@ -313,26 +367,51 @@ def load_and_prepare_context(
             llm_model = llm()
         except Exception:
             if is_turn1:
-                return "needs_rag", question, history_text, None
+                return "needs_rag", question, history_text, None, []
             raise
 
     try:
-        from rag_pipeline.Augmentation import escape_prompt_delimiters
         rewrite_prompt = create_query_rewrite_prompt().invoke({
             "history": escape_prompt_delimiters(history_text),
             "question": escape_prompt_delimiters(question),
         })
         raw_rewrite = generate_answer(llm_model, rewrite_prompt)
-        intent, standalone_query = parse_rewrite_response(raw_rewrite, question)
+        intent, standalone_query, extra_queries = parse_rewrite_with_queries(raw_rewrite, question)
     except Exception:
         logger.warning("Query rewrite failed for thread %s; falling back to raw question", thread_id)
-        return "needs_rag", question, history_text, None
+        return "needs_rag", question, history_text, None, []
 
     if is_turn1 and intent == "memory_only":
         # There is no prior assistant answer on turn 1 to restate.
         intent = "needs_rag"
 
+    if not settings.multi_query_enabled:
+        extra_queries = []
+
     rewritten_display = standalone_query if standalone_query.lower() != question.lower() else None
+    return intent, standalone_query, history_text, rewritten_display, extra_queries
+
+
+def load_and_prepare_context(
+    owner_id: UUID,
+    question: str,
+    thread_id: UUID | None,
+    *,
+    llm_model=None,
+    recent_messages: list[dict] | None = None,
+    authorized_doc_versions: dict[str, tuple[int, int]] | None = None,
+    strict_provenance: bool = False,
+) -> tuple[str, str, str, str | None]:
+    """Backward-compatible 4-tuple wrapper around `prepare_context_with_queries()`."""
+    intent, standalone_query, history_text, rewritten_display, _ = prepare_context_with_queries(
+        owner_id,
+        question,
+        thread_id,
+        llm_model=llm_model,
+        recent_messages=recent_messages,
+        authorized_doc_versions=authorized_doc_versions,
+        strict_provenance=strict_provenance,
+    )
     return intent, standalone_query, history_text, rewritten_display
 
 
@@ -360,6 +439,8 @@ def _log_retrieval_telemetry(
     mode: str,
     pool_count: int | None = None,
     reranked: bool = False,
+    prf_used: bool = False,
+    q_count: int = 1,
 ) -> None:
     """Log metadata-only retrieval rankings; never log raw queries, chunk text, or secrets."""
     bm25_hits = sum(
@@ -380,12 +461,14 @@ def _log_retrieval_telemetry(
     ]
     effective_pool = len(raw_rows) if pool_count is None else int(pool_count)
     logger.info(
-        "retrieval mode=%s docs=%d k=%d qlen=%d expand=%s cutoff=%s "
+        "retrieval mode=%s docs=%d k=%d qlen=%d qcount=%d prf=%s expand=%s cutoff=%s "
         "pool=%d reranked=%s raw=%d bm25_hits=%d dropped=%d returned=%d top=%s",
         mode,
         doc_count,
         k,
         query_len,
+        q_count,
+        prf_used,
         expand_context,
         apply_cutoff,
         effective_pool,
@@ -398,6 +481,51 @@ def _log_retrieval_telemetry(
     )
 
 
+def _attach_ambient_chunks(
+    owner_id: UUID,
+    rows: list[dict],
+    document_ids: list[UUID],
+    *,
+    max_context_chars: int,
+    public_only: bool,
+) -> list[dict]:
+    """Append bounded non-duplicate glossary + intro (`ordinal=0`) chunks without crowding top-k hits."""
+    settings = get_settings()
+    if not getattr(settings, "ambient_context_enabled", False) or int(getattr(settings, "ambient_max_chars", 0)) <= 0 or not document_ids:
+        return rows
+    ambient_budget = min(int(getattr(settings, "ambient_max_chars", 0)), max(0, int(max_context_chars) // 4))
+    if ambient_budget <= 0:
+        return rows
+    try:
+        ambient_rows = repository.get_ambient_chunks(
+            owner_id,
+            document_ids,
+            public_only=public_only,
+        )
+    except Exception as exc:
+        logger.warning("Ambient chunk lookup skipped (%s)", type(exc).__name__)
+        return rows
+    if not ambient_rows:
+        return rows
+
+    seen = {(str(r["document_id"]), int(r["ordinal"])) for r in rows}
+    used_total = sum(len(str(r.get("content") or "")) for r in rows)
+    used_ambient = 0
+    out = list(rows)
+    for item in ambient_rows:
+        key = (str(item["document_id"]), int(item["ordinal"]))
+        if key in seen:
+            continue
+        clen = len(str(item.get("content") or ""))
+        if used_ambient + clen > ambient_budget or used_total + clen > max_context_chars:
+            continue
+        seen.add(key)
+        out.append(item)
+        used_ambient += clen
+        used_total += clen
+    return out
+
+
 def retrieve_chunks(
     owner_id: UUID,
     search_query: str,
@@ -408,6 +536,7 @@ def retrieve_chunks(
     max_context_chars: int = 16000,
     public_only: bool = False,
     expand_context: bool = True,
+    extra_queries: list[str] | None = None,
 ) -> list[dict]:
     from services.models import embedding_lock, embeddings
 
@@ -444,21 +573,40 @@ def retrieve_chunks(
     use_reranker = bool(getattr(settings, "reranker_enabled", False))
     pool_limit = max(k, int(getattr(settings, "reranker_candidate_pool", 24))) if use_reranker else k
 
-    with embedding_lock:
-        vector = embeddings().embed_query(search_query)
-    try:
-        rows = repository.search_chunks(
-            owner_id,
-            vector,
-            document_ids,
-            pool_limit,
-            query_text=search_query,
-            public_only=public_only,
-        )
-    except ValueError as exc:
-        raise HTTPException(409, str(exc)) from exc
+    # Build deduplicated query list (extra_queries only used for answer-generation context).
+    query_list: list[str] = [search_query]
+    if expand_context and extra_queries and getattr(settings, "multi_query_enabled", True):
+        seen_q = {search_query.strip().lower()}
+        for eq in extra_queries:
+            clean_eq = str(eq or "").strip()
+            if clean_eq and clean_eq.lower() not in seen_q:
+                seen_q.add(clean_eq.lower())
+                query_list.append(clean_eq)
+                if len(query_list) >= 3:
+                    break
 
-    if not rows:
+    def _run_search_for(q_text: str) -> list[dict]:
+        with embedding_lock:
+            vec = embeddings().embed_query(q_text)
+        try:
+            return repository.search_chunks(
+                owner_id,
+                vec,
+                document_ids,
+                pool_limit,
+                query_text=q_text,
+                public_only=public_only,
+            )
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    ranked_lists: list[list[dict]] = []
+    for q_text in query_list:
+        res = _run_search_for(q_text)
+        if res:
+            ranked_lists.append(res)
+
+    if not ranked_lists:
         _log_retrieval_telemetry(
             doc_count=len(document_ids),
             k=k,
@@ -469,8 +617,39 @@ def retrieve_chunks(
             cutoff_dropped=0,
             returned_rows=[],
             mode="hybrid",
+            q_count=len(query_list),
         )
-        return rows
+        return []
+
+    if len(ranked_lists) > 1:
+        from core.rrf import DEFAULT_RRF_K, reciprocal_rank_fusion
+
+        rows = reciprocal_rank_fusion(ranked_lists, k=DEFAULT_RRF_K, limit=pool_limit)
+    else:
+        rows = ranked_lists[0]
+
+    # Layer 3b: Conditional RM3-inspired Pseudo-Relevance Feedback (Pass 2) when Pass 1 is low-confidence.
+    prf_used = False
+    if expand_context and getattr(settings, "prf_enabled", False) and rows:
+        best_dist = min(float(r.get("distance") if r.get("distance") is not None else 1.0) for r in rows)
+        if best_dist > float(getattr(settings, "prf_trigger_distance", 0.45)):
+            prf_terms = extract_prf_terms(
+                search_query,
+                rows,
+                max_terms=int(getattr(settings, "prf_max_terms", 6)),
+            )
+            if prf_terms:
+                prf_query = f"{search_query} {' '.join(prf_terms)}"
+                pass2_rows = _run_search_for(prf_query)
+                if pass2_rows:
+                    from core.rrf import DEFAULT_RRF_K, reciprocal_rank_fusion
+
+                    rows = reciprocal_rank_fusion(
+                        [rows, pass2_rows],
+                        k=DEFAULT_RRF_K,
+                        limit=pool_limit,
+                    )
+                    prf_used = True
 
     pool_count = len(rows)
     reranked = False
@@ -565,6 +744,13 @@ def retrieve_chunks(
                 cont = neighbors_by_doc.get(doc_key, {}).get(ord_i + 1)
                 if cont is not None:
                     _append_if_room(cont)
+        merged = _attach_ambient_chunks(
+            owner_id,
+            merged,
+            document_ids,
+            max_context_chars=max_context_chars,
+            public_only=public_only,
+        )
         _log_retrieval_telemetry(
             doc_count=len(document_ids),
             k=k,
@@ -577,6 +763,8 @@ def retrieve_chunks(
             mode="hybrid_expanded",
             pool_count=pool_count,
             reranked=reranked,
+            prf_used=prf_used,
+            q_count=len(query_list),
         )
         return merged
 
@@ -590,6 +778,13 @@ def retrieve_chunks(
         bounded.append(r)
         used_chars += clen
 
+    bounded = _attach_ambient_chunks(
+        owner_id,
+        bounded,
+        document_ids,
+        max_context_chars=max_context_chars,
+        public_only=public_only,
+    )
     _log_retrieval_telemetry(
         doc_count=len(document_ids),
         k=k,
@@ -602,6 +797,8 @@ def retrieve_chunks(
         mode="hybrid",
         pool_count=pool_count,
         reranked=reranked,
+        prf_used=prf_used,
+        q_count=len(query_list),
     )
     return bounded
 
@@ -741,7 +938,7 @@ def run_rag_answer(
         logger.exception("LLM initialization failed")
         raise HTTPException(503, "Model provider is not configured") from None
 
-    intent, standalone_query, history_text, rewritten_display = load_and_prepare_context(
+    intent, standalone_query, history_text, rewritten_display, extra_queries = prepare_context_with_queries(
         owner_id,
         question,
         thread_id,
@@ -770,6 +967,7 @@ def run_rag_answer(
             k,
             apply_cutoff=True,
             public_only=public_channel,
+            extra_queries=extra_queries,
         )
         if not sources:
             fallback_assets: list[dict] = []
@@ -929,7 +1127,7 @@ def iter_rag_answer_chunks(
         return
 
     yield "progress", {"stage": "retrieving"}
-    intent, standalone_query, history_text, rewritten_display = load_and_prepare_context(
+    intent, standalone_query, history_text, rewritten_display, extra_queries = prepare_context_with_queries(
         owner_id,
         question,
         thread_id,
@@ -958,6 +1156,7 @@ def iter_rag_answer_chunks(
                 k,
                 apply_cutoff=True,
                 public_only=public_channel,
+                extra_queries=extra_queries,
             )
         except HTTPException as exc:
             yield "error", {"detail": str(exc.detail)}
