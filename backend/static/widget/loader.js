@@ -222,9 +222,9 @@
       iframe.setAttribute("allowtransparency", "true");
       iframe.setAttribute(
         "sandbox",
-        "allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox"
+        "allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox"
       );
-      iframe.setAttribute("referrerpolicy", "strict-origin-when-cross-origin");
+      iframe.setAttribute("referrerpolicy", "strict-origin");
       iframe.setAttribute("data-rag-widget-id", publicId);
 
       var inst = {
@@ -234,7 +234,7 @@
         isOpen: false,
         isExpanded: false,
         showLauncher: true,
-        persistence: "local",
+        persistence: "memory",
         layout: {},
         autoOpenTimer: null,
         ready: false,

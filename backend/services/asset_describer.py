@@ -200,7 +200,7 @@ def _describe_with_gemini(
         return None
 
     from langchain_core.messages import HumanMessage
-    from langchain_google_genai import ChatGoogleGenerativeAI
+    from services.models import llm_by_name
 
     prompt_text = _VISION_PROMPT
     if context_hint:
@@ -213,12 +213,7 @@ def _describe_with_gemini(
             {"type": "image_url", "image_url": {"url": f"data:{asset.mime_type};base64,{b64}"}},
         ]
     )
-    llm = ChatGoogleGenerativeAI(
-        model=model_name,
-        vertexai=False,
-        temperature=0.0,
-        max_output_tokens=1500,
-    )
+    llm = llm_by_name(model_name, max_output_tokens=1500)
 
     last_exc: Exception | None = None
     for attempt in range(max_attempts):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import reflex as rx
+from reflex_components_radix.themes.components.checkbox import Checkbox
 
 from rag_studio.components.layout import app_shell
 from rag_studio.components.ui import (
@@ -48,7 +49,7 @@ _ENTER_SEND_SCRIPT = """
   }
   function positionCard(card, anchor) {
     var r = anchor.getBoundingClientRect();
-    var cw = 320;
+    var cw = card.getBoundingClientRect().width;
     var ch = 96;
     var left = Math.min(window.innerWidth - cw - 12, Math.max(12, r.left));
     var top = r.bottom + 8;
@@ -101,6 +102,8 @@ _ENTER_SEND_SCRIPT = """
     if (a) hideHover();
   }, true);
   document.addEventListener('click', function(e) {
+    const marker = e.target.closest('[data-message-target]');
+    if (marker) document.getElementById('rag-msg-' + marker.dataset.messageTarget)?.scrollIntoView({block: 'start'});
     var a = e.target && e.target.closest ? e.target.closest('.rag-markdown a[href^="http"]') : null;
     if (!a) return;
     a.setAttribute('target', '_blank');
@@ -293,8 +296,8 @@ def _citation_modal() -> rx.Component:
 
 def _source_picker_row(doc: DocumentItem) -> rx.Component:
     selected = AppState.selected_doc_ids.contains(doc.id)
-    return rx.hstack(
-        rx.checkbox(
+    return rx.el.label(
+        Checkbox.create(
             checked=selected,
             on_change=lambda _v: AppState.toggle_doc_selection(doc.id),
             color_scheme="orange",
@@ -322,10 +325,11 @@ def _source_picker_row(doc: DocumentItem) -> rx.Component:
         border_radius="10px",
         background=rx.cond(selected, rx.color("orange", 2), "transparent"),
         border=rx.cond(selected, f"1px solid {rx.color('orange', 6)}", f"1px solid {rx.color('gray', 4)}"),
-        align="center",
-        spacing="3",
+        display="flex",
+        align_items="center",
+        gap="12px",
         cursor="pointer",
-        on_click=AppState.toggle_doc_selection(doc.id),
+        key=doc.id,
         _hover={"background": rx.cond(selected, rx.color("orange", 3), rx.color("gray", 3))},
         transition="background 0.12s ease",
     )
@@ -635,16 +639,15 @@ def _starter_card(icon_name: str, title: str, description: str, prompt: str) -> 
 def _request_dot_item(marker: RequestMarker) -> rx.Component:
     return rx.hover_card.root(
         rx.hover_card.trigger(
-            rx.box(
+            rx.el.button(
                 rx.box(
                     class_name=rx.cond(marker.is_latest, "rag-nav-dot-latest", "rag-nav-dot"),
                 ),
                 padding_y="4px",
                 padding_x="6px",
                 cursor="pointer",
-                on_click=rx.call_script(
-                    f"document.getElementById('rag-msg-{marker.msg_id}')?.scrollIntoView({{behavior: 'smooth', block: 'start'}})"
-                ),
+                custom_attrs={"data-message-target": marker.msg_id},
+                aria_label=marker.question,
             )
         ),
         rx.hover_card.content(
@@ -1060,14 +1063,7 @@ def _assistant_message_bubble(msg: ChatMessage) -> rx.Component:
                 padding_top="8px",
             ),
         ),
-        rx.cond(
-            msg.is_typing,
-            rx.hstack(
-                rx.text("Writing…", size="1", color=rx.color("orange", 11), weight="medium"),
-                rx.button("Show full answer", size="1", variant="ghost", color_scheme="orange", on_click=AppState.skip_typewriter),
-                spacing="2",
-                align="center",
-            ),
+        rx.fragment(
             rx.hstack(
                 rx.tooltip(
                     rx.icon_button(
@@ -1238,6 +1234,7 @@ def _message_item(msg: ChatMessage) -> rx.Component:
     return rx.vstack(
         rx.cond(msg.date_divider != "", _day_divider(msg.date_divider)),
         rx.cond(msg.role == "user", _user_message_bubble(msg), _assistant_message_bubble(msg)),
+        key=msg.id,
         spacing="2",
         width="100%",
         align="stretch",
@@ -1520,7 +1517,8 @@ def chat_page() -> rx.Component:
         _citation_modal(),
         _asset_lightbox_modal(),
         _source_picker_modal(),
-        height="100vh",
+        padding_bottom="env(safe-area-inset-bottom)",
+        height="var(--studio-height, 100vh)",
         width="100%",
         spacing="0",
     )

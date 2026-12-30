@@ -2,6 +2,7 @@
 
 from fastapi import APIRouter
 
+from db import repository
 from api.dependencies import CurrentUser, acquire_slot, protected
 from api.schemas import AnswerResponse, RetrievalRequest, SourceChunk
 from services.rag_service import load_and_prepare_context, retrieve_chunks, run_rag_answer
@@ -16,8 +17,8 @@ def retrieve_endpoint(user: CurrentUser, body: RetrievalRequest):
             user.user_id,
             body.question,
             body.thread_id,
-            authorized_doc_versions=None,
-            strict_provenance=False,
+            authorized_doc_versions=repository.get_document_versions_map(user.user_id, body.document_ids) if body.thread_id else {},
+            strict_provenance=True,
         )
         return retrieve_chunks(
             user.user_id,

@@ -33,7 +33,9 @@ def _safe_unlink(path: Path | str | None) -> None:
     if not path:
         return
     try:
-        Path(path).unlink(missing_ok=True)
+        target = Path(path).resolve()
+        if target.is_relative_to(get_settings().storage_dir.resolve()):
+            Path(path).unlink(missing_ok=True)
     except OSError as exc:
         logger.warning("Could not delete temp file %s (%s); will remain for later cleanup", path, type(exc).__name__)
 
@@ -150,7 +152,7 @@ def ingest(job_id):
                 is_terminal = job["attempts"] >= 3
                 if is_terminal and document and document.get("source_type") == "file" and document.get("source_ref"):
                     if (document.get("storage_mode") or "single") == "rag_only":
-                        Path(document["source_ref"]).unlink(missing_ok=True)
+                        _safe_unlink(document["source_ref"])
                 with pool().connection() as connection:
                     state = "failed" if is_terminal else "queued"
                     connection.execute(
@@ -163,6 +165,10 @@ def ingest(job_id):
         finally:
             stop.set()
             monitor.join(timeout=15)
+            if document:
+                from services.fetch_cache import fetch_cache
+                owner = document["owner_id"]
+                fetch_cache.invalidate_many([("documents", owner), ("jobs", owner)])
 
 
 def run_ingestion(job, document):
@@ -183,7 +189,7 @@ def run_ingestion(job, document):
         logger.info("Skipping missing/trashed/quarantined document for job %s", job_id)
         if document and document.get("source_type") == "file" and document.get("source_ref"):
             if (document.get("storage_mode") or "single") == "rag_only":
-                Path(document["source_ref"]).unlink(missing_ok=True)
+                _safe_unlink(document["source_ref"])
         with pool().connection() as connection:
             connection.execute(
                 "UPDATE jobs SET state='failed', error='Document moved to trash or quarantined', updated_at=now() "
@@ -277,7 +283,9 @@ def run_ingestion(job, document):
     existing_parts = list(document.get("storage_parts") or [])
 
     if document["source_type"] == "file":
-        path = Path(document["source_ref"])
+        path = Path(document["source_ref"]).resolve()
+        if not path.is_relative_to(settings.storage_dir.resolve()):
+            raise IngestionPolicyError("Invalid staged document path")
         if path.is_file():
             # F06: Validate file magic bytes, expansion-bomb, PDF/image ceilings BEFORE parsing or uploading.
             validate_file_before_parse(path)
@@ -309,6 +317,7 @@ def run_ingestion(job, document):
                         part_path = path.parent / f"{document['id']}_p{part_num}.pdf"
                         if not part_path.is_file() and p.get("cloud_public_id"):
                             restore_original_to_local(p["cloud_public_id"], part_path)
+                        validate_file_before_parse(part_path)
                         temp_part_paths.append(part_path)
                         parts_meta.append({**p, "path": part_path})
                 else:
@@ -422,6 +431,7 @@ def run_ingestion(job, document):
                 # Resume directly from Cloudinary without asking the user to re-upload.
                 logger.info("Restoring original %s from Cloudinary for job %s", document["cloud_public_id"], job_id)
                 restore_original_to_local(document["cloud_public_id"], path)
+                validate_file_before_parse(path)
                 local_staged_to_cleanup = path
             elif settings.storage_backend == "cloudinary":
                 local_staged_to_cleanup = path
@@ -471,7 +481,7 @@ def run_ingestion(job, document):
                 (screening.quarantine_reason, job_id),
             )
         if rag_only_cleanup_after_publish is not None:
-            rag_only_cleanup_after_publish.unlink(missing_ok=True)
+            _safe_unlink(rag_only_cleanup_after_publish)
         return
 
     # Describe & store extracted visual assets independently so asset errors never break text indexing.
@@ -793,4 +803,4 @@ def run_ingestion(job, document):
         )
         connection.execute("UPDATE jobs SET state='succeeded',stage='complete',progress=100,progress_detail='{}'::jsonb,stage_started_at=now(),updated_at=now() WHERE id=%s", (job_id,))
     if rag_only_cleanup_after_publish is not None:
-        rag_only_cleanup_after_publish.unlink(missing_ok=True)
+        _safe_unlink(rag_only_cleanup_after_publish)

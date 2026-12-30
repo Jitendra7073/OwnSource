@@ -5,7 +5,7 @@ import logging
 from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlencode
-from urllib.request import urlopen
+import httpx
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Response, UploadFile
@@ -26,7 +26,7 @@ from api.schemas import (
 from core.audit import emit_audit_event
 from core.auth import verify_supabase_token
 from core.config import get_settings
-from core.ingestion_guard import IngestionPolicyError, validate_file_before_parse
+from core.ingestion_guard import IngestionPolicyError, validate_file_signature
 from core.policy import Classification, Principal, ResourceAttributes, authorize
 from core.security import sign_preview_token, verify_preview_token
 from db import bulk_repository, repository
@@ -42,8 +42,9 @@ def _fetch_youtube_title(video_id: str) -> str:
     fallback = f"YouTube {video_id}"
     try:
         query = urlencode({"url": f"https://www.youtube.com/watch?v={video_id}", "format": "json"})
-        with urlopen(f"https://www.youtube.com/oembed?{query}", timeout=4) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        with httpx.stream("GET", f"https://www.youtube.com/oembed?{query}", timeout=4, follow_redirects=False) as resp:
+            resp.raise_for_status()
+            data = json.loads(next(resp.iter_bytes(65537)))
         title = str(data.get("title") or "").strip()
         return title[:200] if title else fallback
     except Exception:
@@ -58,7 +59,7 @@ def upload_document(
     process_images: Annotated[bool | None, Form()] = None,
     chunk_size: Annotated[int, Form(ge=200, le=2000)] = 1000,
     chunk_overlap: Annotated[int, Form(ge=0, le=500)] = 200,
-    oversize_mode: Annotated[str, Form()] = "reject",
+    oversize_mode: Annotated[Literal["reject", "split", "rag_only"], Form()] = "reject",
 ):
     from rag_pipeline.DataLoading import IMAGE_FORMATS, SUPPORTED_FORMATS
 
@@ -110,7 +111,7 @@ def upload_document(
         reason_hint = " (cloud storage limit)" if (clean_mode == "reject" and settings.storage_backend == "cloudinary") else " (maximum allowed file size)"
         path = stage_upload(file.file, name, document_id, max_bytes=effective_limit, reason_hint=reason_hint)
         # Validate signature, archive structure, PDF/image/text integrity BEFORE persisting or queueing ingestion.
-        validate_file_before_parse(path)
+        validate_file_signature(path)
         if path.stat().st_size <= base_limit:
             storage_mode = "single"
         accepted = repository.register_document(
@@ -514,7 +515,6 @@ def get_document_transcript(user: CurrentUser, document_id: UUID, response: Resp
 
 @router.get("/{document_id}/assets", dependencies=protected)
 def get_document_assets(user: CurrentUser, document_id: UUID, response: Response):
-    from services.asset_enrichment import schedule_asset_enrichment, should_schedule_enrichment
     from services.asset_service import sign_asset_row
 
     def _load_assets():
@@ -523,9 +523,6 @@ def get_document_assets(user: CurrentUser, document_id: UUID, response: Response
             raise HTTPException(404, "Document not found")
         rows = repository.list_document_assets(user.user_id, document_id)
         enrich_state = str(document.get("asset_enrichment_state") or "none")
-        # Fallback trigger only for standalone API deployments without the dedicated `enricher` worker.
-        if enrich_state not in {"running", "ready"} and should_schedule_enrichment(rows):
-            schedule_asset_enrichment(user.user_id, document_id)
         return {
             "document_id": document_id,
             "asset_count": len(rows),
@@ -561,14 +558,14 @@ def stream_document_asset(
     if credentials and credentials.scheme.lower() == "bearer":
         owner_id = verify_supabase_token(credentials.credentials).user_id
     elif uid is not None and exp is not None and sig:
-        if not verify_preview_token(document_id, uid, exp, sig, get_settings().widget_hmac_secret):
+        if not verify_preview_token(document_id, uid, exp, sig, get_settings().widget_hmac_secret, asset_id=asset_id):
             raise HTTPException(403, "Invalid or expired asset signature")
         owner_id = uid
     else:
         raise HTTPException(401, "Missing Bearer access token or valid asset signature")
 
     asset = repository.get_document_asset(owner_id, document_id, asset_id)
-    if not asset or asset.get("storage_status") != "stored":
+    if not asset or not asset.get("is_retrievable") or asset.get("storage_status") != "stored":
         raise HTTPException(404, "Visual asset not found")
 
     if asset.get("storage_backend") == "cloudinary" and asset.get("storage_key"):
@@ -585,6 +582,8 @@ def stream_document_asset(
     path = resolve_local_asset_path(str(asset.get("storage_key") or ""))
     if path is None:
         raise HTTPException(404, "Visual asset file not found")
+    if asset.get("mime_type") not in {"image/png", "image/jpeg", "image/webp"}:
+        raise HTTPException(415, "Unsupported asset type")
     safe_ext = path.suffix.lower() or ".png"
     safe_name = f"asset-{asset.get('asset_index', 0)}{safe_ext}"
     disposition = "attachment" if download else "inline"
@@ -593,7 +592,7 @@ def stream_document_asset(
         media_type=str(asset.get("mime_type") or "image/png"),
         filename=safe_name,
         content_disposition_type=disposition,
-        headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=120"},
+        headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store", "Content-Security-Policy": "sandbox"},
     )
 
 
@@ -635,7 +634,10 @@ def stream_local_document_file(
         path,
         filename=document["name"],
         content_disposition_type=disposition,
-        headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=120"},
+        headers={
+            "X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store",
+            "Content-Security-Policy": "script-src 'none'; base-uri 'none'; form-action 'none'" if path.suffix.lower() == ".pdf" else "sandbox",
+        },
     )
 
 
@@ -649,7 +651,7 @@ def toggle_retrieval(user: CurrentUser, document_id: UUID, body: RetrievalToggle
 
 
 class ClassificationUpdateRequest(BaseModel):
-    classification: str
+    classification: Literal["L0_PUBLIC", "L1_INTERNAL", "L2_CONFIDENTIAL", "L3_RESTRICTED", "L4_REGULATED"]
     public_approved: bool = False
 
 

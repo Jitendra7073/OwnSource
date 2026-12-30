@@ -38,6 +38,14 @@ def _fetch_widget_relations(connection, widget_id: UUID) -> tuple[list[UUID], li
     return [row["document_id"] for row in doc_rows], origins
 
 
+def _insert_widget_documents(connection, widget_id, document_ids):
+    connection.execute(
+        "INSERT INTO widget_documents (widget_id, document_id) "
+        "SELECT %s, id FROM unnest(%s::uuid[]) AS docs(id) ON CONFLICT DO NOTHING",
+        (widget_id, document_ids),
+    )
+
+
 def _validate_owner_documents(
     connection,
     owner_id: UUID,
@@ -129,11 +137,7 @@ def create_widget(
                 rate_limit_rpm,
             ),
         ).fetchone()
-        for doc_id in valid_docs:
-            connection.execute(
-                "INSERT INTO widget_documents (widget_id, document_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
-                (widget_id, doc_id),
-            )
+        _insert_widget_documents(connection, widget_id, valid_docs)
         return {**row, "document_ids": valid_docs, "origins": []}
 
 
@@ -167,7 +171,7 @@ def update_widget(
             "SELECT * FROM widgets WHERE id = %s AND owner_id = %s FOR UPDATE",
             (widget_id, owner_id),
         ).fetchone()
-        if not existing:
+        if not existing or existing["status"] == "archived":
             return None
 
         updates: list[str] = []
@@ -194,7 +198,7 @@ def update_widget(
             updates.append("rate_limit_rpm=%s")
             params.append(rate_limit_rpm)
 
-        if updates:
+        if updates or document_ids is not None:
             updates.append("updated_at=now()")
             params.extend([widget_id, owner_id])
             row = connection.execute(
@@ -207,12 +211,7 @@ def update_widget(
         if document_ids is not None:
             valid_docs = _validate_owner_documents(connection, owner_id, document_ids)
             connection.execute("DELETE FROM widget_documents WHERE widget_id = %s", (widget_id,))
-            for doc_id in valid_docs:
-                connection.execute(
-                    "INSERT INTO widget_documents (widget_id, document_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
-                    (widget_id, doc_id),
-                )
-            connection.execute("UPDATE widgets SET updated_at=now() WHERE id=%s", (widget_id,))
+            _insert_widget_documents(connection, widget_id, valid_docs)
 
         doc_ids, origins = _fetch_widget_relations(connection, widget_id)
         return {**row, "document_ids": doc_ids, "origins": origins}
@@ -234,7 +233,7 @@ def publish_widget(owner_id: UUID, widget_id: UUID) -> dict | None:
             "SELECT d.id, d.content_version, d.policy_version, d.classification, "
             "d.public_approved, d.lifecycle_state, d.state, d.deleted_at, d.retrieval_enabled "
             "FROM widget_documents wd JOIN documents d ON d.id = wd.document_id "
-            "WHERE wd.widget_id = %s AND d.owner_id = %s",
+            "WHERE wd.widget_id = %s AND d.owner_id = %s ORDER BY d.id FOR SHARE OF d",
             (widget_id, owner_id),
         ).fetchall()
         approved_manifest: list[dict] = []
@@ -326,38 +325,27 @@ def rollback_widget_version(
         if not existing or existing.get("status") == "archived":
             return None
         target = connection.execute(
-            "SELECT config FROM widget_config_versions WHERE widget_id = %s AND version = %s",
-            (widget_id, version),
+            "SELECT config, system_instructions, approved_documents FROM widget_releases "
+            "WHERE widget_id = %s AND version = %s AND tenant_id = %s",
+            (widget_id, version, existing["tenant_id"]),
         ).fetchone()
         if not target:
             raise LookupError(f"Version {version} not found")
-        # Re-validate every linked document is still approved L0_PUBLIC before rolling back live release.
+        approved_manifest = target["approved_documents"]
+        pinned = {UUID(item["document_id"]): item for item in approved_manifest}
         linked = connection.execute(
-            "SELECT d.id, d.content_version, d.policy_version, d.classification, "
-            "d.public_approved, d.lifecycle_state, d.state, d.deleted_at, d.retrieval_enabled "
-            "FROM widget_documents wd JOIN documents d ON d.id = wd.document_id "
-            "WHERE wd.widget_id = %s AND d.owner_id = %s",
-            (widget_id, owner_id),
+            "SELECT id, content_version, policy_version FROM documents "
+            "WHERE id=ANY(%s::uuid[]) AND owner_id=%s AND tenant_id=%s "
+            "AND deleted_at IS NULL AND lifecycle_state='active' AND state='ready' "
+            "AND retrieval_enabled AND classification='L0_PUBLIC' AND public_approved "
+            "ORDER BY id FOR SHARE",
+            (list(pinned), owner_id, existing["tenant_id"]),
         ).fetchall()
-        approved_manifest: list[dict] = []
-        for doc in linked:
-            if (
-                doc.get("deleted_at") is not None
-                or doc.get("lifecycle_state") != "active"
-                or doc.get("state") != "ready"
-                or not doc.get("retrieval_enabled")
-                or doc.get("classification") != "L0_PUBLIC"
-                or not doc.get("public_approved")
-            ):
-                raise ValueError(
-                    "Cannot rollback widget: every linked document must be active, ready, "
-                    "classified L0_PUBLIC, and explicitly approved for public exposure"
-                )
-            approved_manifest.append({
-                "document_id": str(doc["id"]),
-                "content_version": int(doc.get("content_version") or 1),
-                "policy_version": int(doc.get("policy_version") or 1),
-            })
+        if len(linked) != len(approved_manifest) or any(
+            doc[key] != pinned[doc["id"]][key]
+            for doc in linked for key in ("content_version", "policy_version")
+        ):
+            raise ValueError("Release documents changed or are no longer approved")
 
         cfg = target["config"]
         next_version = int(existing["published_version"] or 0) + 1
@@ -376,18 +364,20 @@ def rollback_widget_version(
                 next_version,
                 next_epoch,
                 Jsonb(cfg),
-                existing.get("system_instructions") or "",
+                target.get("system_instructions") or "",
                 Jsonb(approved_manifest),
                 owner_id,
             ),
         )
         if also_update_draft:
+            connection.execute("DELETE FROM widget_documents WHERE widget_id=%s", (widget_id,))
+            _insert_widget_documents(connection, widget_id, list(pinned))
             row = connection.execute(
-                "UPDATE widgets SET draft_config = %s, published_config = %s, "
+                "UPDATE widgets SET system_instructions = %s, draft_config = %s, published_config = %s, "
                 "published_version = %s, published_at = now(), active_release_id = %s, "
                 "security_epoch = %s, status = 'published', updated_at = now() "
                 "WHERE id = %s AND owner_id = %s RETURNING *",
-                (Jsonb(cfg), Jsonb(cfg), next_version, release_id, next_epoch, widget_id, owner_id),
+                (target["system_instructions"], Jsonb(cfg), Jsonb(cfg), next_version, release_id, next_epoch, widget_id, owner_id),
             ).fetchone()
         else:
             row = connection.execute(
@@ -428,7 +418,7 @@ def revoke_widget(owner_id: UUID, widget_id: UUID) -> dict | None:
     """Disable widget immediately and revoke every active visitor session."""
     with pool().connection() as connection:
         row = connection.execute(
-            "UPDATE widgets SET is_enabled = false, revoked_at = now(), updated_at = now() "
+            "UPDATE widgets SET is_enabled = false, revoked_at = now(), security_epoch = security_epoch + 1, updated_at = now() "
             "WHERE id = %s AND owner_id = %s RETURNING *",
             (widget_id, owner_id),
         ).fetchone()
@@ -462,7 +452,7 @@ def delete_widget(owner_id: UUID, widget_id: UUID, *, permanent: bool = False) -
             connection.execute("DELETE FROM widgets WHERE id = %s AND owner_id = %s", (widget_id, owner_id))
         else:
             connection.execute(
-                "UPDATE widgets SET status = 'archived', is_enabled = false, revoked_at = now(), updated_at = now() "
+                "UPDATE widgets SET status = 'archived', is_enabled = false, revoked_at = now(), security_epoch = security_epoch + 1, updated_at = now() "
                 "WHERE id = %s AND owner_id = %s",
                 (widget_id, owner_id),
             )
@@ -719,7 +709,7 @@ def resolve_valid_session(raw_token: str) -> tuple[dict | None, str]:
             "w.published_config, w.published_version, w.allow_localhost_dev, w.rate_limit_rpm, "
             "w.retrieval_k, w.active_release_id, "
             "COALESCE(r.system_instructions, '') AS system_instructions, "
-            "COALESCE(r.security_epoch, w.security_epoch) AS security_epoch "
+            "w.security_epoch "
             "FROM widget_sessions s "
             "JOIN widgets w ON w.id = s.widget_id "
             "LEFT JOIN widget_releases r ON r.id = w.active_release_id "

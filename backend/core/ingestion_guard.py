@@ -179,7 +179,7 @@ def check_zip_expansion_bomb(
             for info in infos:
                 norm_name = info.filename.replace("\\", "/")
                 # Reject zip-slip traversal paths inside archives.
-                if info.filename.startswith(("/", "\\")) or ".." in Path(norm_name).parts:
+                if info.filename.startswith(("/", "\\")) or ":" in norm_name or ".." in Path(norm_name).parts:
                     raise IngestionPolicyError(
                         "Archive contains an unsafe path traversal entry.",
                         code="UNSAFE_ARCHIVE_PATH",
@@ -192,6 +192,8 @@ def check_zip_expansion_bomb(
                         code="MACRO_CONTENT_REJECTED",
                         http_status=422,
                     )
+                if lower_name in names_lower or info.flag_bits & 1 or (info.external_attr >> 16) & 0o170000 == 0o120000:
+                    raise IngestionPolicyError("Unsafe archive member", code="UNSAFE_ARCHIVE_PATH", http_status=422)
                 names_lower.add(lower_name)
                 total_uncompressed += max(0, info.file_size)
                 if total_uncompressed > max_expanded_bytes:
@@ -206,7 +208,16 @@ def check_zip_expansion_bomb(
                     code="ARCHIVE_LIMIT_EXCEEDED",
                     http_status=422,
                 )
+            total = 0
+            for info in infos:
+                with zf.open(info) as member:
+                    while chunk := member.read(65536):
+                        total += len(chunk)
+                        if total > max_expanded_bytes or total > max_ratio * compressed_size:
+                            raise IngestionPolicyError("Archive expansion limit exceeded", code="ARCHIVE_LIMIT_EXCEEDED", http_status=422)
             required = _OOXML_REQUIRED_ENTRIES.get(suffix)
+            if suffix == ".epub":
+                required = ("mimetype", "META-INF/container.xml")
             if required:
                 missing = [req for req in required if req.lower() not in names_lower]
                 if missing:

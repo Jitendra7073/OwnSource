@@ -12,10 +12,12 @@ import random
 import re
 import tempfile
 import time
+from weakref import WeakValueDictionary
 from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
 import reflex as rx
+from reflex.config import get_config
 
 from rag_studio.meta import chat_meta, document_meta, job_meta, sync_browser_meta, sync_browser_url
 from rag_studio.api_client import (
@@ -33,12 +35,18 @@ _MAX_FRONTEND_UPLOAD_BYTES = 10 * 1024 * 1024  # Matches Cloudinary Free-tier ca
 _MAX_FRONTEND_RAW_SPLIT_BYTES = 50 * 1024 * 1024  # Hard cap for user-confirmed split / RAG-only uploads (50 MiB)
 _SUPPORTED_AUTH_METHODS = frozenset({"email", "google", "github"})
 _LAST_AUTH_COOKIE_MAX_AGE_SEC = 30 * 24 * 60 * 60  # 30 days
-_PENDING_OVERSIZE_DIR = Path(tempfile.gettempdir()) / "rag_studio_pending_uploads"
+_STAGING = tempfile.TemporaryDirectory(prefix="rag-studio-")
 _PENDING_OVERSIZE_UPLOADS: dict[str, dict] = {}
 _STAGED_UPLOAD_PATHS: dict[str, dict] = {}
 _PENDING_TTL_SEC = 600
 _UPLOAD_VISIBLE_TILE_LIMIT = 5
-_REFRESH_LOCKS: dict[str, asyncio.Lock] = {}
+_REFRESH_LOCKS: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+
+def _expire_upload(registry: dict, token: str) -> None:
+    entry = registry.pop(token, None)
+    if entry:
+        Path(entry["path"]).unlink(missing_ok=True)
 
 
 def _cleanup_stale_pending_uploads() -> None:
@@ -48,6 +56,13 @@ def _cleanup_stale_pending_uploads() -> None:
         entry = _PENDING_OVERSIZE_UPLOADS.pop(key, None)
         if entry and entry.get("path"):
             Path(entry["path"]).unlink(missing_ok=True)
+
+
+def _preview_link(value: object) -> str:
+    url = str(value or "").strip()
+    if url.startswith(("https://", "http://")) or (url.startswith("/") and not url.startswith(("//", "/\\"))):
+        return url
+    return ""
 
 
 def _format_file_size(num_bytes: int) -> str:
@@ -875,10 +890,8 @@ class AppState(rx.State):
     # ------------------------------------------------------------------
     # Supabase Auth & Rotating Session state
     # ------------------------------------------------------------------
-    # Server-controlled backend URL (never persisted in browser LocalStorage to prevent SSRF/token exfiltration).
-    backend_url: str = DEFAULT_BACKEND_URL
-    access_token: str = rx.LocalStorage("", name="rag_access_token")
-    refresh_token: str = rx.LocalStorage("", name="rag_refresh_token")
+    _access_token: str = ""
+    _refresh_token: str = ""
 
     user_id: str = ""
     user_email: str = ""
@@ -888,8 +901,10 @@ class AppState(rx.State):
 
     supabase_configured: bool = True
     enabled_oauth_providers: list[str] = ["google", "github"]
-    pending_oauth_provider: str = rx.LocalStorage("", name="rag_oauth_provider")
-    pending_code_verifier: str = rx.LocalStorage("", name="rag_oauth_verifier")
+    _pending_oauth_provider: str = ""
+    _pending_oauth_state: str = ""
+    _oauth_expires_at: float = 0
+    _pending_code_verifier: str = ""
     # Browser-scoped UX preference only (never used for auth/authz); preserved across logout.
     last_auth_method: str = rx.Cookie(
         "",
@@ -900,12 +915,6 @@ class AppState(rx.State):
         secure=True if _LAST_AUTH_COOKIE_SECURE else None,
     )
 
-    login_email: str = ""
-    login_password: str = ""
-    signup_name: str = ""
-    signup_email: str = ""
-    signup_password: str = ""
-    signup_confirm_password: str = ""
     show_auth_password: bool = False
     auth_loading: bool = False
     oauth_loading_provider: str = ""
@@ -919,7 +928,6 @@ class AppState(rx.State):
     pref_answer_depth: str = rx.LocalStorage("5", name="rag_pref_answer_depth")
     pref_query_mode: str = rx.LocalStorage("answers", name="rag_pref_query_mode")
     pref_auto_select_docs: str = rx.LocalStorage("true", name="rag_pref_auto_select_docs")
-    pref_typewriter: str = rx.LocalStorage("true", name="rag_pref_typewriter")
 
     settings_tab: str = "connection"
     default_process_images: bool = True
@@ -930,7 +938,6 @@ class AppState(rx.State):
     auto_select_ready_docs: bool = True
     show_distances: bool = True
     poll_interval_sec: int = 2
-    typewriter_enabled: bool = True
 
     live_status: str = "unknown"
     ready_status: str = "unknown"
@@ -1126,7 +1133,6 @@ class AppState(rx.State):
     thinking_steps: list[str] = []
     thinking_open: bool = False
     is_typing: bool = False
-    skip_typing_flag: bool = False
     chat_error: str = ""
 
     editing_message_id: str = ""
@@ -1139,7 +1145,7 @@ class AppState(rx.State):
     # Client factory, session storage, and silent refresh
     # ------------------------------------------------------------------
     def _client(self) -> RagBackendClient:
-        return RagBackendClient(DEFAULT_BACKEND_URL, self.access_token)
+        return RagBackendClient(DEFAULT_BACKEND_URL, self._access_token)
 
     def _record_rate_limit(self, result: ApiResult) -> None:
         rl = result.rate_limit
@@ -1159,8 +1165,8 @@ class AppState(rx.State):
             self.last_auth_method = normalized
 
     def _apply_session(self, payload: dict) -> None:
-        self.access_token = str(payload.get("access_token") or "")
-        self.refresh_token = str(payload.get("refresh_token") or "")
+        self._access_token = str(payload.get("access_token") or "")
+        self._refresh_token = str(payload.get("refresh_token") or "")
         user = payload.get("user") or {}
         if isinstance(user, dict):
             self.user_id = str(user.get("id") or "")
@@ -1170,16 +1176,21 @@ class AppState(rx.State):
             self.user_provider = str(user.get("provider") or "email")
 
     def _clear_session_and_workspace(self) -> None:
-        self.access_token = ""
-        self.refresh_token = ""
+        self._clear_all_staged_uploads()
+        if self.oversize_token:
+            self.cancel_oversize_upload()
+        self._access_token = ""
+        self._refresh_token = ""
         self.user_id = ""
         self.user_email = ""
         self.user_name = ""
         self.user_avatar = ""
         self.user_provider = ""
         self.auth_checking = False
-        self.pending_oauth_provider = ""
-        self.pending_code_verifier = ""
+        self._pending_oauth_provider = ""
+        self._pending_oauth_state = ""
+        self._oauth_expires_at = 0
+        self._pending_code_verifier = ""
         self.documents = []
         self.chat_source_options = []
         self.docs_summary_total = 0
@@ -1262,18 +1273,18 @@ class AppState(rx.State):
         self.rl_retry_after = ""
 
     async def _try_refresh_tokens(self) -> bool:
-        stale_access = self.access_token
-        refresh_tok = self.refresh_token
+        stale_access = self._access_token
+        refresh_tok = self._refresh_token
         if not refresh_tok:
             return False
         lock = _get_refresh_lock(self.router.session.session_id or refresh_tok)
         async with lock:
             # Another concurrent call may already have rotated the token while waiting.
-            if self.access_token and self.access_token != stale_access:
+            if self._access_token and self._access_token != stale_access:
                 return True
-            if not self.refresh_token:
+            if not self._refresh_token:
                 return False
-            res = await RagBackendClient(DEFAULT_BACKEND_URL).auth_refresh(self.refresh_token)
+            res = await RagBackendClient(DEFAULT_BACKEND_URL).auth_refresh(self._refresh_token)
             self._record_rate_limit(res)
             if res.ok and isinstance(res.data, dict) and res.data.get("access_token"):
                 self._apply_session(res.data)
@@ -1282,11 +1293,11 @@ class AppState(rx.State):
 
     async def _ensure_authenticated(self) -> bool:
         """Verify current session (silently refreshing if expired); return False to redirect."""
-        needs_check = (not self.access_token) or (not self.user_id)
+        needs_check = (not self._access_token) or (not self.user_id)
         if needs_check:
             self.auth_checking = True
         try:
-            if not self.access_token:
+            if not self._access_token:
                 refreshed = await self._try_refresh_tokens()
                 if not refreshed:
                     self._clear_session_and_workspace()
@@ -1324,7 +1335,7 @@ class AppState(rx.State):
     # ------------------------------------------------------------------
     @rx.var
     def is_authenticated(self) -> bool:
-        return bool(self.access_token and self.user_id)
+        return bool(self._access_token and self.user_id)
 
     @rx.var
     def valid_last_auth_method(self) -> str:
@@ -1599,7 +1610,14 @@ class AppState(rx.State):
 
     @rx.var
     def preview_is_pdf(self) -> bool:
-        return self.active_document.name.lower().endswith(".pdf")
+        if not self.active_document.name.lower().endswith(".pdf"):
+            return False
+        # Chrome's native PDF viewer needs an unsandboxed frame. Only embed our PDF routes.
+        if self.preview_kind == "local":
+            return self.preview_url.startswith(f"{DEFAULT_BACKEND_URL.rstrip('/')}/v1/documents/{self.active_document.id}/file?")
+        return self.preview_kind in {"cloudinary", "cloudinary_parts"} and bool(
+            re.fullmatch(r"https://api\.cloudinary\.com/v1_1/[\w-]+/raw/download\?[^\s]+", self.preview_url)
+        )
 
     @rx.var
     def preview_is_image(self) -> bool:
@@ -1672,28 +1690,6 @@ class AppState(rx.State):
     def set_settings_tab(self, tab: str) -> None:
         self.settings_tab = tab
 
-    def set_backend_url(self, value: str) -> None:
-        # Locked to server-side DEFAULT_BACKEND_URL to prevent SSRF/token exfiltration.
-        self.backend_url = DEFAULT_BACKEND_URL
-
-    def set_login_email(self, value: str) -> None:
-        self.login_email = value
-
-    def set_login_password(self, value: str) -> None:
-        self.login_password = value
-
-    def set_signup_name(self, value: str) -> None:
-        self.signup_name = value
-
-    def set_signup_email(self, value: str) -> None:
-        self.signup_email = value
-
-    def set_signup_password(self, value: str) -> None:
-        self.signup_password = value
-
-    def set_signup_confirm_password(self, value: str) -> None:
-        self.signup_confirm_password = value
-
     def toggle_show_auth_password(self) -> None:
         self.show_auth_password = not self.show_auth_password
 
@@ -1707,7 +1703,6 @@ class AppState(rx.State):
         mode = (self.pref_query_mode or "answers").strip().lower()
         self.default_query_mode = mode if mode in {"answers", "retrieve"} else "answers"
         self.auto_select_ready_docs = (self.pref_auto_select_docs or "true").lower() != "false"
-        self.typewriter_enabled = (self.pref_typewriter or "true").lower() != "false"
 
     def set_default_process_images(self, value: bool) -> None:
         self.default_process_images = bool(value)
@@ -1744,10 +1739,6 @@ class AppState(rx.State):
 
     def set_show_distances(self, value: bool) -> None:
         self.show_distances = value
-
-    def set_typewriter_enabled(self, value: bool) -> None:
-        self.typewriter_enabled = bool(value)
-        self.pref_typewriter = "true" if value else "false"
 
     def set_poll_interval(self, value: str) -> None:
         try:
@@ -1794,16 +1785,10 @@ class AppState(rx.State):
             only_deleted = self.docs_view_mode == "trash"
             search = self.docs_search
             state = "all" if only_deleted else self.docs_state_filter
-            token = self.access_token
-        res = await RagBackendClient(DEFAULT_BACKEND_URL, token).list_documents(
-            limit=limit,
-            offset=0,
-            only_deleted=only_deleted,
-            search=search,
-            state=state,
-            include_meta=True,
-        )
-        async with self:
+            res = await self._call_authed(lambda c: c.list_documents(
+                limit=limit, offset=0, only_deleted=only_deleted,
+                search=search, state=state, include_meta=True,
+            ))
             if self.docs_search_generation != generation:
                 return
             if res.ok and isinstance(res.data, dict):
@@ -1811,7 +1796,7 @@ class AppState(rx.State):
                 self.documents = [_doc_from_dict(r) for r in rows if isinstance(r, dict)]
                 self.docs_total_matching = int(res.data.get("total") or 0)
                 self.docs_has_more = bool(res.data.get("has_more", False))
-            elif not res.ok and res.status_code != 401:
+            elif not res.ok:
                 self.docs_error = res.error
 
     @rx.event
@@ -1922,9 +1907,6 @@ class AppState(rx.State):
             self.query_mode = "answers"
             yield rx.redirect("/chat")
 
-    def skip_typewriter(self) -> None:
-        self.skip_typing_flag = True
-
     def toggle_doc_selection(self, doc_id: str) -> None:
         if doc_id in self.selected_doc_ids:
             self.selected_doc_ids = [x for x in self.selected_doc_ids if x != doc_id]
@@ -2009,8 +1991,6 @@ class AppState(rx.State):
         self.auto_select_ready_docs = True
         self.pref_auto_select_docs = "true"
         self.show_distances = True
-        self.typewriter_enabled = True
-        self.pref_typewriter = "true"
         self.poll_interval_sec = 2
         return rx.toast.success("Preferences reset to default")
 
@@ -2032,16 +2012,17 @@ class AppState(rx.State):
             yield rx.redirect("/chat")
 
     @rx.event
-    async def submit_login(self):
+    async def submit_login(self, form: dict):
+        password = form.get("password", "")
         self.auth_error = ""
         self.auth_notice = ""
-        if not self.login_email.strip() or not self.login_password:
+        if not form.get("email", "").strip() or not password:
             self.auth_error = "Enter both email and password."
             return
         self.auth_loading = True
         yield
         res = await RagBackendClient(DEFAULT_BACKEND_URL).auth_login(
-            email=self.login_email.strip(), password=self.login_password
+            email=form.get("email", "").strip(), password=password
         )
         self._record_rate_limit(res)
         self.auth_loading = False
@@ -2050,37 +2031,35 @@ class AppState(rx.State):
             return
         self._apply_session(res.data)
         self._record_last_auth_method("email")
-        self.login_password = ""
         yield rx.toast.success(f"Welcome back, {self.user_name}!", duration=2000)
         yield rx.redirect("/chat")
 
     @rx.event
-    async def submit_signup(self):
+    async def submit_signup(self, form: dict):
+        password = form.get("password", "")
         self.auth_error = ""
         self.auth_notice = ""
-        if not self.signup_email.strip() or not self.signup_password:
+        if not form.get("email", "").strip() or not password:
             self.auth_error = "Fill in your email and password."
             return
-        if len(self.signup_password) < 8:
+        if len(password) < 8:
             self.auth_error = "Password must be at least 8 characters."
             return
-        if self.signup_password != self.signup_confirm_password:
+        if password != form.get("confirm_password", ""):
             self.auth_error = "Passwords do not match."
             return
         self.auth_loading = True
         yield
         res = await RagBackendClient(DEFAULT_BACKEND_URL).auth_signup(
-            email=self.signup_email.strip(),
-            password=self.signup_password,
-            display_name=self.signup_name.strip(),
+            email=form.get("email", "").strip(),
+            password=password,
+            display_name=form.get("name", "").strip(),
         )
         self._record_rate_limit(res)
         self.auth_loading = False
         if not res.ok or not isinstance(res.data, dict):
             self.auth_error = res.error or "Could not create account."
             return
-        self.signup_password = ""
-        self.signup_confirm_password = ""
         if res.data.get("email_confirmation_required"):
             self.auth_notice = str(res.data.get("message") or "Check your email to confirm your account, then sign in.")
             return
@@ -2101,32 +2080,40 @@ class AppState(rx.State):
             self.auth_error = res.error or f"Could not start {provider} sign-in."
             return
         authorize_url = str(res.data.get("authorize_url") or "")
-        if not authorize_url.startswith(("https://", "http://")):
+        if not authorize_url.startswith("https://") or not res.data.get("code_verifier") or not res.data.get("state"):
             self.auth_error = "Backend returned an invalid OAuth authorization URL."
             return
-        self.pending_oauth_provider = provider
-        self.pending_code_verifier = str(res.data.get("code_verifier") or "")
+        self._pending_oauth_provider = provider
+        self._pending_oauth_state = str(res.data["state"])
+        self._oauth_expires_at = time.time() + 600
+        self._pending_code_verifier = str(res.data.get("code_verifier") or "")
         yield rx.redirect(authorize_url)
 
     @rx.event
     async def on_oauth_callback_load(self):
         self.auth_error = ""
         params = self.router.url.query_parameters or {}
+        if (not self._pending_oauth_state or params.get("state") != self._pending_oauth_state
+                or time.time() >= self._oauth_expires_at):
+            self.auth_error = "Sign-in expired or did not start in this tab. Please sign in again."
+            return
+        provider = self._pending_oauth_provider
+        verifier = self._pending_code_verifier
+        self._pending_oauth_provider = ""
+        self._pending_code_verifier = ""
+        self._pending_oauth_state = ""
+        self._oauth_expires_at = 0
         if params.get("error_description") or params.get("error"):
-            self.auth_error = str(params.get("error_description") or params.get("error"))
+            self.auth_error = "Sign-in was cancelled or declined. Please try again."
             return
         code = str(params.get("code") or "")
-        provider = self.pending_oauth_provider or "google"
-        verifier = self.pending_code_verifier
-        if not code or not verifier:
+        if not code or not verifier or provider not in {"google", "github"}:
             self.auth_error = "Missing OAuth authorization code or PKCE verifier. Please try signing in again."
             return
         res = await RagBackendClient(DEFAULT_BACKEND_URL).oauth_exchange(
             provider, auth_code=code, code_verifier=verifier
         )
         self._record_rate_limit(res)
-        self.pending_oauth_provider = ""
-        self.pending_code_verifier = ""
         if not res.ok or not isinstance(res.data, dict):
             self.auth_error = res.error or "OAuth exchange failed."
             return
@@ -2149,7 +2136,7 @@ class AppState(rx.State):
         self.signing_out = True
         yield
         try:
-            if self.access_token:
+            if self._access_token:
                 await self._client().auth_logout()
             self._clear_session_and_workspace()
             yield rx.toast.info("Signed out", duration=1600)
@@ -2174,7 +2161,7 @@ class AppState(rx.State):
             self.live_status = "error"
             self.live_detail = live_res.error
 
-        if self.access_token:
+        if self._access_token:
             ready_res = await self._call_authed(lambda c: c.health_ready())
             if ready_res.ok:
                 self.ready_status = "ok"
@@ -2625,8 +2612,8 @@ class AppState(rx.State):
                 if not active_ids:
                     self.bulk_polling_active = False
                     return
-                token = self.access_token
-                refresh_tok = self.refresh_token
+                token = self._access_token
+                refresh_tok = self._refresh_token
                 only_deleted = self.docs_view_mode == "trash"
                 search = self.docs_search
                 state_filter = "all" if only_deleted else self.docs_state_filter
@@ -2639,11 +2626,11 @@ class AppState(rx.State):
             client = RagBackendClient(DEFAULT_BACKEND_URL, token)
             results = await asyncio.gather(*(client.get_bulk_operation(oid) for oid in active_ids))
             if any(r.status_code == 401 for r in results) and refresh_tok:
-                ref_res = await RagBackendClient(DEFAULT_BACKEND_URL).auth_refresh(refresh_tok)
-                if ref_res.ok and isinstance(ref_res.data, dict) and ref_res.data.get("access_token"):
-                    new_token = str(ref_res.data["access_token"])
-                    async with self:
-                        self._apply_session(ref_res.data)
+                async with self:
+                    if self._access_token == token:
+                        await self._try_refresh_tokens()
+                    new_token = self._access_token
+                if new_token and new_token != token:
                     client = RagBackendClient(DEFAULT_BACKEND_URL, new_token)
                     results = await asyncio.gather(*(client.get_bulk_operation(oid) for oid in active_ids))
 
@@ -2827,8 +2814,8 @@ class AppState(rx.State):
                 offset = self.docs_offset
                 search = self.docs_search
                 state_filter = self.docs_state_filter
-                token = self.access_token
-                refresh_tok = self.refresh_token
+                token = self._access_token
+                refresh_tok = self._refresh_token
             await asyncio.sleep(interval)
             client = RagBackendClient(DEFAULT_BACKEND_URL, token)
             docs_res, sum_res = await asyncio.gather(
@@ -2843,11 +2830,11 @@ class AppState(rx.State):
                 client.document_summary(),
             )
             if docs_res.status_code == 401 and refresh_tok:
-                ref_res = await RagBackendClient(DEFAULT_BACKEND_URL).auth_refresh(refresh_tok)
-                if ref_res.ok and isinstance(ref_res.data, dict) and ref_res.data.get("access_token"):
-                    new_token = str(ref_res.data["access_token"])
-                    async with self:
-                        self._apply_session(ref_res.data)
+                async with self:
+                    if self._access_token == token:
+                        await self._try_refresh_tokens()
+                    new_token = self._access_token
+                if new_token and new_token != token:
                     client = RagBackendClient(DEFAULT_BACKEND_URL, new_token)
                     docs_res, sum_res = await asyncio.gather(
                         client.list_documents(
@@ -3063,6 +3050,8 @@ class AppState(rx.State):
         return max(0, len(self.staged_uploads) - _UPLOAD_VISIBLE_TILE_LIMIT)
 
     def _delete_staged_file(self, file_id: str) -> None:
+        if not any(item.id == file_id for item in self.staged_uploads):
+            return
         entry = _STAGED_UPLOAD_PATHS.pop(file_id, None)
         if entry and entry.get("path"):
             Path(entry["path"]).unlink(missing_ok=True)
@@ -3078,7 +3067,7 @@ class AppState(rx.State):
     @rx.event
     async def stage_upload_files(self, files: list[rx.UploadFile]):
         """Stage dropped/selected files locally for instant preview, individual removal, and batch upload."""
-        if not files:
+        if not files or not self.is_authenticated:
             return
         self.upload_error = ""
         self.staging_files = True
@@ -3088,8 +3077,7 @@ class AppState(rx.State):
             int(self.upload_max_raw_split_bytes or _MAX_FRONTEND_RAW_SPLIT_BYTES),
         )
         raw_limit_label = self.upload_raw_limit_label
-        staged_dir = rx.get_upload_dir() / "staged"
-        staged_dir.mkdir(parents=True, exist_ok=True)
+        staged_dir = Path(_STAGING.name)
         existing_keys = {(f.name, f.size_bytes) for f in self.staged_uploads}
         added: list[StagedUploadFile] = []
         errors: list[str] = []
@@ -3104,17 +3092,27 @@ class AppState(rx.State):
                 if file_size is not None and int(file_size) > raw_limit_bytes:
                     errors.append(f"'{filename}' exceeds the maximum allowed size ({raw_limit_label}).")
                     continue
-                data = await file.read(raw_limit_bytes + 1)
-                if len(data) > raw_limit_bytes:
-                    errors.append(f"'{filename}' exceeds the maximum allowed size ({raw_limit_label}).")
-                    continue
-                key = (filename, len(data))
-                if key in existing_keys:
-                    continue
                 token = uuid4().hex
-                rel_name = f"staged/{token}{suffix}"
                 disk_path = staged_dir / f"{token}{suffix}"
-                await asyncio.to_thread(disk_path.write_bytes, data)
+                size = 0
+                prefix = bytearray()
+                try:
+                    with disk_path.open("xb") as output:
+                        while chunk := await file.read(256 * 1024):
+                            size += len(chunk)
+                            if size > raw_limit_bytes:
+                                break
+                            prefix.extend(chunk[:10_000 - len(prefix)])
+                            await asyncio.to_thread(output.write, chunk)
+                except BaseException:
+                    disk_path.unlink(missing_ok=True)
+                    raise
+                key = (filename, size)
+                if size > raw_limit_bytes or key in existing_keys:
+                    disk_path.unlink(missing_ok=True)
+                    if size > raw_limit_bytes:
+                        errors.append(f"'{filename}' exceeds the maximum allowed size ({raw_limit_label}).")
+                    continue
                 validation_err = await asyncio.to_thread(_validate_staged_file, disk_path, filename)
                 if validation_err:
                     disk_path.unlink(missing_ok=True)
@@ -3124,7 +3122,7 @@ class AppState(rx.State):
                 text_preview = ""
                 if kind == "text":
                     try:
-                        text_preview = data[:10_000].decode("utf-8", errors="replace")
+                        text_preview = prefix.decode("utf-8", errors="replace")
                     except Exception:
                         text_preview = ""
                 elif suffix == ".docx":
@@ -3140,16 +3138,17 @@ class AppState(rx.State):
                     "owner": self.user_id or self.user_email,
                     "created_at": time.monotonic(),
                 }
+                asyncio.get_running_loop().call_later(_PENDING_TTL_SEC, _expire_upload, _STAGED_UPLOAD_PATHS, token)
                 added.append(
                     StagedUploadFile(
                         id=token,
                         name=filename,
                         suffix=suffix.lstrip(".").upper() or "FILE",
                         kind="text" if (suffix == ".docx" and text_preview) else kind,
-                        size_label=_format_file_size(len(data)),
-                        size_bytes=len(data),
+                        size_label=_format_file_size(size),
+                        size_bytes=size,
                         content_type=file.content_type or "application/octet-stream",
-                        preview_url=rel_name,
+                        preview_url=f"{get_config().api_url.rstrip('/')}/staged-preview/{token}",
                         text_preview=text_preview,
                     )
                 )
@@ -3212,7 +3211,9 @@ class AppState(rx.State):
             for item in list(self.staged_uploads):
                 entry = _STAGED_UPLOAD_PATHS.get(item.id)
                 if not entry or entry.get("owner") != (self.user_id or self.user_email):
-                    continue
+                    self.remove_staged_upload(item.id)
+                    self.upload_error = "Upload expired. Please select the file again."
+                    return
                 disk_path = Path(entry["path"])
                 if not disk_path.is_file():
                     self.remove_staged_upload(item.id)
@@ -3221,26 +3222,25 @@ class AppState(rx.State):
                 if suffix in IMAGE_FORMATS and not self.upload_process_images:
                     self.upload_error = "Standalone images require 'Process images & OCR' to be enabled."
                     return
-                data = disk_path.read_bytes()
-                if len(data) > limit_bytes:
-                    _cleanup_stale_pending_uploads()
-                    _PENDING_OVERSIZE_DIR.mkdir(parents=True, exist_ok=True)
+                size = disk_path.stat().st_size
+                if size > limit_bytes:
+                    _STAGED_UPLOAD_PATHS.pop(item.id)
                     token = uuid4().hex
-                    tmp_path = _PENDING_OVERSIZE_DIR / f"{token}{suffix}"
-                    tmp_path.write_bytes(data)
+                    tmp_path = disk_path
+                    asyncio.get_running_loop().call_later(_PENDING_TTL_SEC, _expire_upload, _PENDING_OVERSIZE_UPLOADS, token)
                     _PENDING_OVERSIZE_UPLOADS[token] = {
                         "path": str(tmp_path),
                         "filename": item.name,
                         "content_type": item.content_type,
-                        "size": len(data),
+                        "size": size,
                         "owner": self.user_id or self.user_email,
                         "created_at": time.monotonic(),
                     }
                     self.oversize_token = token
                     self.oversize_filename = item.name
-                    self.oversize_size_mb = f"{len(data) / (1024 * 1024):.1f}"
+                    self.oversize_size_mb = f"{size / (1024 * 1024):.1f}"
                     self.oversize_is_pdf = suffix == ".pdf"
-                    self.oversize_est_parts = max(2, math.ceil(len(data) / (9 * 1024 * 1024)))
+                    self.oversize_est_parts = max(2, math.ceil(size / (9 * 1024 * 1024)))
                     self.oversize_process_images = bool(self.upload_process_images)
                     self.oversize_chunk_size = int(self.upload_chunk_size)
                     self.oversize_chunk_overlap = int(self.upload_chunk_overlap)
@@ -3250,7 +3250,7 @@ class AppState(rx.State):
                 res = await self._call_authed(
                     lambda c: c.upload_document(
                         filename=item.name,
-                        content=data,
+                        content=disk_path,
                         content_type=item.content_type,
                         process_images=self.upload_process_images,
                         chunk_size=self.upload_chunk_size,
@@ -3327,98 +3327,9 @@ class AppState(rx.State):
         self.youtube_chunk_size = self.default_chunk_size
         self.youtube_chunk_overlap = self.default_chunk_overlap
 
-    @rx.event
-    async def handle_document_upload(self, files: list[rx.UploadFile]):
-        self.upload_error = ""
-        if not files:
-            self.upload_error = "Select or drop at least one supported file."
-            return
-        if self.upload_chunk_overlap >= self.upload_chunk_size:
-            self.upload_error = "chunk_overlap must be smaller than chunk_size."
-            return
-        self.uploading = True
-        yield
-        last_job_id = ""
-        try:
-            for file in files:
-                filename = file.filename or "upload"
-                suffix = Path(filename).suffix.lower()
-                if suffix not in SUPPORTED_FORMATS:
-                    self.upload_error = f"Unsupported file type: {suffix or filename}"
-                    return
-                if suffix in IMAGE_FORMATS and not self.upload_process_images:
-                    self.upload_error = "Standalone images require 'Process images & OCR' to be enabled."
-                    return
-                limit_bytes = max(1, int(self.upload_max_bytes or _MAX_FRONTEND_UPLOAD_BYTES))
-                raw_limit_bytes = max(limit_bytes, int(self.upload_max_raw_split_bytes or _MAX_FRONTEND_RAW_SPLIT_BYTES))
-                raw_limit_label = self.upload_raw_limit_label
-                file_size = getattr(file, "size", None)
-                if file_size is not None and int(file_size) > raw_limit_bytes:
-                    actual_mb = int(file_size) / (1024 * 1024)
-                    self.upload_error = (
-                        f"'{filename}' is {actual_mb:.1f} MB, which exceeds the maximum allowed size ({raw_limit_label}). "
-                        "Upload was stopped and no further steps were started — please compress or split the file first."
-                    )
-                    return
-                data = await file.read(raw_limit_bytes + 1)
-                if len(data) > raw_limit_bytes:
-                    self.upload_error = (
-                        f"'{filename}' exceeds the maximum allowed size ({raw_limit_label}). "
-                        "Upload was stopped and no further steps were started — please compress or split the file first."
-                    )
-                    return
-                ctype = file.content_type or "application/octet-stream"
-                # Hybrid A+B confirmation gate: pause instead of auto-uploading oversized files.
-                if len(data) > limit_bytes:
-                    _cleanup_stale_pending_uploads()
-                    _PENDING_OVERSIZE_DIR.mkdir(parents=True, exist_ok=True)
-                    token = uuid4().hex
-                    tmp_path = _PENDING_OVERSIZE_DIR / f"{token}{suffix}"
-                    tmp_path.write_bytes(data)
-                    _PENDING_OVERSIZE_UPLOADS[token] = {
-                        "path": str(tmp_path),
-                        "filename": filename,
-                        "content_type": ctype,
-                        "size": len(data),
-                        "owner": self.user_id or self.user_email,
-                        "created_at": time.monotonic(),
-                    }
-                    actual_mb = len(data) / (1024 * 1024)
-                    self.oversize_token = token
-                    self.oversize_filename = filename
-                    self.oversize_size_mb = f"{actual_mb:.1f}"
-                    self.oversize_is_pdf = suffix == ".pdf"
-                    self.oversize_est_parts = max(2, math.ceil(len(data) / (9 * 1024 * 1024)))
-                    self.oversize_process_images = bool(self.upload_process_images)
-                    self.oversize_chunk_size = int(self.upload_chunk_size)
-                    self.oversize_chunk_overlap = int(self.upload_chunk_overlap)
-                    self.oversize_dialog_open = True
-                    return
-                res = await self._call_authed(
-                    lambda c: c.upload_document(
-                        filename=filename, content=data, content_type=ctype,
-                        process_images=self.upload_process_images,
-                        chunk_size=self.upload_chunk_size, chunk_overlap=self.upload_chunk_overlap,
-                        oversize_mode="reject",
-                    )
-                )
-                if not res.ok:
-                    self.upload_error = res.error
-                    return
-                payload = res.data if isinstance(res.data, dict) else {}
-                last_job_id = str(payload.get("job_id", ""))
-                doc_id = str(payload.get("document_id", ""))
-                if last_job_id:
-                    job_stub = JobItem(id=last_job_id, document_id=doc_id, state="queued", stage="queued", progress=0)
-                    self.recent_jobs = [job_stub, *[j for j in self.recent_jobs if j.id != last_job_id]][:8]
-        except Exception as exc:
-            self.upload_error = f"Upload failed: {exc}"
-            return
-        finally:
-            self.uploading = False
-        if last_job_id:
-            yield rx.toast.success("Upload accepted — tracking ingestion job", duration=2500)
-            yield rx.redirect(f"/documents/jobs/{last_job_id}")
+    def on_oversize_open_change(self, opened: bool) -> None:
+        if not opened and self.oversize_dialog_open:
+            self.cancel_oversize_upload()
 
     @rx.event
     def cancel_oversize_upload(self):
@@ -3455,11 +3366,10 @@ class AppState(rx.State):
         yield
         last_job_id = ""
         try:
-            data = tmp_path.read_bytes()
             res = await self._call_authed(
                 lambda c: c.upload_document(
                     filename=entry["filename"],
-                    content=data,
+                    content=tmp_path,
                     content_type=entry["content_type"],
                     process_images=self.oversize_process_images,
                     chunk_size=self.oversize_chunk_size,
@@ -3585,11 +3495,11 @@ class AppState(rx.State):
             self.preview_error = res.error
             return
         if isinstance(res.data, dict):
-            url = str(res.data.get("url", ""))
-            embed_url = str(res.data.get("embed_url", ""))
+            url = _preview_link(res.data.get("url"))
+            embed_url = _preview_link(res.data.get("embed_url"))
             kind = str(res.data.get("kind", ""))
             if kind == "local" and url.startswith("/"):
-                url = f"{self.backend_url.rstrip('/')}{url}"
+                url = f"{DEFAULT_BACKEND_URL.rstrip('/')}{url}"
             if kind == "cloudinary_parts":
                 raw_parts = res.data.get("parts") or []
                 items: list[PreviewPartItem] = []
@@ -3606,7 +3516,7 @@ class AppState(rx.State):
                             page_start=ps,
                             page_end=pe,
                             label=f"Part {p_num} (pp. {ps}–{pe})",
-                            url=str(p.get("url") or ""),
+                            url=_preview_link(p.get("url")),
                             size_mb=size_mb,
                         )
                     )
@@ -3744,16 +3654,16 @@ class AppState(rx.State):
                     return
                 target_id = self.polling_job_id
                 interval = max(max(1, min(10, self.poll_interval_sec)), retry_delay)
-                token = self.access_token
-                refresh_tok = self.refresh_token
+                token = self._access_token
+                refresh_tok = self._refresh_token
             await asyncio.sleep(interval)
             res = await RagBackendClient(DEFAULT_BACKEND_URL, token).get_job(target_id)
             if res.status_code == 401 and refresh_tok:
-                ref_res = await RagBackendClient(DEFAULT_BACKEND_URL).auth_refresh(refresh_tok)
-                if ref_res.ok and isinstance(ref_res.data, dict) and ref_res.data.get("access_token"):
-                    new_token = str(ref_res.data["access_token"])
-                    async with self:
-                        self._apply_session(ref_res.data)
+                async with self:
+                    if self._access_token == token:
+                        await self._try_refresh_tokens()
+                    new_token = self._access_token
+                if new_token and new_token != token:
                     res = await RagBackendClient(DEFAULT_BACKEND_URL, new_token).get_job(target_id)
             async with self:
                 if not self.polling_active or self.polling_job_id != target_id or self.poll_generation != generation:
@@ -4087,7 +3997,6 @@ class AppState(rx.State):
         self.active_messages = []
         self.chat_error = ""
         self.editing_message_id = ""
-        self.skip_typing_flag = True
         self.chats_drawer_open = False
         self.opening_thread_id = thread_id
         yield sync_browser_url(f"/chat/{thread_id}")
@@ -4259,47 +4168,6 @@ class AppState(rx.State):
         self.editing_message_id = ""
         self.editing_content = ""
 
-    async def _typewriter_reveal(self, msg: ChatMessage, full_text: str):
-        if not self.typewriter_enabled or len(full_text) < 20:
-            return
-        self.is_typing = True
-        self.skip_typing_flag = False
-        idx = 0
-        total = len(full_text)
-        step_base = max(4, min(22, total // 110))
-        while idx < total:
-            if self.skip_typing_flag:
-                break
-            end = min(total, idx + step_base)
-            if end < total:
-                space = full_text.find(" ", end, min(total, end + 8))
-                if space != -1:
-                    end = space + 1
-            idx = end
-            partial = full_text[:idx]
-            self.active_messages = [
-                _clone_message(
-                    m,
-                    content=partial if m.id == msg.id else m.content,
-                    show_citations=False if m.id == msg.id else m.show_citations,
-                    is_typing=(m.id == msg.id),
-                )
-                for m in self.active_messages
-            ]
-            yield
-            await asyncio.sleep(0.018)
-        self.is_typing = False
-        self.skip_typing_flag = False
-        self.active_messages = [
-            _clone_message(
-                m,
-                content=full_text if m.id == msg.id else m.content,
-                show_citations=False if m.id == msg.id else m.show_citations,
-                is_typing=False,
-            )
-            for m in self.active_messages
-        ]
-
     async def _run_rag_turn(self, thread_id: str, question: str):
         q = question.strip()
         if not q:
@@ -4429,17 +4297,14 @@ class AppState(rx.State):
 
         start_msg = _clone_message(
             final_msg,
-            content="" if (self.typewriter_enabled and len(answer_text) >= 20) else answer_text,
+            content=answer_text,
             show_citations=False,
-            is_typing=self.typewriter_enabled and len(answer_text) >= 20,
             rewritten_query=rewritten_query,
             thought_steps=completed_steps,
             show_thought=False,
         )
         self.active_messages = [*self.active_messages, start_msg]
         yield
-        async for ev in self._typewriter_reveal(final_msg, answer_text):
-            yield ev
         async for ev in self.load_chat_threads(select_first=False):
             yield ev
 

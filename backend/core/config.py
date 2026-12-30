@@ -72,6 +72,7 @@ def _resolve_widget_hmac_secret() -> str:
 class Settings:
     database_url: str
     redis_url: str
+    redis_cache_url: str
     supabase_url: str
     supabase_anon_key: str
     supabase_jwt_secret: str
@@ -147,6 +148,7 @@ class Settings:
     def from_env(cls) -> "Settings":
         return cls(
             database_url=os.getenv("DATABASE_URL", ""),
+            redis_cache_url=os.getenv("REDIS_CACHE_URL") or os.getenv("REDIS_URL", "redis://localhost:6379/0"),
             redis_url=os.getenv("REDIS_URL", "redis://localhost:6379/0"),
             supabase_url=os.getenv("SUPABASE_URL", "").rstrip("/"),
             supabase_anon_key=os.getenv("SUPABASE_ANON_KEY", "").strip(),

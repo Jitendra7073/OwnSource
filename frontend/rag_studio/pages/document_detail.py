@@ -87,6 +87,8 @@ def _youtube_preview_panel() -> rx.Component:
                         AppState.preview_embed_url != "",
                         rx.box(
                             rx.el.iframe(
+                                sandbox="allow-scripts allow-same-origin allow-presentation",
+                                referrer_policy="strict-origin",
                                 src=AppState.preview_embed_url,
                                 title=AppState.active_document.name,
                                 allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share",
@@ -281,6 +283,8 @@ def _preview_panel() -> rx.Component:
                                     AppState.preview_is_pdf,
                                     rx.box(
                                         rx.el.iframe(
+                                            title="Document preview",
+                                            referrer_policy="no-referrer",
                                             src=AppState.preview_url,
                                             width="100%",
                                             height="600px",

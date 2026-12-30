@@ -10,7 +10,7 @@ For the full repository overview, see [../README.md](../README.md). For the API 
 
 - **Framework**: Reflex (`0.12.1.post1`) configured in `rxconfig.py` (`app_name="rag_studio"`, `frontend_port=3000`, `backend_port=8001`, `RadixThemesPlugin`, `SitemapPlugin` disabled).
 - **HTTP client**: `httpx>=0.27,<1` (loop-scoped pooled `AsyncClient` with off-loop SSL context init).
-- **Exports**: `reportlab>=4.2,<5` (PDF), `python-docx>=1.1,<2` (Word `.docx`), `Pillow>=10` (images).
+- **Exports**: `reportlab>=4.2,<5` (PDF), `python-docx>=1.1,<2` (Word `.docx`), `Pillow>=12,<14` (images).
 - **Styling**: `assets/custom.css` + Google Font `Plus Jakarta Sans` + top-right **Light / Dark / System** `theme_menu()`.
 
 ---
@@ -33,6 +33,8 @@ Defined in `rag_studio/rag_studio.py` (static `/documents/*` routes are register
 | `/documents/[document_id]` | `pages/document_detail.py` | `Document Details · RAG Studio` | Protected | PDF/image/download preview, YouTube Video + Transcript tabs, `Use in chat` toggle |
 | `/settings` | `pages/settings.py` | `Settings · RAG Studio` | Protected | End-user Account, Chat & Reading Preferences, and Reset defaults |
 
+OAuth sign-in must return to the same tab within ten minutes. Configure the Supabase redirect allowlist for the Studio origin and `/auth/callback` path and verify the returned URL preserves the `state` query parameter.
+
 **Layout widths:** Auth cards (`/login`, `/signup`, `/auth/callback`) center at `440px`. All workspace pages under `app_shell` align to `max_width="1120px"` with responsive padding (`16px` / `20px` / `28px`). Chat uses a full-bleed shell with a centered `760px`–`780px` reading/composer column.
 
 ---
@@ -53,7 +55,7 @@ Defined in `rag_studio/rag_studio.py` (static `/documents/*` routes are register
   - Live background job polling (`poll_job_loop`) with Cloudinary resume banner and retry button.
   - YouTube detail view with **Video** and **Transcript** tabs.
 - **Settings (`pages/settings.py`)**:
-  - Clean, non-technical controls for **Default response mode**, **Answer depth** (`Focused`/`Balanced`/`Thorough`), **Smooth typing animation**, **Auto-select ready sources**, **Scan images & charts on upload**, and **Reset to default**.
+  - Clean, non-technical controls for **Default response mode**, **Answer depth** (`Focused`/`Balanced`/`Thorough`), **Auto-select ready sources**, **Scan images & charts on upload**, and **Reset to default**.
 
 ---
 
@@ -108,11 +110,8 @@ Open **http://localhost:3000**.
 | Key | Purpose |
 | --- | --- |
 | `rag_backend_url` | Editable backend URL stored client-side |
-| `rag_access_token` / `rag_refresh_token` | Supabase session tokens (rotated on refresh) |
-| `rag_oauth_provider` / `rag_oauth_verifier` | Temporary PKCE state during OAuth redirect |
 | `rag_pref_query_mode` | Default mode (`answers` or `retrieve`) |
 | `rag_pref_answer_depth` | Answer depth (`3`, `5`, or `8`) |
-| `rag_pref_typewriter` | Smooth typing animation toggle |
 | `rag_pref_auto_select_docs` | Auto-select ready sources on chat load |
 | `rag_pref_process_images` | Default image/chart OCR toggle on upload |
 
@@ -134,7 +133,8 @@ Theme choice (`light` / `dark` / `system`) is persisted by Reflex's built-in `Co
 ## Side Effects
 
 - Calls backend HTTP endpoints (no client-side HTTP caching or transport retries).
-- Reads/writes browser `localStorage` for auth tokens, PKCE verifier, and user preferences.
+- Keeps tokens and PKCE data in private Reflex state for the current tab. A new tab or expired Reflex session may require signing in again. Browser storage retains UI preferences.
+- Stages uploads in a private process-local temporary directory. Image and PDF preview links are bearer capabilities valid for up to ten minutes. Route staging and preview requests to the same worker and set the public Reflex API URL.
 - Runs client-side delegated DOM listeners for `Enter`-to-send, textarea auto-grow, and link hover previews (fetching favicons from `www.google.com/s2/favicons` and screenshots from `api.microlink.io`).
 - Triggers browser file downloads for PDF, Word, and Markdown exports, and writes to clipboard on copy actions.
 

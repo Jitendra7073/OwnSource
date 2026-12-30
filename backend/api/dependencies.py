@@ -1,7 +1,7 @@
 """Shared FastAPI dependencies: Supabase Bearer JWT guard and separate concurrency gates."""
 
 from contextlib import contextmanager
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Lock
 from typing import Annotated
 
 from fastapi import Depends, HTTPException, Request
@@ -20,30 +20,29 @@ bearer_scheme = HTTPBearer(auto_error=False)
 
 # Separate pools so slow Gemini LLM calls cannot starve fast vector retrieval
 # and public widget traffic cannot starve authenticated Studio users.
-_retrieve_slots: BoundedSemaphore | None = None
-_answer_slots: BoundedSemaphore | None = None
-_widget_answer_slots: BoundedSemaphore | None = None
+_slot_lock = Lock()
+_slots = {}
+
+
+def _slot(name):
+    settings = get_settings()
+    with _slot_lock:
+        current = _slots.get(name)
+        if current is None or current[0] is not settings:
+            _slots[name] = (settings, BoundedSemaphore(max(1, getattr(settings, name))))
+        return _slots[name][1]
 
 
 def _get_retrieve_slots() -> BoundedSemaphore:
-    global _retrieve_slots
-    if _retrieve_slots is None:
-        _retrieve_slots = BoundedSemaphore(max(1, get_settings().retrieve_concurrency))
-    return _retrieve_slots
+    return _slot("retrieve_concurrency")
 
 
 def _get_answer_slots() -> BoundedSemaphore:
-    global _answer_slots
-    if _answer_slots is None:
-        _answer_slots = BoundedSemaphore(max(1, get_settings().answer_concurrency))
-    return _answer_slots
+    return _slot("answer_concurrency")
 
 
 def _get_widget_answer_slots() -> BoundedSemaphore:
-    global _widget_answer_slots
-    if _widget_answer_slots is None:
-        _widget_answer_slots = BoundedSemaphore(max(1, get_settings().widget_answer_concurrency))
-    return _widget_answer_slots
+    return _slot("widget_answer_concurrency")
 
 
 _STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})

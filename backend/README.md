@@ -20,7 +20,7 @@ All imports inside `backend/` are relative to `backend/` (with `PYTHONPATH=/app`
 | `core/auth.py` | Supabase JWT verification (`ES256`/`RS256` via cached `PyJWKClient`, optional `HS256` secret) |
 | `core/rate_limiter.py` | `TokenBucketRateLimitMiddleware`, `RedisTokenBucket` (Lua), `InMemoryTokenBucket` fallback |
 | `core/security.py` | `client_identifier()` IP extraction honoring `TRUST_PROXY_HEADERS` |
-| `db/migrate.py` | Advisory-locked (`pg_advisory_xact_lock(7342851)`) SQL migration runner |
+| `db/migrate.py` | Advisory-locked (`pg_advisory_lock(7342851)`) SQL migration runner |
 | `db/pool.py` | PostgreSQL connection pool |
 | `db/repository.py` | Owner-scoped SQL repository for documents, jobs, chunks, and chats |
 | `db/migrations/` | `001_initial.sql` (schema, `pgvector` HNSW, RLS), `002_chat_pin.sql` (`is_pinned` + index) |
@@ -28,7 +28,7 @@ All imports inside `backend/` are relative to `backend/` (with `PYTHONPATH=/app`
 | `services/storage.py` | Atomic local staging, Cloudinary upload/resume/delete, signed preview URLs |
 | `services/models.py` | Embedding model (`all-MiniLM-L6-v2` + `embedding_lock`) and Gemini LLM factory |
 | `workers/` | `celery_app.py`, `dispatcher.py` (transactional outbox), `ingestion.py` (Celery task) |
-| `tests/` | `test_backend.py`, `test_data_loading.py`, `test_backend_integration.py` |
+| `tests/` | Unit and integration tests |
 | `docs/` | Detailed internal docs (`API.md`, `ARCHITECTURE.md`, `DATA_LOADING.md`, `OPERATIONS.md`) |
 
 ---
@@ -39,7 +39,8 @@ The Docker stack runs on a shared non-root image (`python:3.12-slim`, CPU-only `
 
 | Service | Command | Port | Notes |
 | --- | --- | --- | --- |
-| `redis` | `redis-server --appendonly yes` | Internal `6379` | `redis:7-alpine`, healthcheck `redis-cli ping` |
+| `redis-cache` | Ephemeral rate limits and caches | Internal `6379` | No disk persistence |
+| `redis-broker` | `redis-server --appendonly yes` | Internal `6379` | `redis:7-alpine`, healthcheck `redis-cli ping` |
 | `migrate` | `python -m db.migrate` | — | One-shot (`restart: "no"`); applies SQL migrations before app services start |
 | `api` | `uvicorn api.app:app --host 0.0.0.0 --port 8000` | `127.0.0.1:8000` | FastAPI HTTP server |
 | `dispatcher` | `python -m workers.dispatcher` | — | Polls PostgreSQL every 5s, reclaims stale jobs, enqueues `rag.ingest` |
@@ -51,13 +52,32 @@ Shared volumes: `uploads:/storage`, `models:/models` (`HF_HOME=/models`), `redis
 
 ## Quick Start
 
-```powershell
-cd backend
-Copy-Item .env.example .env
-# Fill in backend/.env before starting
+### Local development with one database login
 
-docker compose up --build -d api worker dispatcher
-docker compose logs -f api worker dispatcher
+For a trusted local environment with an existing PostgreSQL login, put these assignments **after** `DATABASE_URL` in `backend/.env`. Replace `postgres` with the actual PostgreSQL login name if different. Compose expands each reference from the single connection string.
+
+```dotenv
+API_DATABASE_URL=${DATABASE_URL}
+MIGRATION_DATABASE_URL=${DATABASE_URL}
+WORKER_DATABASE_URL=${DATABASE_URL}
+DISPATCHER_DATABASE_URL=${DATABASE_URL}
+ENRICHER_DATABASE_URL=${DATABASE_URL}
+REQUIRED_DB_LOGINS=postgres
+```
+
+Skip service login provisioning in this mode. All services inherit the same database privileges, including any administrator access. Before production, replace the five references with separate connection strings, provision the accounts below and remove the local `REQUIRED_DB_LOGINS` override.
+
+### Production with separate service logins
+
+From `backend/`, copy `.env.example` to `.env` only for a new installation. For an upgrade, merge missing settings into the existing file. Use distinct random hex values for each Redis password and the widget HMAC secret. Keep the migration owner on a direct or session connection in `MIGRATION_DATABASE_URL`.
+
+1. Back up existing data and test migrations on a copy. For first-time setup only, run `docker compose run --build --rm -e REQUIRED_DB_LOGINS= migrate` to apply migrations before creating logins. Normal Compose startup checks that the four service logins exist and can log in before starting the API and workers. For custom login names, set `REQUIRED_DB_LOGINS` to the space-separated PostgreSQL names without the Supabase project suffix. The check does not validate passwords.
+2. After migration 018, provision the roles once. For generated `rag_api_login`, `rag_worker_login`, `rag_dispatcher_login` and `rag_enricher_login` URLs in the backend .env file, run `python -m db.setup_service_logins` from `backend/` with psycopg installed. This runs [provision_runtime_roles.sql](db/provision_runtime_roles.sql) and creates the logins in one transaction. It requires a migration owner with role creation privileges and plain, unquoted URLs with hex passwords. Skip this command if roles already exist. Compose uses `API_DATABASE_URL` in preference to `DATABASE_URL`. Use session connections for background services.
+3. Verify [grants](db/verify_security_grants.sql) before starting the services. The backend enforces tenant boundaries for these roles. Never expose their credentials to browsers.
+
+```powershell
+docker compose up --build -d api worker dispatcher enricher
+docker compose logs -f api worker dispatcher enricher
 ```
 
 Check health:
@@ -111,7 +131,7 @@ docker compose down
 | `RATE_LIMIT_HEALTH_CAPACITY` / `REFILL_PER_SEC` | `120` / `2.0` | Health probes |
 | `RATE_LIMIT_MAX_BUCKETS` / `BUCKET_TTL_SEC` | `10000` / `600` | Bounds for in-memory fallback bucket map |
 
-Compose/runtime variables: `REDIS_URL` (`redis://redis:6379/0`), `RAG_STORAGE_DIR` (`/storage`), `PYTHONPATH` (`/app`), `HF_HOME` (`/models`).
+Compose/runtime variables: `REDIS_URL` (broker), `REDIS_CACHE_URL` (cache), `RAG_STORAGE_DIR` (`/storage`), `PYTHONPATH` (`/app`), `HF_HOME` (`/models`).
 
 ---
 
@@ -172,11 +192,11 @@ Every route passes through `TokenBucketRateLimitMiddleware`. Protected endpoints
 
 ## Database Schema & Migrations
 
-Extension: `vector` (`pgvector`). Migrations run under `pg_advisory_xact_lock(7342851)` via `db/migrate.py`.
+Extension: `vector` (`pgvector`). Migrations run under `pg_advisory_lock(7342851)` via `db/migrate.py`.
 
 | Table | Key Columns & Constraints | RLS (`authenticated`) |
 | --- | --- | --- |
-| `schema_migrations` | `name text PK` | Not enabled (internal migration tracker) |
+| `schema_migrations` | `name text PK` | Enabled |
 | `documents` | `id`, `owner_id`, `source_type` (`file`\|`youtube`), `state` (`pending`\|`ready`\|`failed`), `cloud_public_id`, `chunk_count`, `retrieval_enabled`, `deleted_at` | Owner policy |
 | `jobs` | `id`, `document_id` FK (cascade), `state` (`queued`\|`running`\|`succeeded`\|`failed`), `stage`, `progress` (`0..100`), `attempts`, `heartbeat_at`, `dispatched_at`, `available_at` | Via `documents.owner_id` |
 | `chunks` | `PK(document_id, ordinal)`, `content`, `metadata jsonb`, `embedding vector(384)`, HNSW index (`vector_cosine_ops`) | Via `documents.owner_id` |
@@ -206,7 +226,7 @@ pool checkout and use TCP keepalives to detect broken connections.
 After changing worker/recovery code, rebuild all three services from this directory:
 
 ```powershell
-docker compose up -d --build api worker dispatcher
+docker compose up -d --build api worker dispatcher enricher
 ```
 
 Retry previously failed uploads after restarting. If a staged source was already
@@ -236,16 +256,18 @@ deleted input files or eliminate the CPU time required for OCR.
 
 ## Verification
 
-Run unit & HTTP contract tests locally (requires `requirements-dev.txt`):
+Run regression tests locally (requires `requirements-dev.txt`):
 
 ```powershell
-python -m pytest tests/test_backend.py tests/test_data_loading.py -q
+python -m pytest tests -q
 ```
 
-Or run them inside the built `api` image:
+To include the shared rate limit check, use a disposable Redis instance.
 
 ```powershell
-docker compose run --rm api python -m pytest tests/test_backend.py tests/test_data_loading.py -q
+$env:REDIS_URL = "redis://127.0.0.1:6379/0"
+$env:RUN_REDIS_TESTS = "1"
+python -m pytest tests/test_ci.py -q
 ```
 
 Run PostgreSQL/`pgvector` integration tests (against a **disposable** migrated DB only):

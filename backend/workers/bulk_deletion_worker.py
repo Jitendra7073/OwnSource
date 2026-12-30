@@ -65,7 +65,7 @@ def _reclaim_stale_operations() -> int:
     with pool().connection() as connection:
         res = connection.execute(
             "UPDATE bulk_operations "
-            "SET state = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'queued' END, "
+            "SET attempts = attempts + 1, state = CASE WHEN attempts + 1 >= max_attempts THEN 'failed' ELSE 'queued' END, "
             "    last_error = 'stale_worker_claim_recovered', "
             "    worker_claimed_at = NULL, "
             "    heartbeat_at = NULL, "

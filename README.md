@@ -53,15 +53,7 @@ Additional backend notes and deep-dives live in [`backend/docs/`](./backend/docs
 
 ### 1. Start the Backend (Docker Compose)
 
-From `backend/`, copy the example env files and fill in your credentials (see [backend/README.md](./backend/README.md#environment-variables)):
-
-```powershell
-cd backend
-Copy-Item .env.example .env
-# Edit backend/.env with your Supabase, Gemini, and Cloudinary values
-
-docker compose up --build -d api worker dispatcher
-```
+Follow the [backend setup steps](./backend/README.md#quick-start) to configure Redis credentials, migrate the database, provision separate service logins and start Compose.
 
 Verify the API is up:
 
@@ -109,10 +101,10 @@ Open **http://localhost:3000** in your browser.
 
 ## System Verification
 
-**Backend unit & HTTP contract tests** (from `backend/`):
+**Backend regression tests** (from `backend/`):
 
 ```powershell
-python -m pytest tests/test_backend.py tests/test_data_loading.py -q
+python -m pytest tests -q
 ```
 
 **Frontend compile check** (from `frontend/`):

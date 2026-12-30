@@ -12,8 +12,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 RUN python -c "import spacy.cli; spacy.cli.download('en_core_web_sm')"
 COPY . /app
 ENV PYTHONPATH=/app
-RUN useradd --uid 10001 --create-home rag && mkdir -p /storage /models && chown -R rag:rag /storage /models /app
+RUN useradd --uid 10001 --create-home rag && mkdir -p /storage /models && chown rag:rag /storage /models
 USER rag
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
   CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live', timeout=3)" || exit 1
-CMD ["uvicorn", "api.app:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-graceful-shutdown", "30"]
+CMD ["uvicorn", "api.app:app", "--host", "0.0.0.0", "--port", "8000", "--limit-concurrency", "128", "--timeout-keep-alive", "15", "--timeout-graceful-shutdown", "30"]

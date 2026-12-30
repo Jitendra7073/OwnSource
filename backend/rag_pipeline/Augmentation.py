@@ -9,7 +9,7 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 
 _JSON_BLOCK_RE = re.compile(r"\{.*?\}", re.DOTALL)
 _DELIMITER_TAG_RE = re.compile(
-    r"</?\s*(conversation_history|retrieved_context|sources|excerpts|user_question|latest_user_message|owner_guidance)\s*>",
+    r"</?\s*(document_text|conversation_history|retrieved_context|sources|excerpts|user_question|latest_user_message|owner_guidance)\s*>",
     re.IGNORECASE,
 )
 _FIXED_SAMPLING_GEMINI_RE = re.compile(r"^gemini-(?:3|4)\.", re.IGNORECASE)
@@ -25,11 +25,13 @@ def escape_prompt_delimiters(text: str) -> str:
     return _DELIMITER_TAG_RE.sub(lambda m: m.group(0).replace("<", "&lt;").replace(">", "&gt;"), str(text or ""))
 
 
-def create_llm(model):
+def create_llm(model, max_output_tokens=4096):
     kwargs: dict = {
         "model": model,
         "vertexai": False,
-        "max_output_tokens": 4096,
+        "max_output_tokens": max_output_tokens,
+        "timeout": 90,
+        "max_retries": 0,
     }
     if _supports_custom_temperature(model):
         raw_temp = os.getenv("LLM_TEMPERATURE", "0.2").strip()

@@ -26,7 +26,7 @@ def _safe_filename(title: str, ext: str) -> str:
 
 def _parse_blocks(markdown_text: str) -> list[dict]:
     """Convert markdown text into ordered typed blocks for PDF and Word renderers."""
-    lines = (markdown_text or "").splitlines()
+    lines = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", markdown_text or "").splitlines()
     blocks: list[dict] = []
     i = 0
     while i < len(lines):
@@ -268,8 +268,9 @@ def export_pdf_bytes(title: str, messages: list) -> tuple[str, bytes]:
     )
     body_style = ParagraphStyle(
         "BodyTextClean", parent=styles["Normal"], fontName="Helvetica", fontSize=10,
-        leading=15, textColor=colors.HexColor("#1F2937"), spaceAfter=6, wordWrap="CJK",
+        leading=15, textColor=colors.HexColor("#1F2937"), spaceAfter=6,
     )
+    list_style = ParagraphStyle("ListItem", parent=body_style, leftIndent=14, firstLineIndent=-9, spaceAfter=3)
     heading_style = ParagraphStyle(
         "SubHead", parent=styles["Heading3"], fontName="Helvetica-Bold", fontSize=11.5,
         leading=16, textColor=colors.HexColor("#111827"), spaceBefore=8, spaceAfter=4,
@@ -315,9 +316,7 @@ def export_pdf_bytes(title: str, messages: list) -> tuple[str, bytes]:
             elif btype == "list":
                 for idx, item in enumerate(blk["items"], start=1):
                     prefix = f"{idx}. " if blk["ordered"] else "•  "
-                    story.append(Paragraph(prefix + _inline_to_reportlab(item), ParagraphStyle(
-                        "ListItem", parent=body_style, leftIndent=14, firstLineIndent=-9, spaceAfter=3,
-                    )))
+                    story.append(Paragraph(prefix + _inline_to_reportlab(item), list_style))
                 story.append(Spacer(1, 3))
             elif btype == "code":
                 pre = Preformatted(blk["text"], code_style, maxLineLength=88)
@@ -335,12 +334,14 @@ def export_pdf_bytes(title: str, messages: list) -> tuple[str, bytes]:
             elif btype == "table":
                 rows = blk["rows"]
                 col_count = max(1, len(rows[0]))
-                col_w = content_width / col_count
+                weights = [max(8, min(36, max(len(row[i]) if i < len(row) else 0 for row in rows)))
+                           for i in range(col_count)]
+                total = sum(weights)
                 styled_rows = []
                 for r_idx, row in enumerate(rows):
                     st = header_cell_style if r_idx == 0 else cell_style
                     styled_rows.append([Paragraph(_inline_to_reportlab(c), st) for c in row])
-                tbl = Table(styled_rows, colWidths=[col_w] * col_count, repeatRows=1)
+                tbl = Table(styled_rows, colWidths=[content_width * w / total for w in weights], repeatRows=1)
                 tbl.setStyle(TableStyle([
                     ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#FFF7ED")),
                     ("TEXTCOLOR", (0, 0), (-1, 0), colors.HexColor("#9A3412")),
@@ -355,7 +356,9 @@ def export_pdf_bytes(title: str, messages: list) -> tuple[str, bytes]:
                 story.append(Spacer(1, 8))
             elif btype == "image":
                 img_bytes = _fetch_image_bytes(blk["url"])
-                if img_bytes:
+                if not img_bytes:
+                    story.append(Paragraph(f"[Image omitted: {xml_escape(blk.get('alt') or 'image')}]", source_style))
+                else:
                     try:
                         img = RLImage(img_bytes)
                         max_w = content_width
@@ -481,7 +484,9 @@ def export_docx_bytes(title: str, messages: list) -> tuple[str, bytes]:
                 document.add_paragraph().paragraph_format.space_after = Pt(3)
             elif btype == "image":
                 img_bytes = _fetch_image_bytes(blk["url"])
-                if img_bytes:
+                if not img_bytes:
+                    document.add_paragraph().add_run(f"[Image omitted: {blk.get('alt') or 'image'}]").italic = True
+                else:
                     try:
                         document.add_picture(img_bytes, width=Inches(5.6))
                     except Exception:

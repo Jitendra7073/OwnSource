@@ -2,7 +2,14 @@
 
 from __future__ import annotations
 
+import mimetypes
+from pathlib import Path
+import time
+
 import reflex as rx
+from starlette.applications import Starlette
+from starlette.responses import FileResponse, Response
+from starlette.routing import Route
 
 from rag_studio.meta import FAVICON_URL, page_meta
 from rag_studio.pages.auth_callback import auth_callback_page
@@ -16,12 +23,30 @@ from rag_studio.pages.login import login_page
 from rag_studio.pages.settings import settings_page
 from rag_studio.pages.signup import signup_page
 from rag_studio.pages.widgets import widget_detail_page, widget_new_page, widgets_list_page
-from rag_studio.state import AppState
+from rag_studio.state import AppState, IMAGE_FORMATS, _PENDING_TTL_SEC, _STAGED_UPLOAD_PATHS
 from rag_studio.widget_state import WidgetState
 
+
+async def staged_preview(request):
+    entry = _STAGED_UPLOAD_PATHS.get(request.path_params["token"])
+    if not entry or time.monotonic() - entry["created_at"] >= _PENDING_TTL_SEC:
+        return Response(status_code=404)
+    path = Path(entry["path"])
+    if path.suffix not in (*IMAGE_FORMATS, ".pdf") or not path.is_file():
+        return Response(status_code=404)
+    return FileResponse(path, media_type=mimetypes.guess_type(path.name)[0], headers={
+        "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "Content-Security-Policy": "script-src 'none'; base-uri 'none'; form-action 'none'" if path.suffix == ".pdf" else "sandbox",
+    })
+
+
 app = rx.App(
+    api_transformer=Starlette(routes=[Route("/staged-preview/{token}", staged_preview)]),
     stylesheets=["/custom.css"],
     head_components=[
+        rx.el.meta(name="referrer", content="strict-origin"),
+        rx.script("try { for (const key of ['rag_access_token','rag_refresh_token','rag_oauth_verifier','rag_oauth_provider']) localStorage.removeItem(key) } catch {}"),
         rx.el.link(rel="icon", type="image/svg+xml", href=FAVICON_URL),
         rx.el.link(rel="shortcut icon", href=FAVICON_URL),
         rx.el.link(rel="apple-touch-icon", href=FAVICON_URL),

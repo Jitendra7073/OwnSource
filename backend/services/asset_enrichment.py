@@ -1,4 +1,4 @@
-"""Trusted API-side Gemini Vision enrichment for document assets.
+"""Trusted worker Gemini Vision enrichment for document assets.
 
 Keeps the untrusted parser worker free of `GOOGLE_API_KEY` (F06 least privilege)
 while still upgrading `metadata_only` / `ocr_only` extracted visuals with real
@@ -11,11 +11,9 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path
-from threading import Lock, Thread
-from time import monotonic
 from uuid import UUID
 
-import httpx
+from services.storage import cloudinary_download
 from psycopg.types.json import Jsonb
 
 from core.config import get_settings
@@ -32,26 +30,6 @@ from services.storage import sign_asset_url
 logger = logging.getLogger(__name__)
 
 _ENRICHABLE_STATUSES = frozenset({"metadata_only", "ocr_only"})
-_COOLDOWN_SEC = 300.0
-_state_lock = Lock()
-_in_flight: set[UUID] = set()
-_retry_after: dict[UUID, float] = {}
-
-
-def should_schedule_enrichment(rows: list[dict]) -> bool:
-    """Return True when Gemini Vision is configured in this trusted process and rows need it."""
-    if not rows:
-        return False
-    settings = get_settings()
-    if settings.asset_vision_backend != "gemini":
-        return False
-    if not os.getenv("GOOGLE_API_KEY", "").strip():
-        return False
-    return any(
-        (r.get("storage_status") == "stored")
-        and (r.get("description_status") in _ENRICHABLE_STATUSES)
-        for r in rows
-    )
 
 
 def _download_asset_bytes(owner_id: UUID, row: dict) -> bytes | None:
@@ -64,7 +42,11 @@ def _download_asset_bytes(owner_id: UUID, row: dict) -> bytes | None:
         candidate = (base / storage_key).resolve()
         if not candidate.is_relative_to(base) or not candidate.is_file():
             return None
-        return candidate.read_bytes()
+        with candidate.open("rb") as src:
+            data = src.read(get_settings().max_asset_bytes + 1)
+        return data if len(data) <= get_settings().max_asset_bytes else None
+    if storage_backend != "cloudinary":
+        return None
     signed = sign_asset_url(
         document_id=row["document_id"],
         asset_id=row["id"],
@@ -73,9 +55,14 @@ def _download_asset_bytes(owner_id: UUID, row: dict) -> bytes | None:
         storage_key=storage_key,
         expires_in_sec=300,
     )
-    resp = httpx.get(signed["url"], timeout=20.0)
-    resp.raise_for_status()
-    return resp.content
+    data = bytearray()
+    with cloudinary_download(signed["url"]) as resp:
+        resp.raise_for_status()
+        for chunk in resp.iter_bytes(65536):
+            if len(data) + len(chunk) > get_settings().max_asset_bytes:
+                return None
+            data.extend(chunk)
+    return bytes(data)
 
 
 def enrich_document_assets(
@@ -179,6 +166,12 @@ def enrich_document_assets(
                     vector = embeddings().embed_documents([embed_input])[0]
 
             with pool().connection() as conn:
+                if not conn.execute(
+                    "SELECT id FROM documents WHERE id=%s AND owner_id=%s AND deleted_at IS NULL "
+                    "AND lifecycle_state='active' AND content_version=%s AND policy_version=%s FOR UPDATE",
+                    (document_id, owner_id, doc["content_version"], doc["policy_version"]),
+                ).fetchone():
+                    raise RuntimeError("Document changed during enrichment")
                 conn.execute(
                     "UPDATE document_assets SET "
                     "asset_type=%s, title=%s, description=%s, visible_text=%s, "
@@ -272,47 +265,13 @@ def enrich_document_assets(
             consecutive_failures += 1
             stats["failed"] += 1
             logger.warning(
-                "asset_enrich failed doc=%s asset=%s (%s: %s)",
+                "asset_enrich failed doc=%s asset=%s (%s)",
                 document_id,
                 row["id"],
                 type(exc).__name__,
-                str(exc)[:200],
             )
 
     if stats["enriched"] > 0:
-        if stats["failed"] == 0:
-            with pool().connection() as conn:
-                conn.execute(
-                    "UPDATE documents SET asset_enrichment_state='ready', asset_enrichment_error=NULL "
-                    "WHERE id=%s AND owner_id=%s AND asset_enrichment_state IN ('none', 'pending', 'running')",
-                    (document_id, owner_id),
-                )
         fetch_cache.invalidate_namespace("documents", scope=owner_id)
     logger.info("asset_enrich summary doc=%s model=%s %s", document_id, model_name, stats)
     return stats
-
-
-def schedule_asset_enrichment(owner_id: UUID, document_id: UUID) -> bool:
-    """Kick off a deduplicated daemon enrichment pass in the trusted API process."""
-    now = monotonic()
-    with _state_lock:
-        if document_id in _in_flight:
-            return False
-        if _retry_after.get(document_id, 0.0) > now:
-            return False
-        _in_flight.add(document_id)
-
-    def _run() -> None:
-        stats = {"failed": 0, "enriched": 0}
-        try:
-            stats = enrich_document_assets(owner_id, document_id)
-        except Exception:
-            logger.exception("Background asset enrichment crashed for doc=%s", document_id)
-        finally:
-            with _state_lock:
-                _in_flight.discard(document_id)
-                if stats.get("failed", 0) > 0 and stats.get("enriched", 0) == 0:
-                    _retry_after[document_id] = monotonic() + _COOLDOWN_SEC
-
-    Thread(target=_run, name=f"asset-enrich-{str(document_id)[:8]}", daemon=True).start()
-    return True

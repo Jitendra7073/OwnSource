@@ -12,9 +12,11 @@ from threading import Lock
 import time
 from typing import Callable, Protocol
 
-from starlette.middleware.base import BaseHTTPMiddleware
+from uuid import uuid4
+from starlette.datastructures import MutableHeaders
+from starlette.exceptions import HTTPException
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import JSONResponse
 
 from core.config import Settings, get_settings
 from core.security import client_identifier
@@ -77,6 +79,7 @@ class RateLimitResult:
 
 
 _FAIL_CLOSED_TIERS = frozenset({
+    "auth",
     "expensive",
     "widget_message",
     "widget_session",
@@ -343,18 +346,18 @@ def build_limiter(settings: Settings) -> RateLimiterBackend:
     )
     if settings.rate_limit_backend == "redis":
         return RedisTokenBucket(
-            settings.redis_url,
+            settings.redis_cache_url,
             fallback=local,
             fail_closed_on_error=settings.rate_limit_fail_closed_expensive,
         )
     return local
 
 
-class TokenBucketRateLimitMiddleware(BaseHTTPMiddleware):
+class TokenBucketRateLimitMiddleware:
     """Enforce a token bucket on EVERY incoming request before route execution."""
 
     def __init__(self, app, limiter: RateLimiterBackend | None = None) -> None:
-        super().__init__(app)
+        self.app = app
         self._limiter = limiter
 
     def _get_limiter(self, settings: Settings) -> RateLimiterBackend:
@@ -362,14 +365,43 @@ class TokenBucketRateLimitMiddleware(BaseHTTPMiddleware):
             self._limiter = get_shared_limiter(settings)
         return self._limiter
 
-    async def dispatch(self, request: Request, call_next) -> Response:
-        # Never burn rate-limit tokens on CORS preflight requests.
-        if request.method == "OPTIONS":
-            return await call_next(request)
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        request = Request(scope)
         settings = get_settings()
-        if not settings.rate_limit_enabled:
-            return await call_next(request)
+        request.state.request_id = uuid4().hex
+        limit = settings.max_raw_split_bytes + 65536 if request.url.path.rstrip("/") == "/v1/documents" else 2 * 1024 * 1024
+        remaining = limit
+        headers = {}
 
+        async def bounded_receive():
+            nonlocal remaining
+            message = await receive()
+            remaining -= len(message.get("body", b""))
+            if remaining < 0:
+                raise HTTPException(413, "Request body too large")
+            return message
+
+        async def send_headers(message):
+            if message["type"] == "http.response.start":
+                target = MutableHeaders(scope=message)
+                target.update(headers)
+                target["X-Request-ID"] = request.state.request_id
+                target["X-Content-Type-Options"] = "nosniff"
+                target.setdefault("Referrer-Policy", "no-referrer")
+            await send(message)
+
+        if settings.rate_limit_enabled and request.method != "OPTIONS":
+            headers, denial = await self._check(request, settings)
+            if denial is not None:
+                return await denial(scope, receive, send_headers)
+        length = request.headers.get("content-length", "0")
+        if not length.isascii() or not length.isdigit() or len(length) > 20 or int(length) > limit:
+            return await JSONResponse({"detail": "Invalid or excessive request size"}, status_code=413)(scope, receive, send_headers)
+        await self.app(scope, bounded_receive, send_headers)
+
+    async def _check(self, request, settings):
         rule = select_rule(request.method, request.url.path, settings)
         client_host = request.client.host if request.client else None
         identity = client_identifier(
@@ -389,18 +421,15 @@ class TokenBucketRateLimitMiddleware(BaseHTTPMiddleware):
         if not result.allowed:
             rate_headers["Retry-After"] = str(result.retry_after)
             if result.backend_unavailable:
-                return JSONResponse(
+                return rate_headers, JSONResponse(
                     status_code=503,
                     content={"detail": "Rate-limit service unavailable; retry shortly"},
                     headers=rate_headers,
                 )
-            return JSONResponse(
+            return rate_headers, JSONResponse(
                 status_code=429,
                 content={"detail": "Rate limit exceeded; retry shortly"},
                 headers=rate_headers,
             )
 
-        response = await call_next(request)
-        for header, value in rate_headers.items():
-            response.headers[header] = value
-        return response
+        return rate_headers, None

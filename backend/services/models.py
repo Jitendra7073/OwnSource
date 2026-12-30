@@ -28,10 +28,8 @@ def rerank(query: str, candidates: list[dict], *, limit: int | None = None) -> l
     )
 
 
-@lru_cache(maxsize=6)
-def llm_by_name(model_name: str):
+def llm_by_name(model_name: str, *, max_output_tokens: int = 4096):
     from core.config import get_settings
-    from rag_pipeline.Augmentation import create_llm
 
     settings = get_settings()
     if settings.generation_kill_switch:
@@ -41,13 +39,15 @@ def llm_by_name(model_name: str):
         raise ValueError("Model name is required")
     if settings.allowed_llm_models and model not in settings.allowed_llm_models:
         raise ValueError(f"Model '{model}' is not in ALLOWED_LLM_MODELS allowlist")
-    result = create_llm(model)
-    result.timeout = 90
-    result.max_retries = 2
-    return result
+    return _cached_llm(model, max_output_tokens)
 
 
-@lru_cache(maxsize=1)
+@lru_cache(maxsize=6)
+def _cached_llm(model, max_output_tokens):
+    from rag_pipeline.Augmentation import create_llm
+    return create_llm(model, max_output_tokens)
+
+
 def llm():
     model = (os.getenv("GEMINI_MODEL") or "").strip()
     if not model:

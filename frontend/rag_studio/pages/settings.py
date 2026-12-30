@@ -126,16 +126,6 @@ def _preferences_card() -> rx.Component:
             ),
             rx.separator(),
             _setting_row(
-                "Smooth typing animation",
-                "Reveal new answers gradually in real time instead of showing them all at once.",
-                rx.switch(
-                    checked=AppState.typewriter_enabled,
-                    on_change=AppState.set_typewriter_enabled,
-                    color_scheme="orange",
-                ),
-            ),
-            rx.separator(),
-            _setting_row(
                 "Auto-select ready sources",
                 "Automatically include your ready documents and videos when you start chatting.",
                 rx.switch(

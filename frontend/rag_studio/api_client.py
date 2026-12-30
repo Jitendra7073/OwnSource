@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+from pathlib import Path
 import ssl
 from typing import Any
 from weakref import WeakKeyDictionary
@@ -61,15 +62,17 @@ def _friendly_error(response: httpx.Response) -> str:
         if isinstance(body, dict):
             raw = body.get("detail", "")
             if isinstance(raw, list):
-                detail = "; ".join(str(item.get("msg", item)) for item in raw)
+                detail = "; ".join(str(item.get("msg", "")) if isinstance(item, dict) else str(item) for item in raw)
             elif isinstance(raw, dict):
                 detail = str(raw.get("message") or raw.get("code") or "")
             else:
                 detail = str(raw)
     except Exception:
-        detail = (response.text or "").strip()[:240]
+        detail = ""
 
     code = response.status_code
+    if code >= 500:
+        detail = ""
     if code == 401:
         return detail or "Session expired or invalid. Please sign in again."
     if code == 404:
@@ -166,12 +169,12 @@ class RagBackendClient:
             return ApiResult(
                 ok=False,
                 status_code=0,
-                error=f"Cannot reach backend at {self.base_url}. Is the server running?",
+                error="Cannot reach the service. Please retry.",
             )
         except httpx.TimeoutException:
             return ApiResult(ok=False, status_code=0, error="Request timed out waiting for the backend.")
-        except Exception as exc:
-            return ApiResult(ok=False, status_code=0, error=f"Network error: {exc}")
+        except Exception:
+            return ApiResult(ok=False, status_code=0, error="Network error. Please retry.")
 
         rate = _extract_rate_limit(response.headers)
         if 200 <= response.status_code < 300:
@@ -425,25 +428,26 @@ class RagBackendClient:
         self,
         *,
         filename: str,
-        content: bytes,
+        content: Path,
         content_type: str,
         process_images: bool,
         chunk_size: int,
         chunk_overlap: int,
         oversize_mode: str = "reject",
     ) -> ApiResult:
-        return await self._request(
-            "POST",
-            "/v1/documents",
-            files={"file": (filename, content, content_type or "application/octet-stream")},
-            data={
-                "process_images": str(process_images).lower(),
-                "chunk_size": str(chunk_size),
-                "chunk_overlap": str(chunk_overlap),
-                "oversize_mode": oversize_mode,
-            },
-            timeout=180.0,
-        )
+        with content.open("rb") as stream:
+            return await self._request(
+                "POST",
+                "/v1/documents",
+                files={"file": (filename, stream, content_type or "application/octet-stream")},
+                data={
+                    "process_images": str(process_images).lower(),
+                    "chunk_size": str(chunk_size),
+                    "chunk_overlap": str(chunk_overlap),
+                    "oversize_mode": oversize_mode,
+                },
+                timeout=180.0,
+            )
 
     async def ingest_youtube(
         self,

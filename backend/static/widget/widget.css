@@ -289,7 +289,6 @@ body.is-mobile-full .wgt-panel {
   border-radius: var(--wgt-radius-bubble);
   font-size: 13.5px;
   line-height: 1.55;
-  word-wrap: break-word;
   overflow-wrap: anywhere;
 }
 
@@ -803,7 +802,7 @@ body.is-mobile-full .wgt-panel {
   border: 1px solid var(--wgt-input-border);
   background: var(--wgt-bot-bg);
   text-decoration: none;
-  color: var(--wgt-bot-text);
+  color: var(--wgt-bot-fg);
   transition: border-color 0.15s ease, opacity 0.15s ease;
 }
 
@@ -825,4 +824,20 @@ body.is-mobile-full .wgt-panel {
   line-height: 1.35;
   color: var(--wgt-muted);
   border-top: 1px solid var(--wgt-input-border);
+}
+
+.wgt-bubble table { display: block; overflow-x: auto; border-collapse: collapse; }
+.wgt-bubble th, .wgt-bubble td { padding: 6px; border: 1px solid var(--wgt-border); }
+@media (pointer: coarse) {
+  .wgt-textarea, .wgt-edit-ta { font-size: 16px; }
+  .wgt-act-btn, .wgt-menu-item, .wgt-retry-btn { min-width: 44px; min-height: 44px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

@@ -13,6 +13,9 @@ Security invariants:
 from __future__ import annotations
 
 import hashlib
+import secrets
+from uuid import UUID
+from functools import lru_cache
 import html
 import json
 import logging
@@ -74,6 +77,7 @@ class VisitorMessageRequest(BaseModel):
 # Helpers
 # ---------------------------------------------------------------------------
 
+@lru_cache(maxsize=8)
 def _load_static_file(filename: str) -> tuple[bytes, str]:
     path = STATIC_WIDGET_DIR / filename
     if not path.is_file():
@@ -96,6 +100,61 @@ def _get_cached_public_widget(public_id: str) -> dict | None:
     else:
         widget_cache.set_missing(public_id, ttl_sec=10)
     return row
+
+
+@lru_cache(maxsize=1)
+def _asset_tokens():
+    from redis import Redis
+    return Redis.from_url(get_settings().redis_cache_url, socket_connect_timeout=1, socket_timeout=1)
+
+
+def _public_assets(bundle, assets):
+    from redis.exceptions import RedisError
+
+    result = []
+    for asset in assets or []:
+        token = "wta_" + secrets.token_urlsafe(32)
+        claims = [bundle["public_id"], str(bundle["active_release_id"]), bundle["security_epoch"], asset["asset_id"]]
+        try:
+            _asset_tokens().setex("rag:wasset:" + token, 300, json.dumps(claims))
+        except RedisError:
+            break
+        result.append({
+            "title": asset["title"], "page": asset.get("page"),
+            "url": f"{get_settings().public_api_base_url}/v1/widget/assets/{token}",
+        })
+    return result
+
+
+@router.get("/v1/widget/assets/{token}")
+def public_asset(token: str):
+    from db import repository
+    from services.asset_enrichment import _download_asset_bytes
+
+    _require_public_widgets_enabled()
+    missing = HTTPException(404, "Visual unavailable")
+    if len(token) != 47 or not token.startswith("wta_"):
+        raise missing
+    raw = _asset_tokens().get("rag:wasset:" + token)
+    if not raw:
+        raise missing
+    public_id, release, epoch, asset_id = json.loads(raw)
+    widget = widget_repository.get_public_widget_record(public_id)
+    if not _is_widget_live(widget) or str(widget["active_release_id"]) != release or widget["security_epoch"] != epoch:
+        raise missing
+    owner = widget["owner_id"]
+    rows = repository.get_assets_by_ids(owner, [UUID(asset_id)], public_only=True)
+    if not rows or rows[0]["document_id"] not in widget_repository.get_active_widget_document_ids(widget["id"], owner):
+        raise missing
+    mime = rows[0]["mime_type"]
+    if mime not in {"image/png", "image/jpeg", "image/webp"}:
+        raise missing
+    data = _download_asset_bytes(owner, rows[0])
+    if not data:
+        raise missing
+    return Response(data, media_type=mime, headers={
+        "Content-Security-Policy": "sandbox", "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+    })
 
 
 def _is_widget_live(record: dict | None) -> bool:
@@ -466,6 +525,10 @@ def create_visitor_session(
 
     try:
         parent_origin = normalize_exact_origin(body.parent_origin)
+        # The iframe sends its own origin. Its parent is independently constrained by frame-ancestors.
+        caller = normalize_exact_origin(request.headers.get("origin", ""))
+        if caller not in {parent_origin, normalize_exact_origin(get_settings().public_widget_base_url)}:
+            raise HTTPException(403, "Invalid widget request origin")
     except ValueError as exc:
         raise HTTPException(403, f"Invalid embedding origin: {exc}") from None
 
@@ -577,7 +640,7 @@ def send_visitor_message(
     pub_appearance = pub_cfg.get("appearance") if isinstance(pub_cfg, dict) else {}
     show_images = bool(pub_appearance.get("show_images", True)) if isinstance(pub_appearance, dict) else True
     clean_idem = (idempotency_key or "").strip()[:128]
-    idem_scope = f"widget_msg:{bundle['session_id']}"
+    idem_scope = f"widget_msg_v2:{bundle['session_id']}"
     idem_hash = request_payload_hash(body.message)
     accepts_sse = body.stream or "text/event-stream" in (request.headers.get("accept") or "").lower()
     if clean_idem and accepts_sse:
@@ -626,7 +689,7 @@ def send_visitor_message(
                 ):
                     if event_name == "done" and isinstance(payload, dict):
                         safe_sources = payload.get("sources") or []
-                        safe_assets = (payload.get("assets") or []) if show_images else []
+                        safe_assets = _public_assets(bundle, payload.get("assets")) if show_images else []
                         answer_text = payload.get("answer") or ""
                         saved = widget_repository.append_session_message(
                             thread_id,
@@ -647,8 +710,7 @@ def send_visitor_message(
                         )
                     elif event_name == "meta" and isinstance(payload, dict):
                         meta_payload = dict(payload)
-                        if not show_images:
-                            meta_payload["assets"] = []
+                        meta_payload["assets"] = _public_assets(bundle, payload.get("assets")) if show_images else []
                         yield _sse_event(event_name, meta_payload)
                     elif event_name == "error" and isinstance(payload, dict):
                         err_msg = payload.get("detail") or "Something went wrong. Please retry."
@@ -733,7 +795,7 @@ def send_visitor_message(
                 else:
                     answer_text = validation.text
                     safe_sources = sanitize_public_sources(result.get("sources") or [])
-                    safe_assets = (result.get("assets") or []) if show_images else []
+                    safe_assets = _public_assets(bundle, result.get("assets")) if show_images else []
                     saved_prov = list(result.get("source_provenance") or [])
 
             saved = widget_repository.append_session_message(

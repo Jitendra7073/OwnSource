@@ -29,7 +29,8 @@ def _load_cross_encoder(model_name: str):
             from sentence_transformers import CrossEncoder
 
             logger.info("Loading cross-encoder reranker model=%s", model_name)
-            model = CrossEncoder(model_name, device="cpu")
+            from scripts.prewarm_models import MODEL_REVISIONS
+            model = CrossEncoder(model_name, device="cpu", revision=MODEL_REVISIONS.get(model_name))
             _reranker_model = model
             _reranker_model_name = model_name
             _reranker_unavailable = False

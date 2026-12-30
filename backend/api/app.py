@@ -22,9 +22,9 @@ async def lifespan(app: FastAPI):
     settings = get_settings()
     if settings.rate_limit_backend == "redis" and settings.redis_url:
         revocation_store.configure_redis(settings.redis_url)
-    if settings.fetch_cache_enabled and settings.fetch_cache_backend in {"auto", "redis"} and settings.redis_url:
+    if settings.fetch_cache_enabled and settings.fetch_cache_backend in {"auto", "redis"} and settings.redis_cache_url:
         if settings.fetch_cache_backend == "redis" or settings.rate_limit_backend == "redis":
-            fetch_cache.configure_redis(settings.redis_url)
+            fetch_cache.configure_redis(settings.redis_cache_url)
     if not settings.supabase_url or not settings.supabase_anon_key:
         logger.warning("SUPABASE_URL / SUPABASE_ANON_KEY not set — auth endpoints will return 503 until configured.")
     yield
@@ -59,6 +59,11 @@ def _allowed_cors_origins() -> list[str]:
 
 def _configure_logging() -> None:
     """Ensure metadata-only retrieval telemetry INFO logs appear under uvicorn."""
+    audit = logging.getLogger("rag.security.audit")
+    if not audit.handlers:
+        audit.addHandler(logging.StreamHandler())
+    audit.setLevel(logging.INFO)
+    audit.propagate = False
     target = logging.getLogger("services.rag_service")
     target.setLevel(logging.INFO)
     if not logging.getLogger().handlers and not target.handlers:
@@ -77,7 +82,7 @@ def create_app() -> FastAPI:
         CORSMiddleware,
         allow_origins=_allowed_cors_origins(),
         allow_credentials=False,
-        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+        allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type", "X-Widget-Session", "X-CSRF-Token", "Idempotency-Key", "Accept"],
         expose_headers=["X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset", "Retry-After", "ETag", "X-Cache"],
         max_age=600,

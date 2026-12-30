@@ -43,13 +43,11 @@ def dispatch_once():
             "ORDER BY j.created_at LIMIT 20 FOR UPDATE OF j SKIP LOCKED"
         ).fetchall()
         for job in jobs:
-            # If publishing or the commit fails, a later pass can safely redeliver.
-            # Durable jobs are redelivered every minute while queued. Expire old
-            # delivery envelopes so a long parse cannot leave hours of runnable
-            # duplicates ahead of newer jobs. This never expires the DB job or
-            # interrupts a task that has already started.
-            celery_app.send_task("rag.ingest", args=[str(job["id"])], retry=False, expires=120)
             connection.execute("UPDATE jobs SET dispatched_at=now() WHERE id=%s", (job["id"],))
+
+    # Unconsumed claims become eligible again after 60 seconds.
+    for job in jobs:
+        celery_app.send_task("rag.ingest", args=[str(job["id"])], retry=False, expires=120)
 
 
 def dispatch_enrichment_once():
@@ -84,20 +82,20 @@ def dispatch_enrichment_once():
             "ORDER BY created_at LIMIT 20 FOR UPDATE SKIP LOCKED"
         ).fetchall()
         for row in due_docs:
-            celery_app.send_task(
-                "rag.enrich_assets",
-                args=[str(row["id"])],
-                queue="enrich",
-                retry=False,
-                expires=120,
-            )
             connection.execute(
                 "UPDATE documents SET asset_enrichment_dispatched_at=now() WHERE id=%s",
                 (row["id"],),
             )
 
 
+    for row in due_docs:
+        celery_app.send_task("rag.enrich_assets", args=[str(row["id"])], queue="enrich", retry=False, expires=120)
+
+
 def main():
+    from pathlib import Path
+    from workers.celery_app import configure_worker_cache
+    configure_worker_cache()
     from workers.bulk_deletion_worker import has_active_bulk_work, run_bulk_worker_tick
     from workers.deletion_worker import process_due_deletion_jobs
 
@@ -122,11 +120,22 @@ def main():
             logger.exception("Bulk deletion worker tick failed; operations remain durable")
 
         # Periodically retry durable storage cleanup manifests (F07) even when no bulk op is active.
-        if not bulk_busy and tick % 6 == 0:
+        if tick % 6 == 0:
             try:
                 process_due_deletion_jobs(limit=10)
             except Exception:
                 logger.exception("Deletion cleanup pass failed; manifests remain pending")
+        if tick % 100 == 0:
+            try:
+                with pool().connection() as connection:
+                    connection.execute(
+                        "DELETE FROM revoked_sessions WHERE expires_at <= now() AND digest IN "
+                        "(SELECT digest FROM revoked_sessions WHERE expires_at <= now() "
+                        "ORDER BY expires_at LIMIT 1000)"
+                    )
+            except Exception:
+                logger.exception("Expired session cleanup failed")
+        Path("/tmp/dispatcher.heartbeat").touch()
         tick += 1
         time.sleep(0.5 if bulk_busy else 3.0)
 

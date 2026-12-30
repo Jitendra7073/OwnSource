@@ -48,7 +48,7 @@ def _file_tile_visual(item: StagedUploadFile, icon_size: int = 30) -> rx.Compone
         (
             "image",
             rx.image(
-                src=rx.get_upload_url(item.preview_url),
+                src=item.preview_url,
                 width="100%",
                 height="100%",
                 object_fit="cover",
@@ -162,7 +162,7 @@ def _staged_file_tile(item: StagedUploadFile, *, full_width: bool = False) -> rx
             padding="0",
             z_index="2",
             cursor="pointer",
-            on_click=[AppState.remove_staged_upload(item.id), rx.stop_propagation],
+            on_click=AppState.remove_staged_upload(item.id).stop_propagation,
         ),
         class_name="rag-upload-tile",
         position="relative",
@@ -365,7 +365,7 @@ def _upload_preview_modal() -> rx.Component:
                             "image",
                             rx.center(
                                 rx.image(
-                                    src=rx.get_upload_url(item.preview_url),
+                                    src=item.preview_url,
                                     max_height="60vh",
                                     max_width="100%",
                                     object_fit="contain",
@@ -383,7 +383,8 @@ def _upload_preview_modal() -> rx.Component:
                             "pdf",
                             rx.box(
                                 rx.el.iframe(
-                                    src=rx.get_upload_url(item.preview_url),
+                                    referrer_policy="no-referrer",
+                                    src=item.preview_url,
                                     title=item.name,
                                     width="100%",
                                     height="600px",
@@ -768,6 +769,7 @@ def document_upload_page() -> rx.Component:
                 max_width="520px",
             ),
             open=AppState.oversize_dialog_open,
+            on_open_change=AppState.on_oversize_open_change,
         ),
         spacing="5",
         width="100%",

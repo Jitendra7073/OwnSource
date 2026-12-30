@@ -20,6 +20,7 @@ from core.output_guard import (
     validate_citation_snippet,
     validate_output_text,
 )
+from rag_pipeline.Generation import generate_answer
 from core.policy import build_source_provenance, filter_authorized_history
 from db import repository
 
@@ -317,7 +318,6 @@ def prepare_context_with_queries(
         format_conversation_history,
         parse_rewrite_with_queries,
     )
-    from rag_pipeline.Generation import generate_answer
 
     if recent_messages is None:
         if not thread_id:
@@ -901,6 +901,17 @@ def _invoke_llm_with_resilience(primary_llm, prompt, *, stream: bool) -> str:
     raise last_exc
 
 
+def _answer_provenance(sources, assets, versions):
+    rows = list(sources)
+    for asset in assets:
+        doc_id = str(asset["document_id"])
+        if doc_id not in versions:
+            raise HTTPException(409, "Document changed during retrieval")
+        content, policy = versions[doc_id]
+        rows.append({"document_id": doc_id, "content_version": content, "policy_version": policy})
+    return build_source_provenance(rows)
+
+
 def run_rag_answer(
     owner_id: UUID,
     question: str,
@@ -916,7 +927,6 @@ def run_rag_answer(
 ) -> dict:
     """Execute full synchronous Conversational RAG turn with fail-closed validation gates."""
     from services.models import llm
-    from rag_pipeline.Generation import generate_answer
 
     if get_settings().generation_kill_switch:
         raise HTTPException(503, "Answer generation is temporarily paused")
@@ -938,16 +948,15 @@ def run_rag_answer(
         logger.exception("LLM initialization failed")
         raise HTTPException(503, "Model provider is not configured") from None
 
+    versions = repository.get_document_versions_map(owner_id, document_ids) if document_ids else {}
     intent, standalone_query, history_text, rewritten_display, extra_queries = prepare_context_with_queries(
         owner_id,
         question,
         thread_id,
         llm_model=llm_model,
         recent_messages=recent_messages,
-        authorized_doc_versions=repository.get_document_versions_map(owner_id, document_ids)
-        if hasattr(repository, "get_document_versions_map") and document_ids
-        else ({} if public_channel else None),
-        strict_provenance=public_channel,
+        authorized_doc_versions=versions,
+        strict_provenance=True,
     )
 
     if intent == "needs_rag":
@@ -1002,7 +1011,7 @@ def run_rag_answer(
                 "answer": f"Here are the matching visual assets found in the selected documents: {asset_list_desc}.",
                 "sources": [],
                 "assets": fallback_assets,
-                "source_provenance": [{"kind": "no_source"}],
+                "source_provenance": _answer_provenance([], fallback_assets, versions),
                 "rewritten_query": rewritten_display,
                 "intent": intent,
             }
@@ -1070,7 +1079,7 @@ def run_rag_answer(
         except Exception:
             logger.warning("Asset signing failed; returning answer without visual attachments", exc_info=True)
 
-    prov = build_source_provenance(sources)
+    prov = _answer_provenance(sources, matched_assets, versions)
     if not prov and intent == "chitchat":
         prov = [{"kind": "no_source"}]
     answer_text = _clean_internal_asset_tags(validation.text, matched_assets)
@@ -1127,16 +1136,15 @@ def iter_rag_answer_chunks(
         return
 
     yield "progress", {"stage": "retrieving"}
+    versions = repository.get_document_versions_map(owner_id, document_ids) if document_ids else {}
     intent, standalone_query, history_text, rewritten_display, extra_queries = prepare_context_with_queries(
         owner_id,
         question,
         thread_id,
         llm_model=llm_model,
         recent_messages=recent_messages,
-        authorized_doc_versions=repository.get_document_versions_map(owner_id, document_ids)
-        if hasattr(repository, "get_document_versions_map") and document_ids
-        else ({} if public_channel else None),
-        strict_provenance=public_channel,
+        authorized_doc_versions=versions,
+        strict_provenance=True,
     )
 
     if intent == "needs_rag":
@@ -1196,7 +1204,7 @@ def iter_rag_answer_chunks(
             msg = f"Here are the matching visuals from your documents: {asset_list_desc}."
             yield "meta", {"sources": [], "assets": fallback_assets, "intent": intent}
             yield "token", msg
-            yield "done", {"answer": msg, "sources": [], "assets": fallback_assets, "source_provenance": [{"kind": "no_source"}], "intent": intent}
+            yield "done", {"answer": msg, "sources": [], "assets": fallback_assets, "source_provenance": _answer_provenance([], fallback_assets, versions), "intent": intent}
             return
         context = format_sources_context(sources)
     else:
@@ -1232,7 +1240,7 @@ def iter_rag_answer_chunks(
         yield "error", {"detail": validation.text}
         return
 
-    safe_sources = sanitize_public_sources(sources)
+    safe_sources = sanitize_public_sources(sources) if public_channel else sources
     safe_assets: list[dict] = []
     if intent == "needs_rag" and document_ids:
         try:
@@ -1256,7 +1264,7 @@ def iter_rag_answer_chunks(
         "rewritten_query": None if public_channel else rewritten_display,
     }
     yield "token", approved_answer
-    prov = build_source_provenance(sources)
+    prov = _answer_provenance(sources, safe_assets, versions)
     if not prov and intent == "chitchat":
         prov = [{"kind": "no_source"}]
     yield "done", {

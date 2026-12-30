@@ -54,13 +54,11 @@ def enrich_assets(document_id: str) -> None:
             stats = enrich_document_assets(doc["owner_id"], doc_id)
             total = int(stats.get("total") or 0)
             failed = int(stats.get("failed") or 0)
-            enriched = int(stats.get("enriched") or 0)
-            skipped = int(stats.get("skipped") or 0)
 
             # Complete when nothing failed (including total==0 or DLP-skipped rows).
-            if failed == 0 or (enriched > 0 and enriched + skipped + failed == total and failed < total):
+            if failed == 0:
                 next_state = "ready"
-                err_msg = None if failed == 0 else f"{failed}/{total} asset(s) could not be enriched"
+                err_msg = None
             else:
                 next_state = "failed" if attempts >= _MAX_ENRICHMENT_ATTEMPTS else "pending"
                 err_msg = f"Asset enrichment failed for {failed}/{total} visual(s)"
@@ -71,7 +69,7 @@ def enrich_assets(document_id: str) -> None:
                     "asset_enrichment_state=%s, "
                     "asset_enrichment_error=%s, "
                     "asset_enrichment_dispatched_at=CASE WHEN %s='pending' THEN NULL ELSE asset_enrichment_dispatched_at END, "
-                    "asset_enrichment_available_at=CASE WHEN %s='pending' THEN now()+interval '60 seconds' ELSE asset_enrichment_available_at END "
+                    "asset_enrichment_available_at=CASE WHEN %s='pending' THEN now()+(30 * asset_enrichment_attempts + random()*15)*interval '1 second' ELSE asset_enrichment_available_at END "
                     "WHERE id=%s AND asset_enrichment_attempts=%s AND asset_enrichment_state='running'",
                     (next_state, err_msg, next_state, next_state, doc_id, attempts),
                 )
@@ -85,7 +83,7 @@ def enrich_assets(document_id: str) -> None:
                     "asset_enrichment_state=%s, "
                     "asset_enrichment_error=%s, "
                     "asset_enrichment_dispatched_at=NULL, "
-                    "asset_enrichment_available_at=now()+interval '60 seconds' "
+                    "asset_enrichment_available_at=now()+(30 * asset_enrichment_attempts + random()*15)*interval '1 second' "
                     "WHERE id=%s AND asset_enrichment_attempts=%s AND asset_enrichment_state='running'",
                     (next_state, f"{type(exc).__name__}: enrichment failed", doc_id, attempts),
                 )

@@ -265,6 +265,22 @@
         i++;
         continue;
       }
+      if (line.includes("|") && /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(lines[i + 1] || "")) {
+        var table = document.createElement("table");
+        var first = i;
+        while (i < lines.length && lines[i].includes("|")) {
+          var tr = document.createElement("tr");
+          lines[i].trim().replace(/^\||\|$/g, "").split("|").forEach(function (cell) {
+            var td = document.createElement(i === first ? "th" : "td");
+            appendInline(td, cell.trim());
+            tr.appendChild(td);
+          });
+          table.appendChild(tr);
+          i += i === first ? 2 : 1;
+        }
+        container.appendChild(table);
+        continue;
+      }
       var heading = line.match(/^(#{1,4})\s+(.+)$/);
       if (heading) {
         var tag = "h" + heading[1].length;
@@ -469,7 +485,7 @@
 
   function setOpen(nextOpen) {
     state.isOpen = Boolean(nextOpen);
-    if (autoOpenTimer && state.isOpen) {
+    if (autoOpenTimer) {
       clearTimeout(autoOpenTimer);
       autoOpenTimer = null;
     }
@@ -477,9 +493,10 @@
     render();
     syncParentState();
     if (state.isOpen && textareaEl && !isPreview) {
-      setTimeout(function () {
-        try { textareaEl.focus(); } catch (_) {}
-      }, 60);
+      textareaEl.focus();
+    } else if (!state.isOpen) {
+      var launcher = document.querySelector(".wgt-launcher");
+      if (launcher) launcher.focus();
     }
   }
 
@@ -529,8 +546,12 @@
         }
       }, 1800);
     };
+    function failed() {
+      state.errorBanner = "Copy failed. Select the text and copy it manually.";
+      renderMessages();
+    }
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(String(text || "")).then(done).catch(done);
+      navigator.clipboard.writeText(String(text || "")).then(done).catch(failed);
     } else {
       try {
         var ta = document.createElement("textarea");
@@ -539,10 +560,10 @@
         ta.style.opacity = "0";
         document.body.appendChild(ta);
         ta.select();
-        document.execCommand("copy");
-        document.body.removeChild(ta);
-      } catch (_) {}
-      done();
+        if (document.execCommand("copy")) done();
+        else failed();
+      } catch (_) { failed(); }
+      finally { if (ta) ta.remove(); }
     }
   }
 
@@ -555,6 +576,7 @@
 
   document.addEventListener("keydown", function (ev) {
     if (ev.key === "Escape" && state.menuOpenId) {
+      ev.preventDefault();
       state.menuOpenId = "";
       renderMessages();
     }
@@ -680,8 +702,8 @@
     var editBtn = document.createElement("button");
     editBtn.type = "button";
     editBtn.className = "wgt-act-btn";
-    editBtn.title = "Edit & re-run";
-    editBtn.setAttribute("aria-label", "Edit & re-run");
+    editBtn.title = "Edit as new question";
+    editBtn.setAttribute("aria-label", "Edit as new question");
     editBtn.appendChild(createSvg(ICONS.pencil, 13));
     editBtn.addEventListener("click", function () {
       state.editingId = msg.id;
@@ -792,9 +814,9 @@
       var retryItem = document.createElement("button");
       retryItem.type = "button";
       retryItem.className = "wgt-menu-item";
-      retryItem.disabled = state.sending;
+      retryItem.disabled = state.sending || isPreview || !!(textareaEl && textareaEl.value.trim());
       retryItem.appendChild(createSvg(ICONS.refresh, 13));
-      retryItem.appendChild(document.createTextNode("Retry"));
+      retryItem.appendChild(document.createTextNode("Reuse question"));
       retryItem.addEventListener("click", function () {
         state.menuOpenId = "";
         var q = "";
@@ -802,8 +824,12 @@
           if (state.messages[j].role === "user") { q = state.messages[j].content; break; }
         }
         if (!q || isPreview) { renderMessages(); return; }
-        state.messages = state.messages.slice(0, msgIdx);
-        submitMessage(q);
+        renderMessages();
+        if (textareaEl && !textareaEl.value.trim()) {
+          textareaEl.value = q;
+          textareaEl.dispatchEvent(new Event("input"));
+        }
+        if (textareaEl) textareaEl.focus();
       });
       menu.appendChild(retryItem);
 
@@ -891,7 +917,8 @@
         var saveBtn = document.createElement("button");
         saveBtn.type = "button";
         saveBtn.className = "wgt-edit-save-btn";
-        saveBtn.textContent = "Save & re-run";
+        saveBtn.textContent = isPreview ? "Save" : "Send as new question";
+        saveBtn.disabled = state.sending;
         (function (idx, mid) {
           saveBtn.addEventListener("click", function () {
             var nextText = String(state.editingText || "").trim();
@@ -903,7 +930,6 @@
               renderMessages();
               return;
             }
-            state.messages = state.messages.slice(0, idx);
             submitMessage(nextText);
           });
         })(i, msg.id);
@@ -1376,8 +1402,9 @@
       botMsg.error = (err && err.name === "AbortError")
         ? "Request timed out. Please retry."
         : (err && err.message ? err.message : "Network error. Please retry.");
-      state.lastFailedPrompt = text;
+      botMsg.content = "";
     }).finally(function () {
+      if (botMsg.error) state.lastFailedPrompt = text;
       if (timeoutId) clearTimeout(timeoutId);
       state.sending = false;
       if (sendBtnEl) sendBtnEl.disabled = !textareaEl || !textareaEl.value.trim();
@@ -1388,45 +1415,34 @@
   function readSseStream(reader, botMsg) {
     var decoder = new TextDecoder();
     var buffer = "";
-    var activeBubble = null;
-    var rafScheduled = false;
-
-    function flushActiveBubble() {
-      rafScheduled = false;
-      if (!activeBubble && messagesEl) {
-        var bubbles = messagesEl.querySelectorAll(".wgt-msg-assistant .wgt-bubble");
-        if (bubbles.length) activeBubble = bubbles[bubbles.length - 1];
-      }
-      if (activeBubble) {
-        renderMarkdown(activeBubble, botMsg.content);
-        if (stickToBottom && messagesEl) messagesEl.scrollTop = messagesEl.scrollHeight;
-      } else {
-        renderMessages();
-      }
-    }
+    var updateTimer;
+    var completed = false;
 
     function scheduleBubbleUpdate() {
-      if (rafScheduled) return;
-      rafScheduled = true;
-      if (typeof window.requestAnimationFrame === "function") {
-        window.requestAnimationFrame(flushActiveBubble);
-      } else {
-        setTimeout(flushActiveBubble, 16);
-      }
+      if (updateTimer) return;
+      updateTimer = setTimeout(function () {
+        updateTimer = null;
+        if (!messagesEl || !state.sending) return;
+        var bubbles = messagesEl.querySelectorAll(".wgt-msg-assistant .wgt-bubble");
+        var bubble = bubbles[bubbles.length - 1];
+        if (bubble) bubble.textContent = botMsg.content;
+        if (stickToBottom) messagesEl.scrollTop = messagesEl.scrollHeight;
+      }, 80);
     }
 
     function processBlock(block) {
       var eventName = "message";
-      var dataLine = "";
+      var dataLines = [];
       var lines = block.split("\n");
       for (var i = 0; i < lines.length; i++) {
         var line = lines[i].replace(/\r$/, "");
         if (line.indexOf("event:") === 0) {
           eventName = line.slice(6).trim();
         } else if (line.indexOf("data:") === 0) {
-          dataLine += line.slice(5).trim();
+          dataLines.push(line.slice(5).replace(/^ /, ""));
         }
       }
+      var dataLine = dataLines.join("\n");
       if (!dataLine) return;
       var payload;
       try { payload = JSON.parse(dataLine); } catch (_) { return; }
@@ -1442,12 +1458,15 @@
         botMsg.content += payload.text || "";
         scheduleBubbleUpdate();
       } else if (eventName === "done") {
+        completed = true;
         botMsg.pending = false;
         if (payload.id) botMsg.id = payload.id;
         if (typeof payload.answer === "string") botMsg.content = payload.answer;
         if (Array.isArray(payload.sources)) botMsg.sources = payload.sources;
         if (Array.isArray(payload.assets)) botMsg.assets = payload.assets;
       } else if (eventName === "error") {
+        completed = true;
+        botMsg.content = "";
         botMsg.pending = false;
         botMsg.error = payload.detail || "Response generation failed.";
       }
@@ -1456,11 +1475,14 @@
     function pump() {
       return reader.read().then(function (res) {
         if (res.done) {
+          buffer += decoder.decode();
           if (buffer.trim()) processBlock(buffer);
+          if (!completed) throw new Error("Response interrupted. Please retry.");
           botMsg.pending = false;
           return;
         }
         buffer += decoder.decode(res.value, { stream: true });
+        buffer = buffer.replace(/\r\n/g, "\n");
         var idx;
         while ((idx = buffer.indexOf("\n\n")) !== -1) {
           var block = buffer.slice(0, idx);
@@ -1470,7 +1492,7 @@
         return pump();
       });
     }
-    return pump();
+    return pump().finally(function () { clearTimeout(updateTimer); });
   }
 
   // ---------------------------------------------------------------------------
@@ -1526,7 +1548,7 @@
   });
 
   window.addEventListener("keydown", function (e) {
-    if (e.key === "Escape" && state.isOpen && !isPreview) {
+    if (e.key === "Escape" && !e.defaultPrevented && state.isOpen && !isPreview) {
       setOpen(false);
     }
   });

@@ -171,7 +171,7 @@ def _shared_bulk_confirm_dialog() -> rx.Component:
                         rx.hstack(rx.icon("trash-2", size=14), rx.text("Move to Trash"), spacing="2", align="center"),
                     ),
                     color_scheme="red",
-                    variant=rx.cond(is_perm, "solid", "solid"),
+                    variant="solid",
                     loading=AppState.bulk_submitting,
                     disabled=AppState.bulk_submitting,
                     on_click=AppState.submit_bulk_delete,

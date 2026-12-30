@@ -48,6 +48,9 @@ FALLBACK_MODELS: list[tuple[str, str, list[str]]] = [
 ]
 
 
+MODEL_REVISIONS = {name: revision for name, revision, _ in PINNED_MODELS}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Pre-warm pinned Hugging Face models into HF_HOME.")
     parser.add_argument("--with-fallback", action="store_true", help="Include Unstructured PDF fallback models.")

@@ -101,7 +101,7 @@ def auth_callback_page() -> rx.Component:
         ),
         justify="center",
         align="start",
-        min_height="100vh",
+        min_height="var(--studio-height, 100vh)",
         width="100%",
         padding_x="20px",
         padding_top="12vh",

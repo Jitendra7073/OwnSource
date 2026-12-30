@@ -34,21 +34,21 @@ def client_identifier(
     return f"ip:{ip}"
 
 
-def sign_preview_token(document_id: UUID, owner_id: UUID, secret: str, *, ttl_sec: int = 300) -> tuple[str, int]:
-    """Sign a short-lived HMAC-SHA256 token scoped to `(document_id, owner_id, exp)`."""
+def sign_preview_token(document_id: UUID, owner_id: UUID, secret: str, *, asset_id: UUID | None = None, ttl_sec: int = 300) -> tuple[str, int]:
+    """Sign a short-lived HMAC-SHA256 token for one Studio file or asset."""
     if not secret:
         raise ValueError("Signing secret must be non-empty")
     exp = int(time.time()) + max(60, min(3600, ttl_sec))
-    payload = f"preview:{document_id}:{owner_id}:{exp}".encode("utf-8")
+    payload = f"preview:v2:studio:{document_id}:{owner_id}:{asset_id or 'file'}:{exp}".encode("utf-8")
     sig = hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
     return sig, exp
 
 
-def verify_preview_token(document_id: UUID, owner_id: UUID, exp: int, sig: str, secret: str) -> bool:
+def verify_preview_token(document_id: UUID, owner_id: UUID, exp: int, sig: str, secret: str, *, asset_id: UUID | None = None) -> bool:
     """Constant-time verification of a signed local preview URL token."""
-    if not secret or not sig or exp < int(time.time()):
+    if not secret or not sig or not sig.isascii() or exp <= int(time.time()):
         return False
-    payload = f"preview:{document_id}:{owner_id}:{exp}".encode("utf-8")
+    payload = f"preview:v2:studio:{document_id}:{owner_id}:{asset_id or 'file'}:{exp}".encode("utf-8")
     expected = hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
     return hmac.compare_digest(expected, sig)
 
@@ -94,7 +94,7 @@ def sign_selection_token(
 
 def verify_selection_token(token: str, owner_id: UUID, secret: str) -> dict | None:
     """Constant-time verification of a bulk selection scope token; returns claims or None."""
-    if not secret or not token or "." not in token or len(token) > 4096:
+    if not secret or not token or not token.isascii() or "." not in token or len(token) > 4096:
         return None
     body, _, sig_b64 = token.partition(".")
     if not body or not sig_b64 or "." in sig_b64:

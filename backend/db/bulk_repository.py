@@ -228,9 +228,9 @@ def create_bulk_operation(
             if clean_action == "move_to_trash":
                 snap_res = connection.execute(
                     "INSERT INTO bulk_operation_items ("
-                    "operation_id, document_id, state, expected_content_version, expected_policy_version, expected_deleted_at"
+                    "operation_id, document_id, document_name, state, expected_content_version, expected_policy_version, expected_deleted_at"
                     ") "
-                    "SELECT %s, d.id, 'pending', d.content_version, d.policy_version, d.deleted_at "
+                    "SELECT %s, d.id, d.name, 'pending', d.content_version, d.policy_version, d.deleted_at "
                     "FROM documents d "
                     "WHERE d.owner_id=%s AND d.id=ANY(%s) AND d.deleted_at IS NULL "
                     "ORDER BY d.id ASC",
@@ -239,9 +239,9 @@ def create_bulk_operation(
             else:
                 snap_res = connection.execute(
                     "INSERT INTO bulk_operation_items ("
-                    "operation_id, document_id, state, expected_content_version, expected_policy_version, expected_deleted_at"
+                    "operation_id, document_id, document_name, state, expected_content_version, expected_policy_version, expected_deleted_at"
                     ") "
-                    "SELECT %s, d.id, 'pending', d.content_version, d.policy_version, d.deleted_at "
+                    "SELECT %s, d.id, d.name, 'pending', d.content_version, d.policy_version, d.deleted_at "
                     "FROM documents d "
                     "WHERE d.owner_id=%s AND d.id=ANY(%s) AND d.deleted_at IS NOT NULL "
                     "ORDER BY d.id ASC",
@@ -360,15 +360,17 @@ def create_bulk_operation(
             # Set-based frozen snapshot inside the same transaction (zero Python memory fan-out).
             snap_res = connection.execute(
                 "INSERT INTO bulk_operation_items ("
-                "operation_id, document_id, state, expected_content_version, expected_policy_version, expected_deleted_at"
+                "operation_id, document_id, document_name, state, expected_content_version, expected_policy_version, expected_deleted_at"
                 ") "
-                "SELECT %s, d.id, 'pending', d.content_version, d.policy_version, d.deleted_at "
+                "SELECT %s, d.id, d.name, 'pending', d.content_version, d.policy_version, d.deleted_at "
                 f"FROM documents d {where} "
                 "ORDER BY d.id ASC "
                 "LIMIT %s",
-                (op_id, *params, max_targets),
+                (op_id, *params, max_targets + 1),
             )
             total_count = int(snap_res.rowcount or 0)
+            if total_count != current_count:
+                raise BulkOperationError("SELECTION_CHANGED", "Selection changed. Review and confirm again.", 409)
             if total_count == 0:
                 connection.rollback()
                 raise BulkOperationError(
@@ -437,7 +439,7 @@ def list_bulk_operation_items(
             params.append(after_document_id)
         params.append(safe_limit)
         rows = connection.execute(
-            "SELECT boi.document_id, d.name AS document_name, boi.state, boi.error_code, "
+            "SELECT boi.document_id, COALESCE(d.name, boi.document_name) AS document_name, boi.state, boi.error_code, "
             "boi.error_message, boi.attempts, boi.deletion_job_id, boi.updated_at "
             "FROM bulk_operation_items boi "
             "LEFT JOIN documents d ON d.id = boi.document_id "
@@ -458,6 +460,8 @@ def retry_failed_bulk_operation(owner_id: UUID, operation_id: UUID) -> dict | No
         ).fetchone()
         if not op:
             return None
+        if op["state"] not in ("failed", "completed_with_errors"):
+            return _serialize_operation(op)
         # Re-queue failed items whose deletion_job also failed (or had no deletion_job yet).
         failed_with_jobs = connection.execute(
             "SELECT boi.document_id, boi.deletion_job_id "

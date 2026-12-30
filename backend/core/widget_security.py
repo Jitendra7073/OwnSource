@@ -151,9 +151,7 @@ def normalize_origin_rule(raw: str) -> tuple[str, str, bool]:
     normalized = normalize_exact_origin(text)
     is_dev = is_localhost_origin(normalized)
     if not is_dev and normalized.startswith("http://"):
-        # Allow http only for explicit dev/local hostnames or exact non-wildcard opt-in.
-        # Keep exact check strict; production guidance strongly recommends https://.
-        pass
+        raise ValueError("Non-local widget origins require HTTPS")
     return normalized, "exact", is_dev
 
 
@@ -206,13 +204,10 @@ def is_origin_allowed(
     if is_localhost_origin(normalized):
         if not allow_localhost_dev:
             return False
-        # Still check explicit dev rules if present; otherwise allow_localhost_dev permits localhost:*
-        for rule in origin_rules:
-            if not rule.get("is_enabled", True):
-                continue
-            if origin_matches_rule(normalized, str(rule.get("origin_pattern", "")), str(rule.get("match_type", "exact"))):
-                return True
-        return True
+        if not any(r.get("is_dev") for r in origin_rules):
+            return normalized.startswith(("http://localhost:", "http://127.0.0.1:")) or normalized in {"http://localhost", "http://127.0.0.1"}
+    elif normalized.startswith("http://"):
+        return False
 
     for rule in origin_rules:
         if not rule.get("is_enabled", True):
@@ -263,7 +258,7 @@ def build_frame_ancestors_csp(
         if mt == match_type:
             _add(norm)
 
-    if allow_localhost_dev:
+    if allow_localhost_dev and not any(r.get("is_dev") for r in origin_rules):
         _add("http://localhost:*")
         _add("http://127.0.0.1:*")
 

@@ -17,6 +17,7 @@ from api.schemas import (
     AuthSignupRequest,
 )
 from core.audit import emit_audit_event
+from core.auth import verify_supabase_token
 from core.config import get_settings
 from core.session_store import (
     CSRF_COOKIE_NAME,
@@ -228,16 +229,15 @@ def refresh_session(body: AuthRefreshRequest, response: Response):
     if resp.status_code >= 400:
         raise HTTPException(401, "Session expired; please sign in again")
     formatted = _format_session_response(resp.json())
+    verify_supabase_token(formatted["access_token"])
     _attach_session_cookies(response, formatted)
     return formatted
 
 
 @router.post("/logout")
 def logout(response: Response, user: CurrentUser, token: str = Depends(raw_bearer_token)):
-    # F11: Revoke immediately locally/in Redis so the JWT cannot replay before natural expiry.
-    revocation_store.revoke(token, expires_at=user.expires_at or None)
-    if user.session_id:
-        revocation_store.revoke(f"sid:{user.session_id}", expires_at=user.expires_at or None)
+    session = f"sid:{user.session_id}" if user.session_id else ""
+    revocation_store.revoke(token, session, expires_at=user.expires_at or None)
     _clear_session_cookies(response)
     emit_audit_event("auth_logout_revoked", decision="allow", tenant_id=user.user_id, rule_id="SESSION_REVOKED")
     resp = _proxy_post("/auth/v1/logout?scope=local", {}, bearer=token)
@@ -279,9 +279,13 @@ def oauth_authorize_url(
         or (cb_parts.hostname or "").lower() != (base_parts.hostname or "").lower()
         or _effective_port(cb_parts) != _effective_port(base_parts)
         or cb_parts.path != "/auth/callback"
+        or cb_parts.query
+        or cb_parts.fragment
     ):
         raise HTTPException(400, "Invalid redirect_to origin")
 
+    state = secrets.token_urlsafe(32)
+    callback = f"{callback}?state={state}"
     code_verifier = secrets.token_urlsafe(64)[:96]
     challenge_digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
     code_challenge = base64.urlsafe_b64encode(challenge_digest).rstrip(b"=").decode("ascii")
@@ -297,6 +301,7 @@ def oauth_authorize_url(
         "provider": provider,
         "authorize_url": f"{supabase_url}/auth/v1/authorize?{query}",
         "code_verifier": code_verifier,
+        "state": state,
         "redirect_to": callback,
     }
 

@@ -24,6 +24,7 @@ SAFE_UNAVAILABLE_MESSAGE = "This response could not be delivered because access 
 # High-confidence secret detectors (always block on match).
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("private_key_block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("vendor_token", re.compile(r"\b(?:hf_|sb_secret_)[A-Za-z0-9_-]{16,}|\bSG\.[\w-]{16,}\.[\w-]{24,}")),
     ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z\-_]{20,}\b")),
     ("openai_or_anthropic_key", re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9\-_]{16,}\b")),
     ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
@@ -31,7 +32,7 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("slack_token", re.compile(r"\bxox[baprs]-[0-9A-Za-z\-]{10,}\b")),
     ("stripe_live_key", re.compile(r"\b(?:sk|rk)_live_[0-9A-Za-z]{16,}\b")),
     ("jwt_token", re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b")),
-    ("url_with_credentials", re.compile(r"\b(?:postgres(?:ql)?|redis|mysql|mongodb(?:\+srv)?|amqp)://[^\s:@/]+:[^\s@/]+@[^\s/]+", re.IGNORECASE)),
+    ("url_with_credentials", re.compile(r"\b(?:postgres(?:ql)?|rediss?|mysql|mongodb(?:\+srv)?|amqp)://[^\s:@/]+:[^\s@/]+@[^\s/]+", re.IGNORECASE)),
     ("bearer_secret", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9\-._~+/=]{24,}")),
     ("generic_secret_assignment", re.compile(r"(?i)\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|password|client[_-]?secret)\s*[:=]\s*['\"]?[A-Za-z0-9/+=_\-]{16,}['\"]?")),
     ("cloudinary_secret_url", re.compile(r"\bcloudinary://[^\s:@]+:[^\s@]+@[^\s/]+", re.IGNORECASE)),

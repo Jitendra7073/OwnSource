@@ -1,6 +1,6 @@
 """Session revocation denylist and CSRF helpers for Studio session hardening (F11 / T13).
 
-Supports Redis-backed revocation across replicas with a bounded in-memory fallback.
+PostgreSQL holds revocations. Local and Redis caches accelerate positive matches.
 Cookie-authenticated state-changing requests require a matching double-submit CSRF token.
 """
 
@@ -13,6 +13,10 @@ import logging
 import secrets
 from threading import Lock
 import time
+
+from fastapi import HTTPException
+
+from db.pool import pool
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +66,7 @@ class SessionRevocationStore:
             )
             self._redis_retry_after = 0.0
         except Exception:
-            logger.warning("Could not initialize Redis session revocation store; using local store")
+            logger.warning("Could not initialize Redis session revocation cache")
             self._redis = None
 
     def _redis_available(self) -> bool:
@@ -82,25 +86,38 @@ class SessionRevocationStore:
             else:
                 break
 
-    def revoke(self, identifier: str, *, expires_at: int | None = None, ttl_sec: int = 3600) -> None:
-        raw = (identifier or "").strip()
-        if not raw:
+    def revoke(self, *identifiers: str, expires_at: int | None = None, ttl_sec: int = 3600) -> None:
+        digests = sorted({_hash_session_key(raw.strip()) for raw in identifiers if raw and raw.strip()})
+        if not digests:
             return
-        digest = _hash_session_key(raw)
         now = time.time()
         exp = float(expires_at) if expires_at and expires_at > now else now + max(60, ttl_sec)
         ttl = max(60, int(exp - now))
 
+        try:
+            with pool().connection() as conn:
+                conn.execute(
+                    "INSERT INTO revoked_sessions (digest, expires_at) "
+                    "SELECT unnest(%s::text[]), to_timestamp(%s) "
+                    "ON CONFLICT (digest) DO UPDATE SET expires_at = "
+                    "GREATEST(revoked_sessions.expires_at, EXCLUDED.expires_at)",
+                    (digests, exp),
+                )
+        except Exception as exc:
+            raise HTTPException(503, "Session revocation unavailable", headers={"Retry-After": "5"}) from exc
+
         with self._lock:
-            self._revoked[digest] = exp
-            self._revoked.move_to_end(digest)
+            for digest in digests:
+                self._revoked[digest] = exp
+                self._revoked.move_to_end(digest)
             self._evict_expired(now)
 
         if self._redis_available():
             try:
-                self._redis.setex(f"rag:revoked:{digest}", ttl, "1")
+                for digest in digests:
+                    self._redis.setex(f"rag:revoked:{digest}", ttl, "1")
             except Exception:
-                self._trip_redis("Failed to persist session revocation in Redis; retained locally for 30s")
+                self._trip_redis("Redis unavailable, using PostgreSQL for revocations")
 
     def is_revoked(self, identifier: str) -> bool:
         return self.are_any_revoked([identifier])
@@ -122,17 +139,23 @@ class SessionRevocationStore:
                         return True
                     self._revoked.pop(digest, None)
 
-        if not digests or not self._redis_available():
+        if not digests:
             return False
+        if self._redis_available():
+            try:
+                if any(self._redis.mget([f"rag:revoked:{d}" for d in digests])):
+                    return True
+            except Exception:
+                self._trip_redis("Redis unavailable, using PostgreSQL for revocations")
+        # A healthy Redis can still miss a logout written during an outage.
         try:
-            keys = [f"rag:revoked:{d}" for d in digests]
-            if len(keys) == 1:
-                return bool(self._redis.exists(keys[0]))
-            values = self._redis.mget(keys)
-            return any(v is not None for v in values)
-        except Exception:
-            self._trip_redis("Redis revocation lookup unavailable; falling back to local cache for 30s")
-            return False
+            with pool().connection() as conn:
+                return conn.execute(
+                    "SELECT 1 FROM revoked_sessions WHERE digest = ANY(%s) AND expires_at > now() LIMIT 1",
+                    (digests,),
+                ).fetchone() is not None
+        except Exception as exc:
+            raise HTTPException(503, "Session verification unavailable", headers={"Retry-After": "5"}) from exc
 
     def clear(self) -> None:
         with self._lock:

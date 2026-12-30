@@ -6,6 +6,7 @@ import os
 import re
 
 from langchain_core.documents import Document
+from scripts.prewarm_models import MODEL_REVISIONS
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from youtube_transcript_api import YouTubeTranscriptApi
@@ -86,7 +87,7 @@ def load_transcript_documents(video_id, *, window_chars: int = 750) -> list[Docu
 def create_embeddings():
     return HuggingFaceEmbeddings(
         model_name=EMBEDDING_MODEL_NAME,
-        model_kwargs={"device": "cpu"},
+        model_kwargs={"device": "cpu", "revision": MODEL_REVISIONS.get(EMBEDDING_MODEL_NAME)},
         show_progress=False,
         encode_kwargs={"normalize_embeddings": True},
     )
@@ -98,7 +99,7 @@ def _embedding_token_len():
     try:
         from transformers import AutoTokenizer
 
-        tokenizer = AutoTokenizer.from_pretrained(EMBEDDING_MODEL_NAME)
+        tokenizer = AutoTokenizer.from_pretrained(EMBEDDING_MODEL_NAME, revision=MODEL_REVISIONS.get(EMBEDDING_MODEL_NAME))
         return lambda text: len(tokenizer.encode(text, add_special_tokens=False, truncation=False))
     except Exception:
         logger.warning("Could not load tokenizer for %s; falling back to char-bounded chunking", EMBEDDING_MODEL_NAME)

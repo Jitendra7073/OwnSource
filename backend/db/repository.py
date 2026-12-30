@@ -298,15 +298,6 @@ def set_document_retrieval(owner_id: UUID, document_id: UUID, enabled: bool):
             "retrieval_enabled,classification,public_approved,content_version,policy_version,deleted_at,created_at",
             (enabled, document_id, owner_id),
         ).fetchone()
-        if row:
-            connection.execute(
-                "UPDATE chunks SET policy_version=%s WHERE document_id=%s",
-                (row["policy_version"], document_id),
-            )
-            connection.execute(
-                "UPDATE document_assets SET policy_version=%s WHERE document_id=%s",
-                (row["policy_version"], document_id),
-            )
         return row
 
 
@@ -358,7 +349,7 @@ def soft_delete_document(owner_id: UUID, document_id: UUID):
     """Move a document to Trash (tombstoned) and immediately exclude it from retrieval & dispatch."""
     with pool().connection() as connection:
         row = connection.execute(
-            "UPDATE documents SET deleted_at=now(), lifecycle_state='tombstoned', "
+            "UPDATE documents SET deleted_at=now(), lifecycle_state=CASE WHEN lifecycle_state='quarantined' THEN 'quarantined' ELSE 'tombstoned' END, "
             "retrieval_enabled=false, public_approved=false, policy_version=policy_version+1 "
             "WHERE id=%s AND owner_id=%s AND deleted_at IS NULL "
             "RETURNING id,name,deleted_at,retrieval_enabled,policy_version",
@@ -366,14 +357,6 @@ def soft_delete_document(owner_id: UUID, document_id: UUID):
         ).fetchone()
         if not row:
             return None
-        connection.execute(
-            "UPDATE chunks SET policy_version=%s WHERE document_id=%s",
-            (row["policy_version"], document_id),
-        )
-        connection.execute(
-            "UPDATE document_assets SET policy_version=%s WHERE document_id=%s",
-            (row["policy_version"], document_id),
-        )
         connection.execute(
             "UPDATE jobs SET state='failed', error='Document moved to trash', updated_at=now() "
             "WHERE document_id=%s AND state='queued'",
@@ -387,22 +370,15 @@ def restore_document(owner_id: UUID, document_id: UUID):
     with pool().connection() as connection:
         row = connection.execute(
             "UPDATE documents "
-            "SET deleted_at=NULL, lifecycle_state='active', retrieval_enabled=(state='ready'), "
+            "SET deleted_at=NULL, lifecycle_state=CASE WHEN lifecycle_state='quarantined' "
+            "OR screening_status='quarantined' THEN 'quarantined' ELSE 'active' END, "
+            "retrieval_enabled=(state='ready' AND lifecycle_state <> 'quarantined' AND screening_status <> 'quarantined'), "
             "public_approved=false, policy_version=policy_version+1 "
             "WHERE id=%s AND owner_id=%s AND deleted_at IS NOT NULL "
             "RETURNING id,name,source_type,state,cloud_public_id,storage_mode,storage_parts,chunk_count,"
             "retrieval_enabled,classification,public_approved,policy_version,deleted_at,created_at",
             (document_id, owner_id),
         ).fetchone()
-        if row:
-            connection.execute(
-                "UPDATE chunks SET policy_version=%s WHERE document_id=%s",
-                (row["policy_version"], document_id),
-            )
-            connection.execute(
-                "UPDATE document_assets SET policy_version=%s WHERE document_id=%s",
-                (row["policy_version"], document_id),
-            )
         return row
 
 
@@ -442,7 +418,6 @@ def permanently_delete_document(owner_id: UUID, document_id: UUID, *, require_tr
         ]
         deletion_job_id = uuid4()
         tenant_id = doc.get("tenant_id") or owner_id
-        from psycopg.types.json import Jsonb
         connection.execute(
             "INSERT INTO deletion_jobs ("
             "id, tenant_id, document_id, owner_id, source_type, source_ref, "
@@ -496,22 +471,26 @@ def retry_job(owner_id: UUID, job_id: UUID):
 
     try:
         with pool().connection() as connection:
-            job = connection.execute(
-                "SELECT j.*, d.deleted_at FROM jobs j JOIN documents d ON d.id=j.document_id "
-                "WHERE j.id=%s AND d.owner_id=%s FOR UPDATE OF j",
+            doc = connection.execute(
+                "SELECT d.id FROM documents d JOIN jobs j ON j.document_id=d.id "
+                "WHERE j.id=%s AND d.owner_id=%s AND d.deleted_at IS NULL "
+                "AND d.lifecycle_state='active' AND d.screening_status <> 'quarantined' FOR UPDATE OF d",
                 (job_id, owner_id),
             ).fetchone()
-            if not job or job["state"] != "failed" or job["deleted_at"] is not None:
+            if not doc:
                 return False
-            connection.execute(
+            result = connection.execute(
                 "UPDATE jobs SET state='queued',stage='queued',attempts=0,progress=0,error=NULL,"
                 "progress_detail='{}'::jsonb,stage_started_at=NULL,heartbeat_at=NULL,"
-                "available_at=now(),dispatched_at=NULL,updated_at=now() WHERE id=%s",
-                (job_id,),
+                "available_at=now(),dispatched_at=NULL,updated_at=now() WHERE id=%s "
+                "AND document_id=%s AND state='failed'",
+                (job_id, doc["id"]),
             )
+            if not result.rowcount:
+                return False
             connection.execute(
                 "UPDATE documents SET state='pending' WHERE id=%s AND owner_id=%s",
-                (job["document_id"], owner_id),
+                (doc["id"], owner_id),
             )
         return True
     except UniqueViolation:
@@ -585,6 +564,9 @@ def search_chunks(
         embedding_model = EMBEDDING_MODEL_NAME
     class_filter = "AND d.classification='L0_PUBLIC' AND d.public_approved=true " if public_only else "AND d.classification=ANY(%s) "
     with pool().connection() as connection:
+        if connection.info.port == 6543:
+            connection.execute("SET LOCAL hnsw.ef_search=100; SET LOCAL hnsw.iterative_scan=relaxed_order; "
+                               "SET LOCAL pg_trgm.word_similarity_threshold=0.5")
         _verify_ready_documents(connection, owner_id, document_ids, public_only=public_only)
         clean_q = (query_text or "").strip()
         if not clean_q:
@@ -651,10 +633,10 @@ def search_chunks(
         lexical_candidates = connection.execute(
             "WITH query_or AS ("
             "  SELECT "
-            "    (SELECT string_agg(quote_literal(lex), ' | ')::tsquery "
+            "    (SELECT string_agg(array_to_tsvector(ARRAY[lex])::text, ' | ')::tsquery "
             "     FROM (SELECT lex FROM unnest(tsvector_to_array(to_tsvector('english', %s))) "
             "           WITH ORDINALITY AS t(lex, ord) ORDER BY ord LIMIT 24) en) AS q_en, "
-            "    (SELECT string_agg(quote_literal(lex), ' | ')::tsquery "
+            "    (SELECT string_agg(array_to_tsvector(ARRAY[lex])::text, ' | ')::tsquery "
             "     FROM (SELECT lex FROM unnest(tsvector_to_array(to_tsvector('simple', %s))) "
             "           WITH ORDINALITY AS t(lex, ord) ORDER BY ord LIMIT 24) sm) AS q_sm"
             ") "
@@ -843,13 +825,9 @@ def list_chat_threads(owner_id: UUID, limit: int = 100):
     with pool().connection() as connection:
         return connection.execute(
             "SELECT t.id, t.title, t.is_pinned, t.created_at, t.updated_at, "
-            "COUNT(m.id)::int AS message_count "
-            "FROM chat_threads t "
-            "LEFT JOIN chat_messages m ON m.thread_id = t.id "
-            "WHERE t.owner_id = %s AND t.source = 'studio' "
-            "GROUP BY t.id "
-            "ORDER BY t.is_pinned DESC, t.updated_at DESC "
-            "LIMIT %s",
+            "(SELECT count(*)::int FROM chat_messages m WHERE m.thread_id=t.id) AS message_count "
+            "FROM chat_threads t WHERE t.owner_id = %s AND t.source = 'studio' "
+            "ORDER BY t.is_pinned DESC, t.updated_at DESC LIMIT %s",
             (owner_id, limit),
         ).fetchall()
 
@@ -921,24 +899,14 @@ def duplicate_chat_thread(owner_id: UUID, thread_id: UUID):
             "RETURNING id, title, is_pinned, created_at, updated_at",
             (new_thread_id, tenant_id, owner_id, new_title),
         ).fetchone()
-        messages = connection.execute(
-            "SELECT ordinal, role, content, mode, error, feedback, sources, assets, source_provenance, provenance_verified "
-            "FROM chat_messages WHERE thread_id=%s ORDER BY ordinal ASC",
-            (thread_id,),
-        ).fetchall()
-        for msg in messages:
-            connection.execute(
-                "INSERT INTO chat_messages ("
-                "id, thread_id, ordinal, role, content, mode, error, feedback, sources, assets, source_provenance, provenance_verified"
-                ") VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-                (
-                    uuid4(), new_thread_id, msg["ordinal"], msg["role"], msg["content"],
-                    msg["mode"], msg["error"], msg["feedback"], Jsonb(msg["sources"] or []),
-                    Jsonb(msg.get("assets") or []),
-                    Jsonb(msg.get("source_provenance") or []), bool(msg.get("provenance_verified")),
-                ),
-            )
-        return {**created, "message_count": len(messages)}
+        copied = connection.execute(
+            "INSERT INTO chat_messages (id, thread_id, ordinal, role, content, mode, error, feedback, "
+            "sources, assets, source_provenance, provenance_verified) "
+            "SELECT gen_random_uuid(), %s, ordinal, role, content, mode, error, feedback, "
+            "sources, assets, source_provenance, provenance_verified FROM chat_messages WHERE thread_id=%s",
+            (new_thread_id, thread_id),
+        )
+        return {**created, "message_count": copied.rowcount}
 
 
 def get_chat_thread_with_messages(owner_id: UUID, thread_id: UUID):
@@ -993,7 +961,7 @@ def append_chat_message(
     auto_title: str | None = None,
 ):
     message_id = message_id or uuid4()
-    prov = list(source_provenance or [])
+    # Studio messages come from the client, including any claimed provenance.
     with pool().connection() as connection:
         exists = connection.execute(
             "SELECT id, title FROM chat_threads WHERE id=%s AND owner_id=%s AND source='studio' FOR UPDATE",
@@ -1021,8 +989,8 @@ def append_chat_message(
                 error,
                 Jsonb(sources or []),
                 Jsonb(assets or []),
-                Jsonb(prov),
-                bool(prov),
+                Jsonb([]),
+                False,
             ),
         ).fetchone()
         if auto_title and exists["title"] == "New chat":
@@ -1062,6 +1030,8 @@ def update_chat_message(
     if sources is not None:
         updates.append("sources=%s")
         params.append(Jsonb(sources))
+    if content is not None or sources is not None:
+        updates.extend(["source_provenance='[]'::jsonb", "provenance_verified=false"])
     if not updates:
         return None
     params.extend([thread_id, owner_id, message_id])
@@ -1121,7 +1091,9 @@ def begin_idempotency_key(tenant_id: UUID, scope: str, idempotency_key: str, req
         inserted = connection.execute(
             "INSERT INTO idempotency_keys (tenant_id, scope, idempotency_key, request_hash, state) "
             "VALUES (%s, %s, %s, %s, 'in_progress') "
-            "ON CONFLICT (tenant_id, scope, idempotency_key) DO NOTHING "
+            "ON CONFLICT (tenant_id, scope, idempotency_key) DO UPDATE SET state='in_progress', "
+            "expires_at=EXCLUDED.expires_at, response_status=NULL, response_body=NULL "
+            "WHERE idempotency_keys.state='failed' AND idempotency_keys.request_hash=EXCLUDED.request_hash "
             "RETURNING state",
             (tenant_id, scope, idempotency_key, request_hash),
         ).fetchone()
@@ -1133,7 +1105,7 @@ def begin_idempotency_key(tenant_id: UUID, scope: str, idempotency_key: str, req
             (tenant_id, scope, idempotency_key),
         ).fetchone()
         if not existing:
-            return "acquired", None
+            return "in_progress", None
         if existing["request_hash"] != request_hash:
             return "conflict", None
         if existing["state"] == "completed":
@@ -1291,7 +1263,7 @@ def list_document_assets(owner_id: UUID, document_id: UUID):
             "WHERE a.document_id = %s AND a.owner_id = %s AND d.owner_id = %s "
             "AND d.deleted_at IS NULL AND d.lifecycle_state = 'active' "
             "AND a.storage_status = 'stored' "
-            "ORDER BY COALESCE(a.page, 0) ASC, a.asset_index ASC",
+            "ORDER BY a.page ASC NULLS LAST, a.asset_index ASC LIMIT 200",
             (document_id, owner_id, owner_id),
         ).fetchall()
 

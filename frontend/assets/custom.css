@@ -1,3 +1,5 @@
+:root { --studio-height: 100vh; }
+@supports (height: 100dvh) { :root { --studio-height: 100dvh; } }
 /* Cognivo-inspired warm minimalist design system layered on Reflex Radix tokens. */
 
 :root {
@@ -110,11 +112,10 @@ button[data-disabled],
   width: 264px;
   min-width: 210px;
   max-width: 420px;
-  resize: horizontal;
   overflow: hidden;
   position: sticky;
   top: 0;
-  height: 100vh;
+  height: var(--studio-height);
   flex-shrink: 0;
 }
 
@@ -1021,4 +1022,13 @@ button[data-disabled],
   border: 1px solid var(--gray-5);
   border-radius: 12px;
   padding: 12px 14px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

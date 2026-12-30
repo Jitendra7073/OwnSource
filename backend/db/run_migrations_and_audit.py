@@ -51,8 +51,8 @@ def run_audit(database_url: str) -> int:
     statements = _split_sql_statements(sql_text)
     titles = [
         "1. Runtime & Supabase Role Privileges",
-        "2. RLS Enabled Status",
-        "3. Client Role Grants (anon / authenticated / PUBLIC)",
+        "2. RLS and client grants",
+        "3. Tenant integrity violations",
         "4. Active RLS Policies",
         "5. Cross-Owner widget_documents Check (MUST BE 0 ROWS)",
         "6. Installed Extensions (pgvector etc.)",
@@ -64,24 +64,32 @@ def run_audit(database_url: str) -> int:
             title = titles[idx] if idx < len(titles) else f"Query {idx + 1}"
             rows = conn.execute(stmt).fetchall()
             _print_rows(title, rows)
-            if idx == 4 and rows:
-                print("  ERROR: Cross-owner widget_documents rows found!", file=sys.stderr)
-                failures += 1
-            if idx == 1:
-                disabled = [r["tablename"] for r in rows if not r.get("rls_enabled")]
-                if disabled:
-                    print(f"  WARN: RLS disabled on tables: {disabled}")
-            if idx == 2:
-                bad_anon = [
-                    r for r in rows
-                    if r.get("grantee") == "anon"
-                    and r.get("table_name") in {
-                        "deletion_jobs", "widget_releases",
-                        "idempotency_keys", "bulk_operations", "bulk_operation_items",
-                    }
-                ]
-                if bad_anon:
-                    print(f"  ERROR: anon holds grants on internal tables: {bad_anon}", file=sys.stderr)
+            if idx == 0:
+                runtime = {"rag_api", "rag_worker", "rag_enricher", "rag_dispatcher"}
+                missing = runtime.difference(r["rolname"] for r in rows)
+                if missing:
+                    print(f"Missing runtime roles: {sorted(missing)}", file=sys.stderr)
+                    failures += len(missing)
+                failures += sum(
+                    1 for r in rows if r["rolname"] in runtime and
+                    (r["rolsuper"] or r["rolbypassrls"] or r["rolcreaterole"] or r["rolcreatedb"])
+                )
+            elif idx == 1:
+                failures += sum(1 for r in rows if not r["rls_enabled"] or not r["rls_forced"] or r["client_grants"])
+            elif idx in (2, 4):
+                failures += len(rows)
+            elif idx == 3:
+                if not any(r["tablename"] == "revoked_sessions" and
+                           r["policyname"] == "dispatcher_expired_revocations" and
+                           r["permissive"] == "RESTRICTIVE" and r["cmd"] == "ALL" and
+                           "rag_dispatcher" in r["roles"] and r["qual"] == "(expires_at <= now())"
+                           for r in rows):
+                    print("Missing restrictive dispatcher expiry policy", file=sys.stderr)
+                    failures += 1
+            elif idx == 5:
+                versions = {r["extname"]: r["extversion"] for r in rows}
+                if "pg_trgm" not in versions or tuple(map(int, versions.get("vector", "0").split(".")[:2])) < (0, 8):
+                    print("ERROR: pg_trgm and pgvector >= 0.8 are required", file=sys.stderr)
                     failures += 1
     return failures
 

@@ -1,42 +1,98 @@
 x-app: &app
-  build:
-    context: .
-    dockerfile: Dockerfile
-  env_file:
-    - path: .env
-      required: true
-  environment:
-    PYTHONPATH: /app
-    REDIS_URL: redis://redis:6379/0
-    RAG_STORAGE_DIR: /storage
-    RATE_LIMIT_BACKEND: redis
-    UNSTRUCTURED_DISABLE_NOTICE: "1"
-    HF_HUB_OFFLINE: "${HF_HUB_OFFLINE:-0}"
+  build: .
+  read_only: true
+  tmpfs: ["/tmp:rw,nosuid,size=512m", "/home/rag:rw,uid=10001,gid=10001"]
+  logging:
+    options: {max-size: "20m", max-file: "5"}
   volumes:
     - uploads:/storage
-    - models:/models
+    - models:/models:ro
   restart: unless-stopped
 
+x-runtime: &runtime
+  RAG_STORAGE_DIR: /storage
+  HF_HUB_OFFLINE: "1"
+  STORAGE_BACKEND: ${STORAGE_BACKEND:-cloudinary}
+  MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-10485760}
+  MAX_RAW_SPLIT_BYTES: ${MAX_RAW_SPLIT_BYTES:-52428800}
+  MAX_ASSET_BYTES: ${MAX_ASSET_BYTES:-5242880}
+  MAX_ASSETS_PER_DOCUMENT: ${MAX_ASSETS_PER_DOCUMENT:-50}
+  RATE_LIMIT_BACKEND: redis
+  REDIS_CACHE_URL: redis://invalidate:${REDIS_INVALIDATE_PASSWORD:?required}@redis-cache:6379/0
+
+x-redis: &redis
+  image: redis:7-alpine
+  networks: [internal]
+  restart: unless-stopped
+  healthcheck:
+    test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+    interval: 5s
+    retries: 10
+
 services:
-  redis:
-    image: redis:7-alpine
-    # Keep `noeviction` so Celery task messages are never evicted under memory pressure.
-    command: [redis-server, --appendonly, "yes", --maxmemory, "512mb", --maxmemory-policy, "noeviction"]
+  redis-broker:
+    <<: *redis
     mem_limit: 640m
-    volumes:
-      - redis:/data
-    healthcheck:
-      test: [CMD, redis-cli, ping]
-      interval: 5s
-      retries: 10
-    restart: unless-stopped
+    volumes: [redis:/data]
+    environment:
+      API: ${REDIS_SESSION_PASSWORD:?required}
+      DISPATCH: ${REDIS_DISPATCH_PASSWORD:?required}
+      INGEST: ${REDIS_INGEST_PASSWORD:?required}
+      ENRICH: ${REDIS_ENRICH_PASSWORD:?required}
+    command:
+      - sh
+      - -ec
+      - |
+        exec docker-entrypoint.sh redis-server - <<EOF
+        appendonly yes
+        maxmemory 512mb
+        maxmemory-policy noeviction
+        user default reset on nopass +ping
+        user api on >$$API ~rag:revoked:* +ping +setex +exists +mget
+        user dispatcher on >$$DISPATCH ~celery* ~enrich* ~_kombu.binding.* ~_kombu.binding_permanent.* +@all -@admin -@dangerous
+        user ingest on >$$INGEST ~celery* ~_kombu.binding.celery ~_kombu.binding_permanent.celery ~unacked* +@all -@admin -@dangerous +del
+        user enrich on >$$ENRICH ~enrich* ~_kombu.binding.enrich ~_kombu.binding_permanent.enrich ~unacked* +@all -@admin -@dangerous +del
+        EOF
+  redis-cache:
+    <<: *redis
+    mem_limit: 384m
+    environment:
+      API: ${REDIS_CACHE_PASSWORD:?required}
+      INVALIDATE: ${REDIS_INVALIDATE_PASSWORD:?required}
+    command:
+      - sh
+      - -ec
+      - |
+        exec docker-entrypoint.sh redis-server - <<EOF
+        appendonly no
+        save ""
+        maxmemory 256mb
+        maxmemory-policy allkeys-lru
+        user default reset on nopass +ping
+        user api on >$$API ~rag:* +@all -@admin -@dangerous +del
+        user invalidate on >$$INVALIDATE ~rag:fc:v:* +ping +multi +exec +incrby +expire
+        EOF
+  prewarm:
+    <<: *app
+    volumes: [models:/models]
+    environment:
+      HF_TOKEN: ${HF_TOKEN:-}
+    command: [python, scripts/prewarm_models.py, --with-fallback]
+    healthcheck: {disable: true}
+    restart: "no"
   migrate:
     <<: *app
+    volumes: []
+    environment:
+      DATABASE_URL: ${MIGRATION_DATABASE_URL:?required}
+      REQUIRED_DB_LOGINS: ${REQUIRED_DB_LOGINS:-rag_api_login rag_worker_login rag_dispatcher_login rag_enricher_login}
     command: [python, -m, db.migrate]
+    healthcheck: {disable: true}
     mem_limit: 512m
     restart: "no"
   api:
     <<: *app
+    networks: [default, internal]
     mem_limit: 2g
     cpus: 2.0
     pids_limit: 256
@@ -52,13 +108,85 @@ services:
       timeout: 5s
       retries: 5
       start_period: 15s
+    environment:
+      <<: *runtime
+      REDIS_URL: redis://api:${REDIS_SESSION_PASSWORD:?required}@redis-broker:6379/0
+      SERVICE_ROLE: api
+      DATABASE_URL: ${API_DATABASE_URL:-${DATABASE_URL:?required}}
+      REDIS_CACHE_URL: redis://api:${REDIS_CACHE_PASSWORD:?required}@redis-cache:6379/0
+      SUPABASE_URL:
+      SUPABASE_ANON_KEY:
+      SUPABASE_JWT_SECRET:
+      CLOUDINARY_URL:
+      GOOGLE_API_KEY:
+      FRONTEND_BASE_URL:
+      PUBLIC_API_BASE_URL:
+      PUBLIC_WIDGET_BASE_URL:
+      WIDGET_HMAC_SECRET: "${WIDGET_HMAC_SECRET:?required}"
+      WIDGET_SESSION_TTL_SEC:
+      WIDGET_ANSWER_CONCURRENCY:
+      WIDGET_CONFIG_CACHE_TTL_SEC:
+      PUBLIC_WIDGETS_ENABLED:
+      GENERATION_KILL_SWITCH:
+      ALLOWED_LLM_MODELS:
+      OAUTH_ENABLED_PROVIDERS:
+      GEMINI_MODEL:
+      DB_POOL_MIN_SIZE:
+      DB_POOL_MAX_SIZE:
+      RETRIEVE_CONCURRENCY:
+      ANSWER_CONCURRENCY:
+      MAX_RETRIEVAL_DISTANCE:
+      CHAT_HISTORY_TURNS:
+      TRUST_PROXY_HEADERS:
+      RATE_LIMIT_ENABLED:
+      RATE_LIMIT_FAIL_CLOSED_EXPENSIVE:
+      RATE_LIMIT_DEFAULT_CAPACITY:
+      RATE_LIMIT_DEFAULT_REFILL_PER_SEC:
+      RATE_LIMIT_EXPENSIVE_CAPACITY:
+      RATE_LIMIT_EXPENSIVE_REFILL_PER_SEC:
+      RATE_LIMIT_AUTH_CAPACITY:
+      RATE_LIMIT_AUTH_REFILL_PER_SEC:
+      RATE_LIMIT_HEALTH_CAPACITY:
+      RATE_LIMIT_HEALTH_REFILL_PER_SEC:
+      RATE_LIMIT_MAX_BUCKETS:
+      RATE_LIMIT_BUCKET_TTL_SEC:
+      FETCH_CACHE_ENABLED:
+      FETCH_CACHE_BACKEND:
+      FETCH_CACHE_DEFAULT_TTL_SEC:
+      FETCH_CACHE_MAX_ENTRIES:
+      FETCH_CACHE_MAX_VALUE_BYTES:
+      MIN_ASSET_DIMENSION_PX:
+      ASSET_VISION_BACKEND:
+      ASSET_ENABLE_LOCAL_VLM_FALLBACK:
+      ASSET_URL_TTL_SEC:
+      ASSET_EXTRACT_DEFAULT:
+      VISION_MODEL:
+      UNSTRUCTURED_DISABLE_NOTICE:
+      OCR_LANGUAGES:
+      RERANKER_ENABLED:
+      RERANKER_MODEL:
+      RERANKER_CANDIDATE_POOL:
+      AUTO_GLOSSARY_ENABLED:
+      AUTO_GLOSSARY_USE_LLM:
+      AUTO_GLOSSARY_MAX_ENTRIES:
+      AMBIENT_CONTEXT_ENABLED:
+      AMBIENT_MAX_CHARS:
+      PRF_ENABLED:
+      PRF_MAX_TERMS:
+      PRF_TRIGGER_DISTANCE:
+      MULTI_QUERY_ENABLED:
+      ALWAYS_REWRITE_TURN1:
+      EMBEDDING_MODEL_NAME:
+      EMBEDDING_DIM:
+      LLM_TEMPERATURE:
     depends_on:
-      migrate:
-        condition: service_completed_successfully
-      redis:
-        condition: service_healthy
+      migrate: {condition: service_completed_successfully}
+      prewarm: {condition: service_completed_successfully}
+      redis-broker: {condition: service_healthy}
+      redis-cache: {condition: service_healthy}
   dispatcher:
     <<: *app
+    networks: [default, internal]
     command: [python, -m, workers.dispatcher]
     mem_limit: 512m
     cpus: 0.5
@@ -68,28 +196,24 @@ services:
     cap_drop:
       - ALL
     healthcheck:
-      test: [CMD, python, -c, "import os; os.kill(1, 0)"]
+      test: [CMD, python, -c, "import os,time,sys; sys.exit(time.time()-os.stat('/tmp/dispatcher.heartbeat').st_mtime > 60)"]
       interval: 30s
       timeout: 5s
       retries: 3
     environment:
-      PYTHONPATH: /app
-      REDIS_URL: redis://redis:6379/0
-      RAG_STORAGE_DIR: /storage
-      RATE_LIMIT_BACKEND: redis
-      # F06 least privilege: dispatcher never needs LLM or JWT signing secrets.
-      UNSTRUCTURED_DISABLE_NOTICE: "1"
-      HF_HUB_OFFLINE: "${HF_HUB_OFFLINE:-0}"
-      GOOGLE_API_KEY: ""
-      SUPABASE_JWT_SECRET: ""
+      <<: *runtime
+      REDIS_URL: redis://dispatcher:${REDIS_DISPATCH_PASSWORD:?required}@redis-broker:6379/0
+      DATABASE_URL: ${DISPATCHER_DATABASE_URL:?required}
+      CLOUDINARY_URL: ${DISPATCHER_CLOUDINARY_URL:-}
     depends_on:
-      migrate:
-        condition: service_completed_successfully
-      redis:
-        condition: service_healthy
+      migrate: {condition: service_completed_successfully}
+      prewarm: {condition: service_completed_successfully}
+      redis-broker: {condition: service_healthy}
+      redis-cache: {condition: service_healthy}
   worker:
     <<: *app
-    command: [celery, -A, workers.celery_app:celery_app, worker, --loglevel=INFO, --concurrency=1]
+    networks: [default, internal]
+    command: [celery, -A, workers.celery_app:celery_app, worker, --loglevel=INFO, --concurrency=1, --max-tasks-per-child=25, --without-gossip, --without-mingle, --without-heartbeat]
     mem_limit: 4g
     cpus: 2.0
     pids_limit: 256
@@ -97,36 +221,26 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    healthcheck:
-      test: [CMD, celery, -A, workers.celery_app:celery_app, inspect, ping, --timeout, "5"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 20s
+    healthcheck: {disable: true}
     environment:
-      PYTHONPATH: /app
-      # Match inference threads to this worker's two-CPU quota. Extra inference
-      # threads compete with the parser, heartbeat and each other.
+      <<: *runtime
+      REDIS_URL: redis://ingest:${REDIS_INGEST_PASSWORD:?required}@redis-broker:6379/0
+      DATABASE_URL: ${WORKER_DATABASE_URL:?required}
+      CLOUDINARY_URL: ${WORKER_CLOUDINARY_URL:-}
+      AUTO_GLOSSARY_USE_LLM: "false"
       OMP_NUM_THREADS: "2"
       MKL_NUM_THREADS: "2"
       DOCLING_NUM_THREADS: "2"
-      REDIS_URL: redis://redis:6379/0
-      RAG_STORAGE_DIR: /storage
-      RATE_LIMIT_BACKEND: redis
-      # F06 least privilege: parser worker must not hold LLM API keys or JWT signing secrets.
-      UNSTRUCTURED_DISABLE_NOTICE: "1"
-      HF_HUB_OFFLINE: "${HF_HUB_OFFLINE:-0}"
-      GOOGLE_API_KEY: ""
-      SUPABASE_JWT_SECRET: ""
+      OCR_LANGUAGES:
     depends_on:
-      migrate:
-        condition: service_completed_successfully
-      redis:
-        condition: service_healthy
-  # Isolated trusted enrichment worker (holds GOOGLE_API_KEY, never parses untrusted PDFs/ZIPs).
+      migrate: {condition: service_completed_successfully}
+      prewarm: {condition: service_completed_successfully}
+      redis-broker: {condition: service_healthy}
+      redis-cache: {condition: service_healthy}
   enricher:
     <<: *app
-    command: [celery, -A, workers.celery_app:celery_app, worker, -Q, enrich, --loglevel=INFO, --concurrency=1]
+    networks: [default, internal]
+    command: [celery, -A, workers.celery_app:celery_app, worker, -Q, enrich, --loglevel=INFO, --concurrency=1, --max-tasks-per-child=25, --without-gossip, --without-mingle, --without-heartbeat]
     mem_limit: 1g
     cpus: 1.0
     pids_limit: 128
@@ -134,28 +248,26 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    healthcheck:
-      test: [CMD, celery, -A, workers.celery_app:celery_app, inspect, ping, --timeout, "5"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 20s
+    healthcheck: {disable: true}
     environment:
-      PYTHONPATH: /app
-      OMP_NUM_THREADS: "1"
-      MKL_NUM_THREADS: "1"
-      REDIS_URL: redis://redis:6379/0
-      RAG_STORAGE_DIR: /storage
-      RATE_LIMIT_BACKEND: redis
-      UNSTRUCTURED_DISABLE_NOTICE: "1"
-      HF_HUB_OFFLINE: "${HF_HUB_OFFLINE:-0}"
-      # Least privilege: enricher only needs GOOGLE_API_KEY + DB/storage (never JWT signing secret).
-      SUPABASE_JWT_SECRET: ""
+      <<: *runtime
+      REDIS_URL: redis://enrich:${REDIS_ENRICH_PASSWORD:?required}@redis-broker:6379/0
+      DATABASE_URL: ${ENRICHER_DATABASE_URL:?required}
+      CLOUDINARY_URL: ${ENRICHER_CLOUDINARY_URL:-}
+      GOOGLE_API_KEY:
+      GENERATION_KILL_SWITCH:
+      ALLOWED_LLM_MODELS:
+      GEMINI_MODEL:
+      VISION_MODEL:
+      ASSET_VISION_BACKEND:
     depends_on:
-      migrate:
-        condition: service_completed_successfully
-      redis:
-        condition: service_healthy
+      migrate: {condition: service_completed_successfully}
+      prewarm: {condition: service_completed_successfully}
+      redis-broker: {condition: service_healthy}
+      redis-cache: {condition: service_healthy}
+
+networks:
+  internal: {internal: true}
 
 volumes:
   redis:

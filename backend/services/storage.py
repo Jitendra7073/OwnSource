@@ -5,7 +5,7 @@ import logging
 from pathlib import Path
 import shutil
 import time
-import urllib.request
+import httpx
 
 from core.config import get_settings
 from core.security import sign_preview_token
@@ -94,14 +94,24 @@ def generate_signed_preview_url(public_id: str, *, expires_in_sec: int = 900) ->
     return {"url": url, "expires_at": expires_at, "public_id": public_id}
 
 
+def cloudinary_download(url: str):
+    parsed = httpx.URL(url)
+    if parsed.scheme != "https" or parsed.host != "api.cloudinary.com" or parsed.port not in (None, 443):
+        raise ValueError("Invalid storage endpoint")
+    return httpx.stream("GET", url, timeout=20, follow_redirects=False, headers={"Accept-Encoding": "identity"})
+
+
 def restore_original_to_local(public_id: str, destination: Path) -> Path:
     """Re-download an already stored Cloudinary original so retries never require re-upload."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     signed = generate_signed_preview_url(public_id, expires_in_sec=300)
     tmp = destination.with_suffix(destination.suffix + ".part")
     try:
-        with urllib.request.urlopen(signed["url"], timeout=120) as resp, tmp.open("wb") as out:
-            while chunk := resp.read(1024 * 1024):
+        with cloudinary_download(signed["url"]) as resp, tmp.open("xb") as out:
+            resp.raise_for_status()
+            for chunk in resp.iter_bytes(65536):
+                if out.tell() + len(chunk) > get_settings().max_raw_split_bytes:
+                    raise UploadTooLarge("Stored document exceeds size limit")
                 out.write(chunk)
         tmp.replace(destination)
         return destination
@@ -144,29 +154,22 @@ def store_asset_bytes(
     settings = get_settings()
     ext = _ASSET_EXT_BY_MIME.get((mime_type or "").lower(), ".png")
     if settings.storage_backend == "cloudinary":
-        try:
-            import cloudinary.uploader
+        import cloudinary.uploader
 
-            folder = f"rag/{owner_id}/{document_id}/assets" if owner_id else f"rag/{document_id}/assets"
-            result = cloudinary.uploader.upload(
-                BytesIO(data),
-                resource_type="image",
-                type="authenticated",
-                public_id=f"{folder}/{asset_id}",
-                format=ext.lstrip("."),
-                overwrite=True,
-                timeout=60,
-            )
-            public_id = str(result.get("public_id") or "")
-            if public_id:
-                return "cloudinary", public_id
-        except Exception as exc:
-            logger.warning(
-                "Cloudinary asset upload failed for %s/%s (%s); falling back to local storage",
-                document_id,
-                asset_id,
-                type(exc).__name__,
-            )
+        folder = f"rag/{owner_id}/{document_id}/assets" if owner_id else f"rag/{document_id}/assets"
+        result = cloudinary.uploader.upload(
+            BytesIO(data),
+            resource_type="image",
+            type="authenticated",
+            public_id=f"{folder}/{asset_id}",
+            format=ext.lstrip("."),
+            overwrite=True,
+            timeout=60,
+        )
+        public_id = str(result.get("public_id") or "")
+        if public_id:
+            return "cloudinary", public_id
+        raise RuntimeError("Cloudinary returned no asset ID")
 
     rel_path = Path("assets") / str(document_id) / f"{asset_id}{ext}"
     full_path = (settings.storage_dir / rel_path).resolve()
@@ -197,15 +200,9 @@ def sign_asset_url(
         import cloudinary.utils
 
         ext = Path(storage_key).suffix.lstrip(".") or "png"
-        view_url = cloudinary.utils.cloudinary_url(
-            storage_key,
-            resource_type="image",
-            type="authenticated",
-            format=ext if not storage_key.lower().endswith(f".{ext}") else None,
-            sign_url=True,
-            secure=True,
-            expires_at=expires_at,
-        )[0]
+        view_url = cloudinary.utils.private_download_url(
+            storage_key, ext, resource_type="image", type="authenticated", expires_at=expires_at,
+        )
         download_url = cloudinary.utils.private_download_url(
             storage_key,
             ext,
@@ -217,7 +214,7 @@ def sign_asset_url(
         return {"url": view_url, "download_url": download_url, "expires_at": expires_at}
 
     # Local fallback / `STORAGE_BACKEND=local`: HMAC-signed API route.
-    sig, exp = sign_preview_token(document_id, owner_id, settings.widget_hmac_secret, ttl_sec=ttl)
+    sig, exp = sign_preview_token(document_id, owner_id, settings.widget_hmac_secret, asset_id=asset_id, ttl_sec=ttl)
     base = settings.public_api_base_url.rstrip("/")
     view_url = f"{base}/v1/documents/{document_id}/assets/{asset_id}?uid={owner_id}&exp={exp}&sig={sig}"
     download_url = f"{view_url}&download=true"
@@ -324,7 +321,9 @@ def delete_original(
     local_already_deleted = False
     if local_path:
         try:
-            path = Path(local_path)
+            path = Path(local_path).resolve()
+            if not path.is_relative_to(get_settings().storage_dir.resolve()):
+                raise ValueError("Outside storage root")
             if path.is_file():
                 path.unlink()
                 local_deleted = True

@@ -16,7 +16,6 @@ import reflex as rx
 
 from rag_studio.api_client import ApiResult, RagBackendClient
 from rag_studio.meta import sync_browser_meta, widget_meta
-from rag_studio.components.form_controls import highlight_code_vscode
 from rag_studio.state import AppState, DEFAULT_BACKEND_URL
 
 _HEX_RE = re.compile(r"^#?([0-9a-fA-F]{6}|[0-9a-fA-F]{3})$")
@@ -349,10 +348,10 @@ class WidgetState(rx.State):
         app_state = await self.get_state(AppState)
         if not await app_state._ensure_authenticated():
             return ApiResult(ok=False, status_code=401, error="Sign in required"), DEFAULT_BACKEND_URL
-        res = await fn(RagBackendClient(DEFAULT_BACKEND_URL, app_state.access_token))
+        res = await fn(app_state._client())
         app_state._record_rate_limit(res)
         if res.status_code == 401 and await app_state._try_refresh_tokens():
-            res = await fn(RagBackendClient(DEFAULT_BACKEND_URL, app_state.access_token))
+            res = await fn(app_state._client())
             app_state._record_rate_limit(res)
         return res, DEFAULT_BACKEND_URL
 
@@ -432,7 +431,7 @@ class WidgetState(rx.State):
         script = (
             "(function(){var f=document.getElementById('rag-widget-preview-frame');if(!f)return;"
             f"var send=function(){{if(f.contentWindow){{f.contentWindow.postMessage({payload_js},{origin_js});}}}};"
-            "send();f.onload=send;setTimeout(send,300);setTimeout(send,900);})();"
+            "f.onload=send;clearTimeout(f.previewTimer);f.previewTimer=setTimeout(send,80);})();"
         )
         return rx.call_script(script)
 
@@ -782,11 +781,6 @@ class WidgetState(rx.State):
         if self.embed_lang == "next":
             return "app/layout.tsx"
         return "index.html"
-
-    @rx.var
-    def embed_highlighted_html(self) -> str:
-        lang = "html" if self.embed_lang == "html" else "tsx"
-        return highlight_code_vscode(self.embed_active_code, lang)
 
     @rx.var
     def active_color_formatted(self) -> str:
