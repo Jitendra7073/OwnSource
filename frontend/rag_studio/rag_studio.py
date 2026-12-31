@@ -44,6 +44,12 @@ async def staged_preview(request):
 app = rx.App(
     api_transformer=Starlette(routes=[Route("/staged-preview/{token}", staged_preview)]),
     stylesheets=["/custom.css"],
+    toaster=rx.toast.provider(
+        position="top-right",
+        rich_colors=True,
+        expand=True,
+        close_button=False,
+    ),
     head_components=[
         rx.el.meta(name="referrer", content="strict-origin"),
         rx.el.meta(name="color-scheme", content="light dark"),

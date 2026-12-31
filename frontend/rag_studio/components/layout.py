@@ -851,7 +851,7 @@ def _sidebar_content(active_nav: str) -> rx.Component:
                 ),
                 spacing="1",
                 width="100%",
-                padding="2px",
+                padding="6px",
             ),
             flex="1",
             min_height="0",

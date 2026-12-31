@@ -1992,7 +1992,7 @@ class AppState(rx.State):
         self.pref_auto_select_docs = "true"
         self.show_distances = True
         self.poll_interval_sec = 2
-        return rx.toast.success("Preferences reset to default")
+        return rx.toast.success("Preferences reset")
 
     # ------------------------------------------------------------------
     # Auth Event Handlers (Email/Password, Google/GitHub OAuth PKCE, Refresh, Logout)
@@ -2031,7 +2031,7 @@ class AppState(rx.State):
             return
         self._apply_session(res.data)
         self._record_last_auth_method("email")
-        yield rx.toast.success(f"Welcome back, {self.user_name}!", duration=2000)
+        yield rx.toast.success("Welcome back", duration=2000)
         yield rx.redirect("/chat")
 
     @rx.event
@@ -2065,7 +2065,7 @@ class AppState(rx.State):
             return
         self._apply_session(res.data)
         self._record_last_auth_method("email")
-        yield rx.toast.success("Account created — welcome to Queriport!", duration=2200)
+        yield rx.toast.success("Account created", duration=2200)
         yield rx.redirect("/chat")
 
     @rx.event
@@ -2119,16 +2119,16 @@ class AppState(rx.State):
             return
         self._apply_session(res.data)
         self._record_last_auth_method(provider)
-        yield rx.toast.success(f"Signed in as {self.user_name}", duration=2000)
+        yield rx.toast.success("Signed in", duration=2000)
         yield rx.redirect("/chat")
 
     @rx.event
     async def refresh_session_now(self):
         if await self._try_refresh_tokens():
-            yield rx.toast.success("Session rotated & refreshed", duration=1800)
+            yield rx.toast.success("Session refreshed", duration=1800)
         else:
             self._clear_session_and_workspace()
-            yield rx.toast.error("Session expired — please sign in again")
+            yield rx.toast.error("Session expired")
             yield rx.redirect("/login")
 
     @rx.event
@@ -2564,7 +2564,7 @@ class AppState(rx.State):
                     self.bulk_confirm_open = False
                     self._clear_bulk_selection(self.docs_view_mode)
                     self.bulk_error = res.error
-                    yield rx.toast.warning("Selection expired. Please select documents again.", duration=4000)
+                    yield rx.toast.warning("Selection expired", duration=4000)
                 else:
                     # Preserve selection so the user can safely retry.
                     self.bulk_error = res.error or "Could not start bulk operation."
@@ -2780,7 +2780,7 @@ class AppState(rx.State):
         try:
             res = await self._call_authed(lambda c: c.retry_bulk_operation(operation_id))
             if not res.ok or not isinstance(res.data, dict):
-                yield rx.toast.error(res.error or "Could not retry failed items.")
+                yield rx.toast.error(res.error or "Retry failed")
                 return
             op = _bulk_op_from_dict(res.data)
             self.bulk_operations = [
@@ -2790,7 +2790,7 @@ class AppState(rx.State):
             self.bulk_reported_terminal_ids = [x for x in self.bulk_reported_terminal_ids if x != operation_id]
             self.bulk_dismissed_op_ids = [x for x in self.bulk_dismissed_op_ids if x != operation_id]
             self.bulk_failures_open = False
-            yield rx.toast.info("Retrying failed items.", duration=2600)
+            yield rx.toast.info("Retrying failed items", duration=2600)
             self.bulk_polling_active = True
             self.bulk_poll_generation += 1
             yield AppState.poll_bulk_operations_loop(self.bulk_poll_generation)
@@ -2910,7 +2910,7 @@ class AppState(rx.State):
             )
             for d in self.documents
         ]
-        yield rx.toast.success("Enabled for retrieval" if enabled else "Hidden from retrieval", duration=1800)
+        yield rx.toast.success("Enabled in chat" if enabled else "Hidden from chat", duration=1800)
 
     def prompt_trash_document(self, doc: DocumentItem) -> None:
         self.confirm_trash_id = doc.id
@@ -2971,7 +2971,7 @@ class AppState(rx.State):
                 yield rx.toast.error(res.error)
                 return
             self.selected_doc_ids = [x for x in self.selected_doc_ids if x != doc_id]
-            yield rx.toast.success("Moved to Trash — excluded from retrieval", duration=2200)
+            yield rx.toast.success("Moved to Trash", duration=2200)
             if self.router.url.path.rstrip("/") == f"/documents/{doc_id}":
                 yield rx.redirect("/documents")
             else:
@@ -2991,7 +2991,7 @@ class AppState(rx.State):
             if not res.ok:
                 yield rx.toast.error(res.error)
                 return
-            yield rx.toast.success("Document restored from Trash", duration=2200)
+            yield rx.toast.success("Document restored", duration=2200)
             if self.router.url.path.rstrip("/") == f"/documents/{doc_id}":
                 async for ev in self.load_document_detail():
                     yield ev
@@ -3012,7 +3012,7 @@ class AppState(rx.State):
                 yield rx.toast.error(res.error)
                 return
             deleted_chunks = int(res.data.get("deleted_chunks") or 0) if isinstance(res.data, dict) else 0
-            yield rx.toast.success(f"Permanently deleted ({deleted_chunks} embeddings removed)", duration=2600)
+            yield rx.toast.success("Permanently deleted", duration=2400)
             if self.router.url.path.rstrip("/") == f"/documents/{doc_id}":
                 yield rx.redirect("/documents")
             else:
@@ -3275,10 +3275,10 @@ class AppState(rx.State):
         finally:
             self.uploading = False
         if uploaded_count == 1 and last_job_id:
-            yield rx.toast.success("Upload accepted — tracking ingestion job", duration=2500)
+            yield rx.toast.success("Upload queued", duration=2500)
             yield rx.redirect(f"/documents/jobs/{last_job_id}")
         elif uploaded_count > 1:
-            yield rx.toast.success(f"{uploaded_count} files uploaded — tracking ingestion jobs", duration=2500)
+            yield rx.toast.success(f"{uploaded_count} files uploaded", duration=2500)
             yield rx.redirect("/documents")
 
     @rx.event
@@ -4147,7 +4147,7 @@ class AppState(rx.State):
                         lines.append(f"- [{i}] {src} (chunk {s.get('ordinal', 0)}, d={dist:.3f})")
                 lines.append("")
             yield rx.set_clipboard("\n".join(lines))
-            yield rx.toast.success("Chat copied as Markdown", duration=1800)
+            yield rx.toast.success("Copied as Markdown", duration=1800)
         finally:
             self.busy_thread_id = ""
 
@@ -4405,7 +4405,7 @@ class AppState(rx.State):
         from rag_studio.export_utils import export_markdown_bytes
 
         _, data = export_markdown_bytes(self.active_thread_title, self.active_messages)
-        return [rx.set_clipboard(data.decode("utf-8")), rx.toast.success("Conversation copied as Markdown")]
+        return [rx.set_clipboard(data.decode("utf-8")), rx.toast.success("Copied as Markdown")]
 
     def export_chat_text(self):
         blocks: list[str] = []
@@ -4419,8 +4419,8 @@ class AppState(rx.State):
             blocks.append(f"{label}\n{body}")
         text = "\n\n".join(blocks)
         if not text:
-            return rx.toast.info("No messages to copy yet.")
-        return [rx.set_clipboard(text), rx.toast.success("Conversation copied as plain text (.txt)")]
+            return rx.toast.info("No messages yet")
+        return [rx.set_clipboard(text), rx.toast.success("Copied as text")]
 
     def export_chat_markdown_file(self):
         from rag_studio.export_utils import export_markdown_bytes
@@ -4428,7 +4428,7 @@ class AppState(rx.State):
         filename, data = export_markdown_bytes(self.active_thread_title, self.active_messages)
         return [
             rx.download(data=data, filename=filename, mime_type="text/markdown; charset=utf-8"),
-            rx.toast.success(f"Exported {filename}", duration=2000),
+            rx.toast.success("Markdown exported", duration=2000),
         ]
 
     @rx.event
@@ -4440,10 +4440,10 @@ class AppState(rx.State):
                 export_pdf_bytes, self.active_thread_title, list(self.active_messages)
             )
         except Exception as exc:
-            yield rx.toast.error(f"PDF export failed: {exc}")
+            yield rx.toast.error("PDF export failed")
             return
         yield rx.download(data=data, filename=filename, mime_type="application/pdf")
-        yield rx.toast.success(f"Exported {filename}", duration=2000)
+        yield rx.toast.success("PDF exported", duration=2000)
 
     @rx.event
     async def export_chat_docx(self):
@@ -4454,11 +4454,11 @@ class AppState(rx.State):
                 export_docx_bytes, self.active_thread_title, list(self.active_messages)
             )
         except Exception as exc:
-            yield rx.toast.error(f"Word export failed: {exc}")
+            yield rx.toast.error("Word export failed")
             return
         yield rx.download(
             data=data,
             filename=filename,
             mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         )
-        yield rx.toast.success(f"Exported {filename}", duration=2000)
+        yield rx.toast.success("Word exported", duration=2000)

@@ -1306,6 +1306,7 @@ def _mobile_preview_modal() -> rx.Component:
                         size="2",
                         variant="ghost",
                         color_scheme="gray",
+                        class_name="qp-widget-preview-close",
                         aria_label="Close preview",
                         on_click=WidgetState.close_preview_panel,
                     ),
@@ -1345,6 +1346,9 @@ def _mobile_preview_modal() -> rx.Component:
             max_height="90dvh",
             padding="16px",
             overflow_y="auto",
+            on_close_auto_focus=rx.call_script(
+                "requestAnimationFrame(function(){document.getElementById('qp-widget-preview-trigger')?.focus();})"
+            ),
         ),
         open=WidgetState.preview_panel_open,
         on_open_change=WidgetState.set_preview_panel_open,
@@ -1356,7 +1360,7 @@ def _mobile_preview_modal() -> rx.Component:
 # ---------------------------------------------------------------------------
 
 def _widget_list_card(w: WidgetSummary) -> rx.Component:
-    is_published_live = (w.status == "published") & w.is_enabled & ~w.is_revoked
+    is_published_live = (w.status == "published") & w.is_enabled & (w.is_revoked == False)  # noqa: E712
     is_card_busy = WidgetState.busy_card_widget_id == w.id
     return rx.card(
         rx.vstack(
@@ -1366,7 +1370,7 @@ def _widget_list_card(w: WidgetSummary) -> rx.Component:
                         width="11px",
                         height="11px",
                         border_radius="9999px",
-                        background=rx.cond(w.is_revoked | ~w.is_enabled, rx.color("red", 9), rx.cond(w.status == "published", rx.color("green", 9), w.primary_color)),
+                        background=rx.cond(w.is_revoked | (w.is_enabled == False), rx.color("red", 9), rx.cond(w.status == "published", rx.color("green", 9), w.primary_color)),  # noqa: E712
                         flex_shrink="0",
                     ),
                     rx.heading(w.name, as_="h2", class_name="qp-type-h4", truncate=True),
@@ -1379,7 +1383,7 @@ def _widget_list_card(w: WidgetSummary) -> rx.Component:
                     rx.badge(
                         rx.cond(w.is_revoked, "revoked", rx.cond(w.is_enabled, w.status, "disabled")),
                         size="1",
-                        color_scheme=rx.cond(w.is_revoked | ~w.is_enabled, "red", rx.cond(w.status == "published", "green", "amber")),
+                        color_scheme=rx.cond(w.is_revoked | (w.is_enabled == False), "red", rx.cond(w.status == "published", "green", "amber")),  # noqa: E712
                         variant="soft",
                         radius="full",
                         flex_shrink="0",
@@ -1402,18 +1406,13 @@ def _widget_list_card(w: WidgetSummary) -> rx.Component:
                         ),
                         rx.dropdown_menu.content(
                             rx.dropdown_menu.item(
-                                rx.link(
-                                    rx.hstack(
-                                        rx.icon("pencil", size=14),
-                                        rx.text("Edit"),
-                                        spacing="2",
-                                        align="center",
-                                    ),
-                                    href=f"/widgets/{w.id}?tab=appearance",
-                                    underline="none",
-                                    color="var(--qp-text)",
-                                    width="100%",
-                                )
+                                rx.hstack(
+                                    rx.icon("pencil", size=14),
+                                    rx.text("Edit"),
+                                    spacing="2",
+                                    align="center",
+                                ),
+                                on_click=rx.redirect(f"/widgets/{w.id}?tab=appearance"),
                             ),
                             rx.dropdown_menu.item(
                                 rx.hstack(
@@ -1806,6 +1805,7 @@ def widget_detail_page() -> rx.Component:
                 rx.button(
                     rx.icon("eye", size=14),
                     "Preview",
+                    id="qp-widget-preview-trigger",
                     variant="outline",
                     color_scheme="jade",
                     size="2",
@@ -1908,6 +1908,16 @@ def widget_detail_page() -> rx.Component:
         ),
         _revoke_dialog(),
         _delete_dialog(),
+        rx.script(
+            "(function(){"
+            "if(window.__qpPreviewMqBound)return;"
+            "window.__qpPreviewMqBound=true;"
+            "var mq=window.matchMedia('(min-width: 1024px)');"
+            "var syncClose=function(){if(mq.matches){var btn=document.querySelector('.qp-widget-preview-close');if(btn)btn.click();}};"
+            "if(typeof mq.addEventListener==='function'){mq.addEventListener('change',syncClose);}else if(typeof mq.addListener==='function'){mq.addListener(syncClose);}"
+            "window.addEventListener('resize',syncClose,{passive:true});"
+            "})();"
+        ),
         class_name="qp-widget-studio-shell",
     )
     return app_shell(body, active_nav="widget_detail", full_bleed=True)

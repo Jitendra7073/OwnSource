@@ -795,7 +795,7 @@ class WidgetState(rx.State):
     async def create_new_widget(self):
         name = self.new_widget_name.strip()
         if not name:
-            yield rx.toast.error("Please enter a widget name.")
+            yield rx.toast.error("Enter a widget name")
             return
         self.creating = True
         self.error = ""
@@ -813,7 +813,7 @@ class WidgetState(rx.State):
                 return
             new_id = str(res.data.get("id") or "")
             self.selected_id = new_id
-            yield rx.toast.success(f"Created widget '{name}'")
+            yield rx.toast.success("Widget created")
             yield rx.redirect(f"/widgets/{new_id}?tab=appearance")
         finally:
             self.creating = False
@@ -885,7 +885,7 @@ class WidgetState(rx.State):
             return None
         parsed = _parse_color_to_hex(self.manual_color_text)
         if not parsed:
-            return rx.toast.error("Enter a valid HEX (#243e36), RGB (rgb(36, 62, 54)), or HSL (hsl(162, 27%, 19%)) color.")
+            return rx.toast.error("Invalid color format")
         setattr(self, field_name, parsed)
         self.manual_color_text = _format_hex_as(parsed, self.color_format)
         self.has_unpublished_changes = True
@@ -1248,7 +1248,7 @@ class WidgetState(rx.State):
         self.window_width = 390
         self.window_height = 600
         self.has_unpublished_changes = True
-        return [rx.toast.info("Draft reset to default styling"), self._preview_sync_script()]
+        return [rx.toast.info("Draft reset"), self._preview_sync_script()]
 
     @rx.event
     def set_int_field(self, field_name: str, raw_val: str):
@@ -1369,9 +1369,9 @@ class WidgetState(rx.State):
             new_approved = bool(res.data.get("public_approved"))
             self._update_doc_option_classification(doc_id, new_class, new_approved)
             if new_approved:
-                yield rx.toast.success("Set to L0_PUBLIC (approved for public widgets)")
+                yield rx.toast.success("Approved for public widgets")
             else:
-                yield rx.toast.info(f"Set to {new_class} (private)")
+                yield rx.toast.info("Set to private")
         finally:
             self.busy_doc_id = ""
 
@@ -1384,7 +1384,7 @@ class WidgetState(rx.State):
         target_ids = list(self.new_selected_doc_ids if is_new else self.selected_doc_ids)
         docs_list = self.new_available_docs if is_new else self.available_docs
         if not target_ids:
-            yield rx.toast.info("Select at least one document first.")
+            yield rx.toast.info("Select a document")
             return
         approve = clean_class == "L0_PUBLIC"
         docs_by_id = {d.id: d for d in docs_list}
@@ -1498,7 +1498,7 @@ class WidgetState(rx.State):
             self.error = res.error or "Failed to publish widget."
             return
         self._apply_widget_detail(res.data)
-        yield rx.toast.success(f"Published version v{self.published_version}")
+        yield rx.toast.success(f"Published v{self.published_version}")
         async for ev in self._load_selected(self.selected_id):
             yield ev
 
@@ -1513,7 +1513,7 @@ class WidgetState(rx.State):
             if not res.ok:
                 self.error = res.error or "Rollback failed."
                 return
-            yield rx.toast.success(f"Rolled back to configuration from v{version}")
+            yield rx.toast.success(f"Rolled back to v{version}")
             async for ev in self._load_selected(self.selected_id):
                 yield ev
         finally:
@@ -1668,7 +1668,7 @@ class WidgetState(rx.State):
                     app_state._clear_session_and_workspace()
                     yield rx.redirect("/login")
                     return
-            yield rx.toast.warning("Widget revoked — all active visitor sessions terminated.")
+            yield rx.toast.warning("Widget revoked")
         finally:
             self.revoking = False
 
@@ -1709,11 +1709,11 @@ class WidgetState(rx.State):
                     app_state._clear_session_and_workspace()
                     yield rx.redirect("/login")
                     return
-                yield rx.toast.success("Widget deleted permanently")
+                yield rx.toast.success("Widget deleted")
             else:
                 self.preview_panel_open = False
                 self.selected_id = ""
-                yield rx.toast.success("Widget deleted permanently")
+                yield rx.toast.success("Widget deleted")
                 yield rx.redirect("/widgets")
         finally:
             self.deleting = False
@@ -1740,7 +1740,7 @@ class WidgetState(rx.State):
                 return
             self.new_origin_input = ""
             self.new_origin_label = ""
-            yield rx.toast.success("Authorized origin added")
+            yield rx.toast.success("Origin added")
             async for ev in self._load_selected(self.selected_id):
                 yield ev
         finally:
@@ -1759,7 +1759,7 @@ class WidgetState(rx.State):
             if not res.ok:
                 self.error = res.error or "Could not update origin."
                 return
-            yield rx.toast.info("Origin enabled" if enabled else "Origin disabled — active sessions blocked")
+            yield rx.toast.info("Origin enabled" if enabled else "Origin disabled")
             async for ev in self._load_selected(self.selected_id):
                 yield ev
         finally:
