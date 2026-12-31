@@ -11,8 +11,8 @@ config = rx.Config(
             theme=rx.theme(
                 appearance="light",
                 has_background=True,
-                accent_color="orange",
-                gray_color="sand",
+                accent_color="jade",
+                gray_color="sage",
                 radius="large",
                 scaling="100%",
             )

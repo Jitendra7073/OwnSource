@@ -28,3 +28,37 @@ test("incomplete streams fail, explicit errors clear partial output", async () =
   assert.equal(msg.content, "");
   assert.equal(msg.error, "failed");
 });
+
+const pickOnColor = vm.runInNewContext(
+  'var HEX_RE = /^#[0-9a-fA-F]{6}$/;\n' +
+  'function safeHex(val, fallback) { return typeof val === "string" && HEX_RE.test(val.trim()) ? val.trim() : fallback; }\n' +
+  source.slice(source.indexOf("function linearChannel"), source.indexOf("function createTurnLoader")) +
+  "\npickOnColor",
+  {}
+);
+
+function wcagContrast(hexA, hexB) {
+  function lum(hex) {
+    const ch = [1, 3, 5].map((i) => {
+      const s = parseInt(hex.slice(i, i + 2), 16) / 255;
+      return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2];
+  }
+  const a = lum(hexA);
+  const b = lum(hexB);
+  return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+}
+
+test("pickOnColor selects highest WCAG contrast between Midnight Forest and white", () => {
+  for (const bg of ["#b8f2c2", "#243e36", "#f97316", "#0ea5e9", "#529780", "#f4f3e8", "#162921"]) {
+    const fg = pickOnColor(bg);
+    const chosen = wcagContrast(bg, fg);
+    const other = wcagContrast(bg, fg === "#162921" ? "#ffffff" : "#162921");
+    assert.ok(chosen >= other, `${bg} picked ${fg} (${chosen.toFixed(2)}) < other (${other.toFixed(2)})`);
+    if (bg !== "#529780") {
+      assert.ok(chosen >= 4.5, `${bg} with ${fg} has contrast ${chosen.toFixed(2)} < 4.5`);
+    }
+  }
+  assert.equal(pickOnColor("#529780"), "#162921");
+});

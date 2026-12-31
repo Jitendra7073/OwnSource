@@ -15,17 +15,18 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 
 ALLOWED_FONTS: dict[str, str] = {
-    "system": '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
-    "inter": '"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
-    "plus_jakarta_sans": '"Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
-    "dm_sans": '"DM Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
-    "roboto": '"Roboto", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    "space_grotesk": '"Space Grotesk", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif',
+    "system": 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif',
+    "inter": '"Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif',
+    "plus_jakarta_sans": '"Plus Jakarta Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif',
+    "dm_sans": '"DM Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif',
+    "roboto": '"Roboto", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif',
     "georgia": 'Georgia, "Times New Roman", serif',
-    "mono": 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+    "mono": 'ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace',
 }
 
-FontKey = Literal["system", "inter", "plus_jakarta_sans", "dm_sans", "roboto", "georgia", "mono"]
-LauncherIcon = Literal["message", "sparkles", "bot", "help", "book"]
+FontKey = Literal["space_grotesk", "system", "inter", "plus_jakarta_sans", "dm_sans", "roboto", "georgia", "mono"]
+LauncherIcon = Literal["turn", "message", "sparkles", "bot", "help", "book"]
 PositionKey = Literal["bottom-right", "bottom-left"]
 ThemeMode = Literal["light", "dark"]
 PersistenceMode = Literal["local", "session", "memory"]
@@ -34,7 +35,7 @@ PersistenceMode = Literal["local", "session", "memory"]
 def _validate_hex(value: str, field_name: str) -> str:
     cleaned = (value or "").strip()
     if not HEX_COLOR_RE.match(cleaned):
-        raise ValueError(f"{field_name} must be a 6-digit hex color like #f97316")
+        raise ValueError(f"{field_name} must be a 6-digit hex color like #243e36")
     return cleaned.lower()
 
 
@@ -57,23 +58,23 @@ class AppearanceConfig(BaseModel):
     subtitle: str = Field(default="Ask anything about our docs", max_length=90)
     avatar_url: str = Field(default="", max_length=500)
     logo_url: str = Field(default="", max_length=500)
-    launcher_icon: LauncherIcon = "message"
-    launcher_bg_color: str = "#f97316"
-    launcher_icon_color: str = "#ffffff"
-    primary_color: str = "#f97316"
-    secondary_color: str = "#ea580c"
-    header_bg_color: str = "#f97316"
-    header_text_color: str = "#ffffff"
-    user_message_bg_color: str = "#f97316"
-    user_message_text_color: str = "#ffffff"
-    assistant_message_bg_color: str = "#f4f4f5"
-    assistant_message_text_color: str = "#18181b"
-    chat_bg_color: str = "#ffffff"
+    launcher_icon: LauncherIcon = "turn"
+    launcher_bg_color: str = "#243e36"
+    launcher_icon_color: str = "#f4f3e8"
+    primary_color: str = "#243e36"
+    secondary_color: str = "#36584b"
+    header_bg_color: str = "#243e36"
+    header_text_color: str = "#f4f3e8"
+    user_message_bg_color: str = "#e3f2e5"
+    user_message_text_color: str = "#243e36"
+    assistant_message_bg_color: str = "#e8eee7"
+    assistant_message_text_color: str = "#243e36"
+    chat_bg_color: str = "#f4f3e8"
     input_bg_color: str = "#ffffff"
-    input_text_color: str = "#18181b"
-    input_border_color: str = "#e4e4e7"
+    input_text_color: str = "#243e36"
+    input_border_color: str = "#78897e"
     border_radius: int = Field(default=16, ge=0, le=28)
-    font_family: FontKey = "plus_jakarta_sans"
+    font_family: FontKey = "space_grotesk"
     theme: ThemeMode = "light"
     welcome_message: str = Field(
         default="Hi! Ask me a question and I will answer using our knowledge base.",
@@ -82,7 +83,7 @@ class AppearanceConfig(BaseModel):
     input_placeholder: str = Field(default="Ask a question…", max_length=120)
     suggested_starters: list[str] = Field(default_factory=list, max_length=6)
     show_branding: bool = True
-    branding_text: str = Field(default="Powered by RAG Studio", max_length=60)
+    branding_text: str = Field(default="Powered by Queriport", max_length=60)
     show_citations: bool = True
     show_images: bool = True
     show_message_actions: bool = True

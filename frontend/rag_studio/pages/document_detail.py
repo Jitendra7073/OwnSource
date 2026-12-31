@@ -25,7 +25,7 @@ def _meta_row(label: str, value: rx.Component) -> rx.Component:
 def _transcript_chunk_card(chunk) -> rx.Component:
     return rx.box(
         rx.vstack(
-            rx.badge(f"Section {chunk.ordinal}", size="1", variant="soft", color_scheme="orange"),
+            rx.badge(f"Section {chunk.ordinal}", size="1", variant="soft", color_scheme="jade"),
             rx.text(chunk.content, size="2", white_space="pre-wrap", line_height="1.65"),
             spacing="2",
             align="start",
@@ -116,6 +116,7 @@ def _youtube_preview_panel() -> rx.Component:
                             color_scheme="amber",
                             variant="soft",
                             width="100%",
+                            role="alert",
                         ),
                     ),
                 ),
@@ -124,7 +125,7 @@ def _youtube_preview_panel() -> rx.Component:
                     rx.center(rx.spinner(size="2"), padding_y="48px", width="100%"),
                     rx.cond(
                         AppState.transcript_error != "",
-                        rx.callout(AppState.transcript_error, icon="triangle-alert", color_scheme="red", width="100%"),
+                        rx.callout(AppState.transcript_error, icon="triangle-alert", color_scheme="red", width="100%", role="alert"),
                         rx.cond(
                             AppState.transcript_chunks.length() > 0,
                             rx.box(
@@ -165,7 +166,7 @@ def _preview_panel() -> rx.Component:
             rx.vstack(
                 rx.hstack(
                     rx.hstack(
-                        rx.icon("eye", size=16, color=rx.color("orange", 10)),
+                        rx.icon("eye", size=16, color="var(--qp-link)"),
                         rx.text("Preview", size="3", weight="bold"),
                         spacing="2",
                         align="center",
@@ -184,7 +185,7 @@ def _preview_panel() -> rx.Component:
                         rx.cond(
                             AppState.preview_url != "",
                             rx.link(
-                                rx.button(rx.icon("external-link", size=13), "Open / Download", size="1", variant="soft", color_scheme="orange"),
+                                rx.button(rx.icon("external-link", size=13), "Open / Download", size="1", variant="soft", color_scheme="jade"),
                                 href=AppState.preview_url,
                                 is_external=True,
                             ),
@@ -199,7 +200,7 @@ def _preview_panel() -> rx.Component:
                 ),
                 rx.cond(
                     AppState.preview_error != "",
-                    rx.callout(AppState.preview_error, icon="triangle-alert", color_scheme="amber", size="1", width="100%"),
+                    rx.callout(AppState.preview_error, icon="triangle-alert", color_scheme="amber", size="1", width="100%", role="alert"),
                 ),
                 rx.cond(
                     AppState.preview_parts.length() > 1,
@@ -211,7 +212,7 @@ def _preview_panel() -> rx.Component:
                                 p.label,
                                 size="1",
                                 variant=rx.cond(AppState.preview_active_part == p.part, "solid", "soft"),
-                                color_scheme=rx.cond(AppState.preview_active_part == p.part, "orange", "gray"),
+                                color_scheme=rx.cond(AppState.preview_active_part == p.part, "jade", "gray"),
                                 on_click=AppState.select_preview_part(p.part),
                             ),
                         ),
@@ -270,6 +271,7 @@ def _preview_panel() -> rx.Component:
                                 rx.center(
                                     rx.image(
                                         src=AppState.preview_url,
+                                        alt=AppState.active_document.name,
                                         max_height="520px",
                                         border_radius="12px",
                                         object_fit="contain",
@@ -348,7 +350,7 @@ def _extracted_asset_card(asset: AssetItem) -> rx.Component:
                 ),
             ),
             rx.hstack(
-                rx.badge(asset.asset_type, size="1", variant="soft", color_scheme="orange"),
+                rx.badge(asset.asset_type, size="1", variant="soft", color_scheme="jade"),
                 rx.cond(asset.page_label != "", rx.badge(asset.page_label, size="1", variant="surface", color_scheme="gray")),
                 spacing="1",
                 wrap="wrap",
@@ -359,8 +361,8 @@ def _extracted_asset_card(asset: AssetItem) -> rx.Component:
         ),
         padding="10px",
         border_radius="12px",
-        border=f"1px solid {rx.color('gray', 5)}",
-        background=rx.color("gray", 2),
+        border="1px solid var(--qp-border-control)",
+        background="var(--qp-surface)",
         class_name="rag-asset-card",
     )
 
@@ -369,9 +371,9 @@ def _extracted_assets_panel() -> rx.Component:
     return rx.card(
         rx.vstack(
             rx.hstack(
-                rx.icon("images", size=16, color=rx.color("orange", 10)),
+                rx.icon("images", size=16, color="var(--qp-link)"),
                 rx.text("Extracted visuals", size="3", weight="bold"),
-                rx.badge(AppState.doc_assets.length(), size="1", variant="soft", color_scheme="orange"),
+                rx.badge(AppState.doc_assets.length(), size="1", variant="soft", color_scheme="jade"),
                 rx.spacer(),
                 rx.button(
                     rx.icon("refresh-cw", size=13),
@@ -485,11 +487,11 @@ def document_detail_page() -> rx.Component:
                                 rx.cond(
                                     doc.source_type == "youtube",
                                     rx.icon("video", size=22, color=rx.color("red", 10)),
-                                    rx.icon("file-text", size=22, color=rx.color("orange", 10)),
+                                    rx.icon("file-text", size=22, color="var(--qp-link)"),
                                 ),
                                 padding="12px",
                                 border_radius="12px",
-                                background=rx.cond(doc.source_type == "youtube", rx.color("red", 3), rx.color("orange", 3)),
+                                background=rx.cond(doc.source_type == "youtube", rx.color("red", 3), "var(--qp-surface-selected)"),
                                 flex_shrink="0",
                             ),
                             rx.vstack(
@@ -516,7 +518,7 @@ def document_detail_page() -> rx.Component:
                                 rx.cond(
                                     (doc.state == "ready") & doc.retrieval_enabled & (doc.deleted_at == ""),
                                     rx.link(
-                                        rx.button(rx.icon("message-square-text", size=14), "Chat", color_scheme="orange"),
+                                        rx.button(rx.icon("message-square-text", size=14), "Chat", color_scheme="jade"),
                                         href=f"/chat?doc={doc.id}",
                                     ),
                                 ),
@@ -536,14 +538,15 @@ def document_detail_page() -> rx.Component:
                                     checked=doc.retrieval_enabled,
                                     disabled=(doc.state != "ready") | (doc.deleted_at != ""),
                                     on_change=lambda v: AppState.toggle_document_retrieval(doc.id, v),
-                                    color_scheme="orange",
+                                    color_scheme="jade",
+                                    custom_attrs={"aria-label": "Use in chat answers"},
                                 ),
                                 rx.vstack(
                                     rx.text("Use in chat answers", size="2", weight="medium"),
                                     rx.text(
                                         rx.cond(
                                             doc.retrieval_enabled,
-                                            "Active — RAG Studio can pull answers from this source.",
+                                            "Active — Queriport can pull answers from this source.",
                                             "Paused — hidden from answers without deleting.",
                                         ),
                                         size="1",
@@ -566,13 +569,13 @@ def document_detail_page() -> rx.Component:
                 ),
                 # Compact responsive metadata strip
                 rx.grid(
-                    stat_card("Status", doc.state, "activity", "green"),
-                    stat_card("Sections indexed", doc.chunk_count, "layers", "orange"),
+                    stat_card("Status", doc.state, "activity", "gray"),
+                    stat_card("Sections indexed", doc.chunk_count, "layers", "jade"),
                     stat_card(
                         "Image scan",
                         rx.cond(doc.process_images, "On", "Off"),
                         "scan-eye",
-                        "amber",
+                        "gray",
                     ),
                     stat_card(
                         "Type",
@@ -607,15 +610,17 @@ def document_detail_page() -> rx.Component:
                                 _meta_row(
                                     "Document ID",
                                     rx.hstack(
-                                        rx.text(doc.id, size="1", class_name="rag-code-mono"),
+                                        rx.text(doc.id, class_name="qp-type-code", style={"overflowWrap": "anywhere"}),
                                         rx.icon_button(
                                             rx.icon("copy", size=12),
                                             size="1",
                                             variant="ghost",
+                                            aria_label="Copy document ID",
                                             on_click=AppState.copy_text(doc.id, "Document ID copied"),
                                         ),
                                         spacing="1",
                                         align="center",
+                                        wrap="wrap",
                                     ),
                                 ),
                                 _meta_row("Storage mode", rx.text(doc.storage_mode, size="2")),
@@ -648,7 +653,7 @@ def document_detail_page() -> rx.Component:
                         rx.hstack(
                             rx.dialog.title(AppState.active_asset.title, margin="0", size="4"),
                             rx.spacer(),
-                            rx.dialog.close(rx.icon_button(rx.icon("x", size=16), variant="ghost", size="1", color_scheme="gray")),
+                            rx.dialog.close(rx.icon_button(rx.icon("x", size=16), variant="ghost", size="1", color_scheme="gray", aria_label="Close")),
                             width="100%",
                             align="center",
                         ),
@@ -678,7 +683,7 @@ def document_detail_page() -> rx.Component:
                             rx.hstack(
                                 rx.spacer(),
                                 rx.link(
-                                    rx.button(rx.icon("download", size=14), "Download image", size="2", color_scheme="orange"),
+                                    rx.button(rx.icon("download", size=14), "Download image", size="2", color_scheme="jade"),
                                     href=AppState.active_asset.download_url,
                                     is_external=True,
                                 ),

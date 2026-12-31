@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import reflex as rx
 
+from rag_studio.components.form_controls import qp_input
 from rag_studio.components.ui import brand_mark, theme_menu
 from rag_studio.state import AppState
 
 
 def _brand_header(subtitle: str) -> rx.Component:
     return rx.vstack(
-        brand_mark(48),
-        rx.heading("RAG Studio", size="6", weight="bold", letter_spacing="-0.03em"),
-        rx.text(subtitle, size="2", color=rx.color("gray", 10), align="center"),
+        brand_mark(48, decorative=True),
+        rx.heading("Queriport", as_="h1", class_name="qp-type-h1", color="var(--qp-text)"),
+        rx.text(subtitle, class_name="qp-type-body-sm", color="var(--qp-text-secondary)", align="center"),
         spacing="2",
         align="center",
         width="100%",
@@ -35,10 +36,10 @@ def _last_used_badge() -> rx.Component:
     return rx.box(
         rx.badge(
             "Last used",
-            color_scheme="orange",
             variant="soft",
             size="1",
             radius="full",
+            class_name="qp-badge-mint",
         ),
         display="inline-flex",
         position="absolute",
@@ -46,7 +47,7 @@ def _last_used_badge() -> rx.Component:
         right="10px",
         z_index="1",
         pointer_events="none",
-        background="var(--color-panel-solid)",
+        background="var(--qp-surface)",
         border_radius="9999px",
         line_height="1",
     )
@@ -69,7 +70,7 @@ def _oauth_button(
                 justify_content="center",
                 flex_shrink="0",
             ),
-            rx.text(label, size="2", weight="medium"),
+            rx.text(label, class_name="qp-type-button"),
             align="center",
             justify="center",
             spacing="2",
@@ -97,7 +98,7 @@ def oauth_providers_section(show_last_used: bool = True) -> rx.Component:
     return rx.vstack(
         rx.hstack(
             rx.separator(flex="1"),
-            rx.text("OR CONTINUE WITH", size="1", weight="bold", color=rx.color("gray", 9)),
+            rx.text("Or continue with", class_name="qp-type-label", color="var(--qp-text-muted)"),
             rx.separator(flex="1"),
             width="100%",
             align="center",
@@ -140,21 +141,23 @@ def login_page() -> rx.Component:
                     _brand_header("Sign in to your private document & chat workspace."),
                     rx.cond(
                         AppState.auth_error != "",
-                        rx.callout(AppState.auth_error, icon="triangle-alert", color_scheme="red", size="2", width="100%"),
+                        rx.callout(AppState.auth_error, icon="triangle-alert", color_scheme="red", size="2", width="100%", role="alert"),
                     ),
                     rx.cond(
                         AppState.auth_notice != "",
-                        rx.callout(AppState.auth_notice, icon="circle-check", color_scheme="green", size="2", width="100%"),
+                        rx.callout(AppState.auth_notice, icon="circle-check", color_scheme="green", size="2", width="100%", role="status"),
                     ),
                     rx.form.root(
                         rx.vstack(
-                            rx.text("Email", size="2", weight="medium"),
-                            rx.input(
-                                rx.input.slot(rx.icon("mail", size=14)),
-                                type="email",
+                            rx.el.label("Email", html_for="login-email", class_name="qp-type-label", style={"color": "var(--qp-text-secondary)"}),
+                            qp_input(
+                                input_id="login-email",
+                                input_type="email",
                                 placeholder="you@company.com",
                                 name="email",
                                 required=True,
+                                auto_complete="email",
+                                leading_icon="mail",
                                 size="3",
                                 width="100%",
                             ),
@@ -162,26 +165,25 @@ def login_page() -> rx.Component:
                             width="100%",
                         ),
                         rx.vstack(
-                            rx.text("Password", size="2", weight="medium"),
-                            rx.input(
-                                rx.input.slot(rx.icon("lock", size=14)),
-                                rx.input.slot(
-                                    rx.icon_button(
-                                        rx.cond(AppState.show_auth_password, rx.icon("eye-off", size=15), rx.icon("eye", size=15)),
-                                        variant="ghost",
-                                        color_scheme="gray",
-                                        size="1",
-                                        type="button",
-                                        on_click=AppState.toggle_show_auth_password,
-                                        aria_label="Toggle password visibility",
-                                        cursor="pointer",
-                                    ),
-                                    side="right",
-                                ),
-                                type=rx.cond(AppState.show_auth_password, "text", "password"),
+                            rx.el.label("Password", html_for="login-password", class_name="qp-type-label", style={"color": "var(--qp-text-secondary)"}),
+                            qp_input(
+                                input_id="login-password",
+                                input_type=rx.cond(AppState.show_auth_password, "text", "password"),
                                 placeholder="Enter your password",
                                 name="password",
                                 required=True,
+                                auto_complete="current-password",
+                                leading_icon="lock",
+                                right_slot=rx.icon_button(
+                                    rx.cond(AppState.show_auth_password, rx.icon("eye-off", size=15), rx.icon("eye", size=15)),
+                                    variant="ghost",
+                                    color_scheme="gray",
+                                    size="1",
+                                    type="button",
+                                    on_click=AppState.toggle_show_auth_password,
+                                    aria_label="Toggle password visibility",
+                                    cursor="pointer",
+                                ),
                                 size="3",
                                 width="100%",
                             ),
@@ -191,7 +193,8 @@ def login_page() -> rx.Component:
                         rx.box(
                             rx.button(
                                 rx.cond(AppState.auth_loading, "Signing in…", "Sign in"),
-                                color_scheme="orange",
+                                color_scheme="jade",
+                                class_name="qp-primary-btn",
                                 size="3",
                                 width="100%",
                                 loading=AppState.auth_loading,
@@ -209,8 +212,8 @@ def login_page() -> rx.Component:
                     ),
                     oauth_providers_section(),
                     rx.hstack(
-                        rx.text("New to RAG Studio?", size="2", color=rx.color("gray", 10)),
-                        rx.link(rx.text("Create an account", size="2", weight="medium", color=rx.color("orange", 11)), href="/signup"),
+                        rx.text("New to Queriport?", class_name="qp-type-body-sm", color="var(--qp-text-secondary)"),
+                        rx.link(rx.text("Create an account", class_name="qp-type-body-sm", weight="medium", color="var(--qp-link)"), href="/signup", underline="always"),
                         spacing="2",
                         justify="center",
                         width="100%",
@@ -224,9 +227,11 @@ def login_page() -> rx.Component:
             ),
             width="100%",
             max_width="440px",
-            padding="20px",
+            padding_x=["14px", "20px", "20px"],
+            padding_top=["60px", "20px", "20px"],
+            padding_bottom="20px",
         ),
         min_height="var(--studio-height, 100vh)",
         width="100%",
-        background=rx.color("gray", 2),
+        background="var(--qp-canvas)",
     )

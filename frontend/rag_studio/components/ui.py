@@ -1,23 +1,74 @@
-"""Shared visual primitives styled with the warm orange Cognivo-inspired Radix theme."""
+"""Shared Queriport visual primitives: TURN logo, Contour to Core loader, badges, cards, theme menu, and skeletons."""
 
 from __future__ import annotations
 
 import reflex as rx
 from reflex.style import color_mode, set_color_mode
 
+# Approved Queriport TURN symbol vector path (single source of truth; do not modify geometry).
+TURN_MARK_PATH = (
+    "M 12,26 Q 12,12 26,12 H 61 Q 88,12 88,39 V 44 H 66 V 39 Q 66,34 61,34 "
+    "H 34 V 45 Q 34,50 39,50 H 57 Q 70,50 70,63 V 67 H 88 V 73 Q 88,88 73,88 "
+    "H 39 Q 12,88 12,61 Z"
+)
 
-def brand_mark(size: int = 32) -> rx.Component:
-    """Crisp geometric woven-square brand emblem echoing the Cognivo prototype."""
+
+def brand_mark(size: int = 32, *, decorative: bool = True, inherit_color: bool = False) -> rx.Component:
+    """Approved static Queriport TURN symbol adapting to active theme or inheriting parent color."""
+    a11y = 'aria-hidden="true"' if decorative else 'role="img" aria-label="Queriport"'
     return rx.html(
-        f"""
-        <svg width="{size}" height="{size}" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-          <rect x="4" y="10" width="22" height="4.5" rx="1.5" fill="#F97316"/>
-          <rect x="10" y="21.5" width="22" height="4.5" rx="1.5" fill="#FB923C"/>
-          <rect x="10" y="4" width="4.5" height="22" rx="1.5" fill="#EA580C"/>
-          <rect x="21.5" y="10" width="4.5" height="22" rx="1.5" fill="#F97316"/>
-          <rect x="14.5" y="14.5" width="7" height="7" rx="1.5" fill="#FFFFFF" fill-opacity="0.18"/>
-        </svg>
-        """,
+        f'<svg width="{size}" height="{size}" viewBox="0 0 100 100" fill="none" '
+        f'xmlns="http://www.w3.org/2000/svg" {a11y}>'
+        f'<path d="{TURN_MARK_PATH}" fill="currentColor"/>'
+        "</svg>",
+        class_name="qp-turn-mark-inherit" if inherit_color else "qp-turn-mark",
+    )
+
+
+def brand_lockup(size: int = 28, *, compact: bool = False) -> rx.Component:
+    """Inline Queriport TURN mark + Space Grotesk wordmark adapting cleanly to active theme."""
+    return rx.hstack(
+        brand_mark(size, decorative=True),
+        rx.text(
+            "Queriport",
+            as_="span",
+            class_name="qp-type-wordmark-compact" if compact else "qp-type-wordmark",
+            color="var(--qp-text)",
+        ),
+        spacing="2",
+        align="center",
+    )
+
+
+_TURN_LOADER_SEQ = 0
+
+
+def turn_loader(size: int = 24, uid: str | None = None) -> rx.Component:
+    """Approved Contour to Core animation (2.45s cycle, reduced-motion static fallback)."""
+    global _TURN_LOADER_SEQ
+    if not uid:
+        _TURN_LOADER_SEQ += 1
+        uid = f"tl-{_TURN_LOADER_SEQ}"
+    grad_id = f"qp-tl-grad-{uid}"
+    return rx.html(
+        f'<svg class="qp-turn-loader" width="{size}" height="{size}" viewBox="0 0 100 100" '
+        f'xmlns="http://www.w3.org/2000/svg" aria-hidden="true">'
+        f"<defs>"
+        f'<linearGradient id="{grad_id}" x1="0" y1="0" x2="100" y2="100" gradientUnits="userSpaceOnUse">'
+        f'<stop offset="0" stop-color="#529780"/>'
+        f'<stop offset="0.52" stop-color="#B8F2C2"/>'
+        f'<stop offset="1" stop-color="#F4FFED"/>'
+        f"</linearGradient>"
+        f"</defs>"
+        f'<g class="qp-tl-anim">'
+        f'<path class="qp-tl-base" d="{TURN_MARK_PATH}"/>'
+        f'<path class="qp-tl-trace qp-tl-trace-light" d="{TURN_MARK_PATH}" pathLength="100"/>'
+        f'<path class="qp-tl-trace qp-tl-trace-dark" d="{TURN_MARK_PATH}" pathLength="100" style="stroke:url(#{grad_id})"/>'
+        f"</g>"
+        f'<g class="qp-tl-static">'
+        f'<path fill="var(--qp-logo-fill)" d="{TURN_MARK_PATH}"/>'
+        f"</g>"
+        f"</svg>",
         display="inline-flex",
         align_items="center",
         justify_content="center",
@@ -31,7 +82,7 @@ def state_badge(state: rx.Var[str] | str) -> rx.Component:
         ("ready", rx.badge(rx.icon("circle-check", size=12), "Ready", color_scheme="green", variant="soft", radius="full")),
         ("succeeded", rx.badge(rx.icon("circle-check", size=12), "Succeeded", color_scheme="green", variant="soft", radius="full")),
         ("ok", rx.badge(rx.icon("circle-check", size=12), "Healthy", color_scheme="green", variant="soft", radius="full")),
-        ("running", rx.badge(rx.icon("loader", size=12), "Running", color_scheme="orange", variant="soft", radius="full")),
+        ("running", rx.badge(rx.icon("loader", size=12), "Running", color_scheme="blue", variant="soft", radius="full")),
         ("pending", rx.badge(rx.icon("clock", size=12), "Pending", color_scheme="amber", variant="soft", radius="full")),
         ("queued", rx.badge(rx.icon("clock", size=12), "Queued", color_scheme="amber", variant="soft", radius="full")),
         ("failed", rx.badge(rx.icon("circle-x", size=12), "Failed", color_scheme="red", variant="soft", radius="full")),
@@ -43,26 +94,42 @@ def state_badge(state: rx.Var[str] | str) -> rx.Component:
 def source_type_badge(source_type: rx.Var[str] | str) -> rx.Component:
     return rx.match(
         source_type,
-        ("youtube", rx.badge(rx.icon("video", size=12), "YouTube", color_scheme="red", variant="surface", radius="full")),
-        rx.badge(rx.icon("file-text", size=12), "File", color_scheme="orange", variant="surface", radius="full"),
+        ("youtube", rx.badge(rx.icon("video", size=12), "YouTube", color_scheme="red", variant="soft", radius="full")),
+        rx.badge(rx.icon("file-text", size=12), "File", color_scheme="jade", variant="soft", radius="full"),
     )
 
 
-def stat_card(label: str, value: rx.Var | str, icon_name: str, color: str = "orange") -> rx.Component:
+def stat_card(label: str, value: rx.Var | str, icon_name: str, color: str = "jade") -> rx.Component:
+    icon_bg_map = {
+        "green": "var(--qp-success-bg)",
+        "amber": "var(--qp-warning-bg)",
+        "red": "var(--qp-error-bg)",
+        "blue": "var(--qp-info-bg)",
+        "gray": "var(--qp-surface-subtle)",
+    }
+    icon_fg_map = {
+        "green": "var(--qp-success-fg)",
+        "amber": "var(--qp-warning-fg)",
+        "red": "var(--qp-error-fg)",
+        "blue": "var(--qp-info-fg)",
+        "gray": "var(--qp-text-secondary)",
+    }
+    icon_bg = icon_bg_map.get(color, "var(--qp-surface-selected)")
+    icon_fg = icon_fg_map.get(color, "var(--qp-link)")
     return rx.card(
         rx.hstack(
             rx.vstack(
-                rx.text(label, size="1", color=rx.color("gray", 10), weight="medium"),
-                rx.heading(value, size="6", weight="bold"),
+                rx.text(label, class_name="qp-type-label", color="var(--qp-text-secondary)"),
+                rx.heading(value, as_="p", class_name="qp-type-metric qp-tabular", color="var(--qp-text)"),
                 spacing="1",
                 align="start",
             ),
             rx.spacer(),
             rx.box(
-                rx.icon(icon_name, size=18, color=rx.color(color, 11)),
+                rx.icon(icon_name, size=18, color=icon_fg),
                 padding="10px",
                 border_radius="12px",
-                background=rx.color(color, 3),
+                background=icon_bg,
             ),
             width="100%",
             align="center",
@@ -82,6 +149,7 @@ def error_banner(message: rx.Var[str]) -> rx.Component:
             variant="soft",
             size="2",
             width="100%",
+            role="alert",
         ),
     )
 
@@ -91,16 +159,16 @@ def api_key_notice(is_authenticated: rx.Var[bool]) -> rx.Component:
         ~is_authenticated,
         rx.callout(
             rx.hstack(
-                rx.text("Sign in to access your private knowledge base and chat history.", size="2"),
+                rx.text("Sign in to access your private knowledge base and chat history.", class_name="qp-type-body-sm"),
                 rx.spacer(),
-                rx.link(rx.button("Sign in", size="1", variant="soft", color_scheme="orange"), href="/login"),
+                rx.link(rx.button("Sign in", size="1", variant="solid", color_scheme="jade"), href="/login"),
                 width="100%",
                 align="center",
                 wrap="wrap",
                 spacing="2",
             ),
             icon="lock",
-            color_scheme="orange",
+            color_scheme="jade",
             variant="soft",
             width="100%",
         ),
@@ -128,10 +196,9 @@ def theme_menu() -> rx.Component:
         ),
         rx.dropdown_menu.content(
             rx.text(
-                "APPEARANCE",
-                size="1",
-                weight="bold",
-                color=rx.color("gray", 9),
+                "Appearance",
+                class_name="qp-type-label",
+                color="var(--qp-text-muted)",
                 padding_x="10px",
                 padding_y="4px",
             ),
@@ -140,11 +207,13 @@ def theme_menu() -> rx.Component:
                     rx.icon("sun", size=14),
                     rx.text("Light"),
                     rx.spacer(),
-                    rx.cond(color_mode == "light", rx.icon("check", size=13, color=rx.color("orange", 10))),
+                    rx.cond(color_mode == "light", rx.icon("check", size=13, color="var(--qp-link)")),
                     spacing="2",
                     align="center",
                     width="100%",
                 ),
+                role="menuitemradio",
+                custom_attrs={"aria-checked": rx.cond(color_mode == "light", "true", "false")},
                 on_click=set_color_mode("light"),
             ),
             rx.dropdown_menu.item(
@@ -152,11 +221,13 @@ def theme_menu() -> rx.Component:
                     rx.icon("moon", size=14),
                     rx.text("Dark"),
                     rx.spacer(),
-                    rx.cond(color_mode == "dark", rx.icon("check", size=13, color=rx.color("orange", 10))),
+                    rx.cond(color_mode == "dark", rx.icon("check", size=13, color="var(--qp-link)")),
                     spacing="2",
                     align="center",
                     width="100%",
                 ),
+                role="menuitemradio",
+                custom_attrs={"aria-checked": rx.cond(color_mode == "dark", "true", "false")},
                 on_click=set_color_mode("dark"),
             ),
             rx.dropdown_menu.item(
@@ -164,11 +235,13 @@ def theme_menu() -> rx.Component:
                     rx.icon("monitor", size=14),
                     rx.text("System"),
                     rx.spacer(),
-                    rx.cond(color_mode == "system", rx.icon("check", size=13, color=rx.color("orange", 10))),
+                    rx.cond(color_mode == "system", rx.icon("check", size=13, color="var(--qp-link)")),
                     spacing="2",
                     align="center",
                     width="100%",
                 ),
+                role="menuitemradio",
+                custom_attrs={"aria-checked": rx.cond(color_mode == "system", "true", "false")},
                 on_click=set_color_mode("system"),
             ),
             align="end",
@@ -185,19 +258,22 @@ def thinking_accordion(
     *,
     live: bool = True,
 ) -> rx.Component:
-    """Minimal borderless accordion with shimmer directly on the text and rotating step transition."""
+    """Minimal borderless accordion pairing Contour to Core motion with real backend status text."""
+    status_icon = turn_loader(24, uid="chat-thinking") if live else brand_mark(18, decorative=True)
+    label_text = rx.text(
+        rx.cond(current_label != "", current_label, "Working on your answer…"),
+        class_name="qp-type-label rag-thinking-label" if live else "qp-type-label",
+        color="var(--qp-text-secondary)",
+        white_space="nowrap",
+        overflow="hidden",
+        text_overflow="ellipsis",
+        role="status" if live else None,
+        custom_attrs={"aria-live": "polite"} if live else {},
+    )
     trigger_inner = rx.hstack(
+        status_icon,
         rx.box(
-            rx.text(
-                rx.cond(current_label != "", current_label, "Working on your answer…"),
-                size="2",
-                weight="regular",
-                color=rx.color("gray", 10),
-                class_name="rag-thinking-text-shimmer" if live else "",
-                white_space="nowrap",
-                overflow="hidden",
-                text_overflow="ellipsis",
-            ),
+            label_text,
             key=current_label if live else None,
             class_name="rag-step-rotate" if live else "",
             min_width="0",
@@ -205,11 +281,11 @@ def thinking_accordion(
         ),
         rx.cond(
             is_open,
-            rx.icon("chevron-down", size=14, color=rx.color("gray", 9)),
-            rx.icon("chevron-right", size=14, color=rx.color("gray", 9)),
+            rx.icon("chevron-down", size=14, color="var(--qp-text-muted)"),
+            rx.icon("chevron-right", size=14, color="var(--qp-text-muted)"),
         ),
         align="center",
-        spacing="1",
+        spacing="2",
         width="fit-content",
         max_width="100%",
         display="inline-flex",
@@ -221,8 +297,8 @@ def thinking_accordion(
             rx.foreach(
                 steps,
                 lambda step: rx.hstack(
-                    rx.icon("circle-check", size=12, color=rx.color("orange", 10), flex_shrink="0"),
-                    rx.text(step, size="1", color=rx.color("gray", 10), line_height="1.5"),
+                    rx.icon("circle-check", size=12, color="var(--qp-link)", flex_shrink="0"),
+                    rx.text(step, class_name="qp-type-caption", color="var(--qp-text-secondary)"),
                     spacing="2",
                     align="center",
                     width="100%",
@@ -232,24 +308,27 @@ def thinking_accordion(
             padding_left="12px",
             padding_top="6px",
             padding_bottom="2px",
-            margin_left="6px",
-            border_left=f"2px solid {rx.color('gray', 5)}",
+            margin_left="10px",
+            border_left="2px solid var(--qp-border)",
             width="100%",
         ),
     )
 
     shell = rx.vstack(
-        rx.box(
+        rx.el.button(
             trigger_inner,
-            padding_y="0px",
-            cursor="pointer",
+            type="button",
             on_click=on_toggle,
-            background="transparent",
-            border="none",
-            _hover={"opacity": "0.85"},
-            transition="opacity 0.12s ease",
-            width="fit-content",
-            max_width="100%",
+            aria_expanded=rx.cond(is_open, "true", "false"),
+            style={
+                "padding": "2px 0",
+                "cursor": "pointer",
+                "background": "transparent",
+                "border": "none",
+                "width": "fit-content",
+                "maxWidth": "100%",
+                "textAlign": "left",
+            },
         ),
         body,
         spacing="0",
@@ -257,7 +336,7 @@ def thinking_accordion(
         background="transparent",
         border="none",
         width="100%",
-        max_width="560px",
+        max_width="66ch",
     )
 
     if live:
@@ -271,38 +350,20 @@ def thinking_accordion(
 
 def thinking_indicator(phase: rx.Var[str]) -> rx.Component:
     return rx.hstack(
+        turn_loader(26, uid="indicator"),
         rx.box(
-            brand_mark(20),
-            width="32px",
-            height="32px",
-            border_radius="9999px",
-            background=rx.color("orange", 2),
-            border=f"1px solid {rx.color('orange', 5)}",
-            display="flex",
-            align_items="center",
-            justify_content="center",
-            flex_shrink="0",
-            class_name="rag-live-dot",
-        ),
-        rx.box(
-            rx.hstack(
-                rx.box(class_name="rag-thinking-dot"),
-                rx.box(class_name="rag-thinking-dot"),
-                rx.box(class_name="rag-thinking-dot"),
-                rx.text(
-                    rx.cond(phase != "", phase, "Thinking…"),
-                    size="2",
-                    color=rx.color("gray", 11),
-                    margin_left="6px",
-                ),
-                align="center",
-                spacing="1",
+            rx.text(
+                rx.cond(phase != "", phase, "Preparing your answer…"),
+                class_name="qp-type-label",
+                color="var(--qp-text-secondary)",
+                role="status",
+                custom_attrs={"aria-live": "polite"},
             ),
-            padding_x="15px",
-            padding_y="10px",
-            border_radius="14px",
-            background=rx.color("gray", 2),
-            border=f"1px solid {rx.color('gray', 5)}",
+            padding_x="14px",
+            padding_y="9px",
+            border_radius="12px",
+            background="var(--qp-surface)",
+            border="1px solid var(--qp-border)",
         ),
         align="center",
         spacing="3",
@@ -313,14 +374,14 @@ def thinking_indicator(phase: rx.Var[str]) -> rx.Component:
 def empty_state(icon_name: str, title: str, subtitle: str, action: rx.Component | None = None) -> rx.Component:
     children: list[rx.Component] = [
         rx.box(
-            rx.icon(icon_name, size=24, color=rx.color("orange", 11)),
+            rx.icon(icon_name, size=24, color="var(--qp-link)"),
             padding="14px",
             border_radius="16px",
-            background=rx.color("orange", 2),
-            border=f"1px solid {rx.color('orange', 5)}",
+            background="var(--qp-surface-selected)",
+            border="1px solid var(--qp-border)",
         ),
-        rx.heading(title, size="4", weight="bold", align="center"),
-        rx.text(subtitle, size="2", color=rx.color("gray", 10), align="center", max_width="420px", line_height="1.6"),
+        rx.heading(title, as_="h3", class_name="qp-type-h3", align="center", color="var(--qp-text)"),
+        rx.text(subtitle, class_name="qp-type-body-sm", color="var(--qp-text-secondary)", align="center", max_width="420px"),
     ]
     if action is not None:
         children.append(action)
@@ -341,10 +402,11 @@ def page_header(
         breadcrumb if breadcrumb is not None else rx.fragment(),
         rx.hstack(
             rx.vstack(
-                rx.heading(title, size=rx.breakpoints(initial="5", md="6"), weight="bold", letter_spacing="-0.025em"),
-                rx.text(subtitle, size="2", color=rx.color("gray", 10), line_height="1.5"),
+                rx.heading(title, as_="h1", class_name="qp-type-h1", color="var(--qp-text)"),
+                rx.text(subtitle, class_name="qp-type-body-sm", color="var(--qp-text-secondary)"),
                 spacing="1",
                 align="start",
+                min_width="0",
             ),
             rx.spacer(),
             actions if actions is not None else rx.fragment(),
@@ -359,7 +421,7 @@ def page_header(
 
 
 # ---------------------------------------------------------------------------
-# Reusable Flex Shimmer Skeleton Loaders
+# Reusable Flex Skeleton Loaders
 # ---------------------------------------------------------------------------
 
 def skeleton_block(
@@ -370,13 +432,14 @@ def skeleton_block(
     accent: bool = False,
     flex: str | None = None,
 ) -> rx.Component:
-    """Single GPU-shimmering skeleton bar."""
+    """Single skeleton placeholder bar honoring prefers-reduced-motion."""
     props: dict = {
         "width": width,
         "height": height,
         "border_radius": radius,
         "class_name": "rag-skeleton-accent" if accent else "rag-skeleton",
         "flex_shrink": "0",
+        "aria_hidden": "true",
     }
     if flex is not None:
         props["flex"] = flex
@@ -404,8 +467,8 @@ def profile_card_skeleton() -> rx.Component:
         ),
         padding="9px 10px",
         border_radius="12px",
-        background=rx.color("gray", 1),
-        border=f"1px solid {rx.color('gray', 5)}",
+        background="var(--qp-surface)",
+        border="1px solid var(--qp-border)",
         width="100%",
     )
 
@@ -468,7 +531,6 @@ def sidebar_chat_skeleton_list() -> rx.Component:
 def chat_messages_skeleton() -> rx.Component:
     """Flex user + assistant message bubble skeleton shown while loading a chat thread."""
     return rx.vstack(
-        # User bubble right
         rx.flex(
             rx.spacer(),
             rx.box(
@@ -476,13 +538,12 @@ def chat_messages_skeleton() -> rx.Component:
                 padding_x="16px",
                 padding_y="13px",
                 border_radius="18px 18px 4px 18px",
-                background=rx.color("orange", 2),
-                border=f"1px solid {rx.color('orange', 4)}",
+                background="var(--qp-surface-selected)",
+                border="1px solid var(--qp-border)",
             ),
             width="100%",
             align="center",
         ),
-        # Assistant reply left
         rx.vstack(
             skeleton_block("92%", "13px", "6px"),
             skeleton_block("84%", "13px", "6px"),
@@ -499,7 +560,6 @@ def chat_messages_skeleton() -> rx.Component:
             width="100%",
             max_width="680px",
         ),
-        # Second user turn
         rx.flex(
             rx.spacer(),
             rx.box(
@@ -507,13 +567,12 @@ def chat_messages_skeleton() -> rx.Component:
                 padding_x="16px",
                 padding_y="13px",
                 border_radius="18px 18px 4px 18px",
-                background=rx.color("orange", 2),
-                border=f"1px solid {rx.color('orange', 4)}",
+                background="var(--qp-surface-selected)",
+                border="1px solid var(--qp-border)",
             ),
             width="100%",
             align="center",
         ),
-        # Second assistant reply
         rx.vstack(
             skeleton_block("88%", "13px", "6px"),
             skeleton_block("74%", "13px", "6px"),
@@ -586,66 +645,111 @@ def widget_card_skeleton_grid() -> rx.Component:
 
 
 def widget_detail_skeleton() -> rx.Component:
-    """Skeleton for `/widgets/[widget_id]` while fetching widget config and docs."""
-    return rx.vstack(
-        rx.card(
-            rx.flex(
-                rx.vstack(
-                    rx.flex(
-                        skeleton_block("180px", "22px", "6px"),
-                        skeleton_block("72px", "22px", "9999px"),
-                        gap="8px",
-                        align="center",
-                    ),
-                    skeleton_block("140px", "12px", "5px"),
-                    spacing="2",
-                    align="start",
-                    flex="1",
-                    min_width="0",
-                ),
-                rx.flex(
-                    skeleton_block("124px", "34px", "8px"),
-                    skeleton_block("96px", "34px", "8px"),
-                    skeleton_block("88px", "34px", "8px", accent=True),
-                    gap="8px",
-                    wrap="wrap",
-                ),
-                width="100%",
-                align="center",
-                justify="between",
-                wrap="wrap",
-                gap="12px",
-            ),
-            variant="surface",
-            width="100%",
-        ),
-        rx.card(
+    """Full-bleed two-column studio skeleton for `/widgets/[widget_id]` without tab-bar pills."""
+    header_skeleton = rx.box(
+        rx.flex(
             rx.vstack(
+                skeleton_block("156px", "12px", "5px"),
                 rx.flex(
-                    skeleton_block("92px", "28px", "8px"),
-                    skeleton_block("76px", "28px", "8px"),
-                    skeleton_block("84px", "28px", "8px"),
-                    skeleton_block("96px", "28px", "8px"),
-                    skeleton_block("74px", "28px", "8px"),
-                    gap="8px",
-                    wrap="wrap",
-                    width="100%",
+                    skeleton_block("190px", "28px", "6px"),
+                    skeleton_block("72px", "22px", "9999px"),
+                    gap="10px",
+                    align="center",
                 ),
-                rx.separator(),
-                rx.grid(
-                    rx.vstack(skeleton_block("110px", "12px"), skeleton_block("100%", "38px", "10px"), spacing="2", width="100%"),
-                    rx.vstack(skeleton_block("96px", "12px"), skeleton_block("100%", "38px", "10px"), spacing="2", width="100%"),
-                    columns=rx.breakpoints(initial="1", sm="2"),
+                skeleton_block("320px", "14px", "5px"),
+                spacing="2",
+                align="start",
+                flex="1",
+                min_width="0",
+            ),
+            rx.flex(
+                skeleton_block("34px", "34px", "8px"),
+                skeleton_block("104px", "34px", "8px"),
+                skeleton_block("92px", "34px", "8px", accent=True),
+                gap="8px",
+                wrap="wrap",
+                align="center",
+            ),
+            width="100%",
+            align="center",
+            justify="between",
+            wrap="wrap",
+            gap="12px",
+        ),
+        class_name="qp-widget-studio-header",
+    )
+
+    settings_skeleton = rx.box(
+        rx.vstack(
+            rx.card(
+                rx.vstack(
+                    skeleton_block("140px", "16px", "6px"),
+                    rx.separator(),
+                    rx.grid(
+                        rx.vstack(skeleton_block("110px", "12px"), skeleton_block("100%", "42px", "10px"), spacing="2", width="100%"),
+                        rx.vstack(skeleton_block("96px", "12px"), skeleton_block("100%", "42px", "10px"), spacing="2", width="100%"),
+                        columns=rx.breakpoints(initial="1", sm="2"),
+                        spacing="4",
+                        width="100%",
+                    ),
+                    rx.vstack(skeleton_block("130px", "12px"), skeleton_block("100%", "84px", "10px"), spacing="2", width="100%"),
                     spacing="4",
                     width="100%",
                 ),
-                rx.vstack(skeleton_block("130px", "12px"), skeleton_block("100%", "84px", "10px"), spacing="2", width="100%"),
-                spacing="4",
+                variant="surface",
                 width="100%",
             ),
-            variant="surface",
+            rx.card(
+                rx.vstack(
+                    skeleton_block("120px", "16px", "6px"),
+                    rx.separator(),
+                    rx.grid(
+                        skeleton_block("100%", "42px", "10px"),
+                        skeleton_block("100%", "42px", "10px"),
+                        skeleton_block("100%", "42px", "10px"),
+                        columns=rx.breakpoints(initial="1", sm="2", md="3"),
+                        spacing="3",
+                        width="100%",
+                    ),
+                    spacing="4",
+                    width="100%",
+                ),
+                variant="surface",
+                width="100%",
+            ),
+            spacing="4",
             width="100%",
         ),
-        spacing="4",
-        width="100%",
+        class_name="qp-widget-studio-settings",
+    )
+
+    preview_skeleton = rx.box(
+        rx.box(
+            rx.flex(
+                skeleton_block("112px", "18px", "6px"),
+                rx.spacer(),
+                skeleton_block("104px", "28px", "8px"),
+                width="100%",
+                align="center",
+            ),
+            skeleton_block("100%", "420px", "12px"),
+            rx.box(
+                skeleton_block("100%", "54px", "10px"),
+                skeleton_block("100%", "54px", "10px"),
+                skeleton_block("100%", "54px", "10px"),
+                skeleton_block("100%", "54px", "10px"),
+                class_name="qp-widget-size-grid",
+            ),
+            class_name="qp-widget-preview-stage",
+        ),
+        class_name="qp-widget-studio-preview",
+    )
+
+    return rx.fragment(
+        header_skeleton,
+        rx.box(
+            settings_skeleton,
+            preview_skeleton,
+            class_name="qp-widget-studio-grid",
+        ),
     )

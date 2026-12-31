@@ -103,7 +103,7 @@ def _parse_color_to_hex(raw: str) -> str | None:
 
 
 def _format_hex_as(hex_val: str, fmt: str) -> str:
-    parsed = _parse_color_to_hex(hex_val) or "#f97316"
+    parsed = _parse_color_to_hex(hex_val) or "#243e36"
     r, g, b = int(parsed[1:3], 16), int(parsed[3:5], 16), int(parsed[5:7], 16)
     if fmt == "rgb":
         return f"rgb({r}, {g}, {b})"
@@ -113,13 +113,14 @@ def _format_hex_as(hex_val: str, fmt: str) -> str:
     return parsed
 
 FONT_STACKS: dict[str, str] = {
-    "system": '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
-    "inter": '"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
-    "plus_jakarta_sans": '"Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
-    "dm_sans": '"DM Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
-    "roboto": '"Roboto", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    "space_grotesk": '"Space Grotesk", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif',
+    "system": 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif',
+    "inter": '"Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif',
+    "plus_jakarta_sans": '"Plus Jakarta Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif',
+    "dm_sans": '"DM Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif',
+    "roboto": '"Roboto", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif',
     "georgia": 'Georgia, "Times New Roman", serif',
-    "mono": 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+    "mono": 'ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace',
 }
 
 
@@ -132,14 +133,15 @@ class WidgetSummary:
     display_name: str = ""
     status: str = "draft"
     is_enabled: bool = True
+    is_revoked: bool = False
     published_version: int = 0
     document_count: int = 0
     origin_count: int = 0
     active_session_count: int = 0
-    primary_color: str = "#f97316"
-    launcher_icon: str = "message"
-    launcher_bg_color: str = "#f97316"
-    launcher_icon_color: str = "#ffffff"
+    primary_color: str = "#243e36"
+    launcher_icon: str = "turn"
+    launcher_bg_color: str = "#243e36"
+    launcher_icon_color: str = "#f4f3e8"
     updated_at: str = ""
 
 
@@ -192,6 +194,38 @@ def _extract_origin(url: str) -> str:
     except Exception:
         pass
     return ""
+
+
+_SECTION_META: dict[str, tuple[str, str]] = {
+    "appearance": (
+        "Appearance",
+        "Customize identity, theme colors, greeting message, and conversation starters.",
+    ),
+    "layout": (
+        "Layout",
+        "Configure widget corner placement, dimensions, offsets, and mobile viewport behavior.",
+    ),
+    "behavior": (
+        "Behavior",
+        "Control startup state, auto-open timing, streaming responses, persistence, and rate limits.",
+    ),
+    "knowledge": (
+        "Knowledge Base",
+        "Link L0 Public documents, set retrieval depth, and add private scope instructions.",
+    ),
+    "origins": (
+        "Allowed Origins",
+        "Authorize production domains, wildcard subdomains, and frame-ancestors security rules.",
+    ),
+    "embed": (
+        "Embed Code",
+        "Copy your public widget ID and installation snippet for HTML, React, or Next.js.",
+    ),
+    "history": (
+        "History & Lifecycle",
+        "Inspect usage metrics, roll back published versions, or manage widget availability.",
+    ),
+}
 
 
 class WidgetState(rx.State):
@@ -263,29 +297,29 @@ class WidgetState(rx.State):
     display_name: str = "Assistant"
     subtitle: str = "Ask anything about our docs"
     avatar_url: str = ""
-    launcher_icon: str = "message"
-    launcher_bg_color: str = "#f97316"
-    launcher_icon_color: str = "#ffffff"
-    primary_color: str = "#f97316"
-    secondary_color: str = "#ea580c"
-    header_bg_color: str = "#f97316"
-    header_text_color: str = "#ffffff"
-    user_message_bg_color: str = "#f97316"
-    user_message_text_color: str = "#ffffff"
-    assistant_message_bg_color: str = "#f4f4f5"
-    assistant_message_text_color: str = "#18181b"
-    chat_bg_color: str = "#ffffff"
+    launcher_icon: str = "turn"
+    launcher_bg_color: str = "#243e36"
+    launcher_icon_color: str = "#f4f3e8"
+    primary_color: str = "#243e36"
+    secondary_color: str = "#36584b"
+    header_bg_color: str = "#243e36"
+    header_text_color: str = "#f4f3e8"
+    user_message_bg_color: str = "#e3f2e5"
+    user_message_text_color: str = "#243e36"
+    assistant_message_bg_color: str = "#e8eee7"
+    assistant_message_text_color: str = "#243e36"
+    chat_bg_color: str = "#f4f3e8"
     input_bg_color: str = "#ffffff"
-    input_text_color: str = "#18181b"
-    input_border_color: str = "#e4e4e7"
+    input_text_color: str = "#243e36"
+    input_border_color: str = "#78897e"
     border_radius: int = 16
-    font_family: str = "plus_jakarta_sans"
+    font_family: str = "space_grotesk"
     theme: str = "light"
     welcome_message: str = "Hi! Ask me a question and I will answer using our knowledge base."
     input_placeholder: str = "Ask a question…"
     starters_text: str = ""
     show_branding: bool = True
-    branding_text: str = "Powered by RAG Studio"
+    branding_text: str = "Powered by Queriport"
     show_citations: bool = True
     show_images: bool = True
     show_message_actions: bool = True
@@ -337,9 +371,13 @@ class WidgetState(rx.State):
     stat_visitor_messages: int = 0
     stat_assistant_messages: int = 0
 
-    # Confirmation dialogs
+    # Confirmation dialogs & /widgets card quick-action state
     delete_open: bool = False
     revoke_open: bool = False
+    busy_card_widget_id: str = ""
+    action_target_id: str = ""
+    action_target_name: str = ""
+    action_from_list: bool = False
 
     # ------------------------------------------------------------------
     # Auth helper delegating strictly to AppState
@@ -429,9 +467,12 @@ class WidgetState(rx.State):
         payload_js = json.dumps(msg).replace("<", "\\u003c")
         origin_js = json.dumps(target_origin).replace("<", "\\u003c")
         script = (
-            "(function(){var f=document.getElementById('rag-widget-preview-frame');if(!f)return;"
+            "(function(){var frames=document.querySelectorAll('#rag-widget-preview-frame, .qp-widget-preview-frame');"
+            "if(!frames||!frames.length)return;"
+            "frames.forEach(function(f){"
             f"var send=function(){{if(f.contentWindow){{f.contentWindow.postMessage({payload_js},{origin_js});}}}};"
-            "f.onload=send;clearTimeout(f.previewTimer);f.previewTimer=setTimeout(send,80);})();"
+            "f.onload=send;clearTimeout(f.previewTimer);f.previewTimer=setTimeout(send,80);"
+            "});})();"
         )
         return rx.call_script(script)
 
@@ -459,29 +500,29 @@ class WidgetState(rx.State):
         self.display_name = str(app.get("display_name") or "Assistant")
         self.subtitle = str(app.get("subtitle") or "")
         self.avatar_url = str(app.get("avatar_url") or "")
-        self.launcher_icon = str(app.get("launcher_icon") or "message")
-        self.launcher_bg_color = str(app.get("launcher_bg_color") or "#f97316")
-        self.launcher_icon_color = str(app.get("launcher_icon_color") or "#ffffff")
-        self.primary_color = str(app.get("primary_color") or "#f97316")
-        self.secondary_color = str(app.get("secondary_color") or "#ea580c")
-        self.header_bg_color = str(app.get("header_bg_color") or "#f97316")
-        self.header_text_color = str(app.get("header_text_color") or "#ffffff")
-        self.user_message_bg_color = str(app.get("user_message_bg_color") or "#f97316")
-        self.user_message_text_color = str(app.get("user_message_text_color") or "#ffffff")
-        self.assistant_message_bg_color = str(app.get("assistant_message_bg_color") or "#f4f4f5")
-        self.assistant_message_text_color = str(app.get("assistant_message_text_color") or "#18181b")
-        self.chat_bg_color = str(app.get("chat_bg_color") or "#ffffff")
+        self.launcher_icon = str(app.get("launcher_icon") or "turn")
+        self.launcher_bg_color = str(app.get("launcher_bg_color") or "#243e36")
+        self.launcher_icon_color = str(app.get("launcher_icon_color") or "#f4f3e8")
+        self.primary_color = str(app.get("primary_color") or "#243e36")
+        self.secondary_color = str(app.get("secondary_color") or "#36584b")
+        self.header_bg_color = str(app.get("header_bg_color") or "#243e36")
+        self.header_text_color = str(app.get("header_text_color") or "#f4f3e8")
+        self.user_message_bg_color = str(app.get("user_message_bg_color") or "#e3f2e5")
+        self.user_message_text_color = str(app.get("user_message_text_color") or "#243e36")
+        self.assistant_message_bg_color = str(app.get("assistant_message_bg_color") or "#e8eee7")
+        self.assistant_message_text_color = str(app.get("assistant_message_text_color") or "#243e36")
+        self.chat_bg_color = str(app.get("chat_bg_color") or "#f4f3e8")
         self.input_bg_color = str(app.get("input_bg_color") or "#ffffff")
-        self.input_text_color = str(app.get("input_text_color") or "#18181b")
-        self.input_border_color = str(app.get("input_border_color") or "#e4e4e7")
+        self.input_text_color = str(app.get("input_text_color") or "#243e36")
+        self.input_border_color = str(app.get("input_border_color") or "#78897e")
         self.border_radius = int(app.get("border_radius") if app.get("border_radius") is not None else 16)
-        self.font_family = str(app.get("font_family") or "plus_jakarta_sans")
+        self.font_family = str(app.get("font_family") or "space_grotesk")
         self.theme = str(app.get("theme") or "light")
         self.welcome_message = str(app.get("welcome_message") or "")
         self.input_placeholder = str(app.get("input_placeholder") or "Ask a question…")
         self.starters_text = "\n".join(app.get("suggested_starters") or [])
         self.show_branding = bool(app.get("show_branding", True))
-        self.branding_text = str(app.get("branding_text") or "Powered by RAG Studio")
+        self.branding_text = str(app.get("branding_text") or "Powered by Queriport")
         self.show_citations = bool(app.get("show_citations", True))
         self.show_images = bool(app.get("show_images", True))
         self.show_message_actions = bool(app.get("show_message_actions", True))
@@ -568,14 +609,15 @@ class WidgetState(rx.State):
                 display_name=str(r.get("display_name") or r.get("name") or ""),
                 status=str(r.get("status") or "draft"),
                 is_enabled=bool(r.get("is_enabled", True)),
+                is_revoked=bool(r.get("revoked_at")),
                 published_version=int(r.get("published_version") or 0),
                 document_count=int(r.get("document_count") or 0),
                 origin_count=int(r.get("origin_count") or 0),
                 active_session_count=int(r.get("active_session_count") or 0),
-                primary_color=str(r.get("primary_color") or "#f97316"),
-                launcher_icon=str(r.get("launcher_icon") or "message"),
-                launcher_bg_color=str(r.get("launcher_bg_color") or r.get("primary_color") or "#f97316"),
-                launcher_icon_color=str(r.get("launcher_icon_color") or "#ffffff"),
+                primary_color=str(r.get("primary_color") or "#243e36"),
+                launcher_icon=str(r.get("launcher_icon") or "turn"),
+                launcher_bg_color=str(r.get("launcher_bg_color") or r.get("primary_color") or "#243e36"),
+                launcher_icon_color=str(r.get("launcher_icon_color") or "#f4f3e8"),
                 updated_at=_fmt_ts(r.get("updated_at")),
             )
             for r in rows
@@ -590,9 +632,14 @@ class WidgetState(rx.State):
         self.loading = True
         self.error = ""
         self.preview_panel_open = False
+        self.action_from_list = False
+        self.action_target_id = ""
+        self.action_target_name = ""
+        self.revoke_open = False
+        self.delete_open = False
         yield sync_browser_meta(
-            "Embed Widgets · RAG Studio",
-            "Create, customize, publish, and manage embeddable RAG chatbot widgets for your websites.",
+            "Embed Widgets · Queriport",
+            "Create, customize, publish, and manage embeddable Queriport AI chatbot widgets for your websites.",
         )
         yield
         ok, status, _ = await self._fetch_widgets_list()
@@ -611,7 +658,7 @@ class WidgetState(rx.State):
         self.new_allow_localhost_dev = False
         self.new_selected_doc_ids = []
         yield sync_browser_meta(
-            "New Embed Widget · RAG Studio",
+            "New Embed Widget · Queriport",
             "Configure a new embeddable chatbot widget with custom branding, allowed origins, and knowledge sources.",
         )
         yield
@@ -652,6 +699,11 @@ class WidgetState(rx.State):
         self.loading = True
         self.error = ""
         self.preview_panel_open = False
+        self.action_from_list = False
+        self.action_target_id = ""
+        self.action_target_name = ""
+        self.revoke_open = False
+        self.delete_open = False
         self.selected_id = target_id
         yield
         _, status, backend_url = await self._fetch_widgets_list()
@@ -783,9 +835,21 @@ class WidgetState(rx.State):
         return "index.html"
 
     @rx.var
+    def active_section_title(self) -> str:
+        return _SECTION_META.get(self.active_tab, _SECTION_META["appearance"])[0]
+
+    @rx.var
+    def active_section_subtitle(self) -> str:
+        return _SECTION_META.get(self.active_tab, _SECTION_META["appearance"])[1]
+
+    @rx.var
+    def dialog_widget_name(self) -> str:
+        return self.action_target_name or self.widget_name or "this widget"
+
+    @rx.var
     def active_color_formatted(self) -> str:
         fname = self.active_color_field if self.active_color_field in _COLOR_FIELDS else "primary_color"
-        val = getattr(self, fname, "#f97316")
+        val = getattr(self, fname, "#243e36")
         return _format_hex_as(str(val), self.color_format)
 
     @rx.event
@@ -799,7 +863,7 @@ class WidgetState(rx.State):
         if field_name not in _COLOR_FIELDS:
             return
         self.active_color_field = field_name
-        val = str(getattr(self, field_name, "#f97316"))
+        val = str(getattr(self, field_name, "#243e36"))
         self.manual_color_text = _format_hex_as(val, self.color_format)
 
     @rx.event
@@ -808,7 +872,7 @@ class WidgetState(rx.State):
         if val in {"hex", "rgb", "hsl"}:
             self.color_format = val
             if self.active_color_field in _COLOR_FIELDS:
-                cur = str(getattr(self, self.active_color_field, "#f97316"))
+                cur = str(getattr(self, self.active_color_field, "#243e36"))
                 self.manual_color_text = _format_hex_as(cur, val)
 
     @rx.event
@@ -821,7 +885,7 @@ class WidgetState(rx.State):
             return None
         parsed = _parse_color_to_hex(self.manual_color_text)
         if not parsed:
-            return rx.toast.error("Enter a valid HEX (#f97316), RGB (rgb(249, 115, 22)), or HSL (hsl(25, 95%, 53%)) color.")
+            return rx.toast.error("Enter a valid HEX (#243e36), RGB (rgb(36, 62, 54)), or HSL (hsl(162, 27%, 19%)) color.")
         setattr(self, field_name, parsed)
         self.manual_color_text = _format_hex_as(parsed, self.color_format)
         self.has_unpublished_changes = True
@@ -863,11 +927,12 @@ class WidgetState(rx.State):
                     display_name=str(r.get("display_name") or r.get("name") or ""),
                     status=str(r.get("status") or "draft"),
                     is_enabled=bool(r.get("is_enabled", True)),
+                    is_revoked=bool(r.get("revoked_at")),
                     published_version=int(r.get("published_version") or 0),
-                    primary_color=str(r.get("primary_color") or "#f97316"),
-                    launcher_icon=str(r.get("launcher_icon") or "message"),
-                    launcher_bg_color=str(r.get("launcher_bg_color") or r.get("primary_color") or "#f97316"),
-                    launcher_icon_color=str(r.get("launcher_icon_color") or "#ffffff"),
+                    primary_color=str(r.get("primary_color") or "#243e36"),
+                    launcher_icon=str(r.get("launcher_icon") or "turn"),
+                    launcher_bg_color=str(r.get("launcher_bg_color") or r.get("primary_color") or "#243e36"),
+                    launcher_icon_color=str(r.get("launcher_icon_color") or "#f4f3e8"),
                     updated_at=str(r.get("updated_at") or ""),
                 )
                 for r in res.data[:12]
@@ -928,6 +993,7 @@ class WidgetState(rx.State):
         elif mode == "icon":
             labels = {
                 "message": "Message Bubble",
+                "turn": "Queriport TURN",
                 "sparkles": "Sparkles",
                 "bot": "Bot",
                 "help": "Help Circle",
@@ -1089,6 +1155,13 @@ class WidgetState(rx.State):
         )
 
     @rx.event
+    def set_preview_panel_open(self, open_: bool):
+        self.preview_panel_open = bool(open_)
+        if self.preview_panel_open:
+            return self._preview_sync_script()
+        return None
+
+    @rx.event
     def open_preview_panel(self):
         self.preview_panel_open = True
         return self._preview_sync_script()
@@ -1117,22 +1190,23 @@ class WidgetState(rx.State):
 
     @rx.event
     def apply_theme_preset(self, preset: str | list[str]):
+        """Switch surface polarity without overwriting custom tenant brand/accent colors."""
         val = preset[0] if isinstance(preset, list) else preset
         self.theme = val if val in {"light", "dark"} else "light"
         if self.theme == "dark":
-            self.chat_bg_color = "#111113"
-            self.assistant_message_bg_color = "#222226"
-            self.assistant_message_text_color = "#f4f4f5"
-            self.input_bg_color = "#1a1a1e"
-            self.input_text_color = "#f4f4f5"
-            self.input_border_color = "#323238"
+            self.chat_bg_color = "#162921"
+            self.assistant_message_bg_color = "#243e36"
+            self.assistant_message_text_color = "#f4f3e8"
+            self.input_bg_color = "#1d332a"
+            self.input_text_color = "#f4f3e8"
+            self.input_border_color = "#78a18b"
         else:
-            self.chat_bg_color = "#ffffff"
-            self.assistant_message_bg_color = "#f4f4f5"
-            self.assistant_message_text_color = "#18181b"
+            self.chat_bg_color = "#f4f3e8"
+            self.assistant_message_bg_color = "#e8eee7"
+            self.assistant_message_text_color = "#243e36"
             self.input_bg_color = "#ffffff"
-            self.input_text_color = "#18181b"
-            self.input_border_color = "#e4e4e7"
+            self.input_text_color = "#243e36"
+            self.input_border_color = "#78897e"
         self.has_unpublished_changes = True
         return self._preview_sync_script()
 
@@ -1141,29 +1215,29 @@ class WidgetState(rx.State):
         self.display_name = self.widget_name or "Assistant"
         self.subtitle = "Ask anything about our docs"
         self.avatar_url = ""
-        self.launcher_icon = "message"
-        self.launcher_bg_color = "#f97316"
-        self.launcher_icon_color = "#ffffff"
-        self.primary_color = "#f97316"
-        self.secondary_color = "#ea580c"
-        self.header_bg_color = "#f97316"
-        self.header_text_color = "#ffffff"
-        self.user_message_bg_color = "#f97316"
-        self.user_message_text_color = "#ffffff"
-        self.assistant_message_bg_color = "#f4f4f5"
-        self.assistant_message_text_color = "#18181b"
-        self.chat_bg_color = "#ffffff"
+        self.launcher_icon = "turn"
+        self.launcher_bg_color = "#243e36"
+        self.launcher_icon_color = "#f4f3e8"
+        self.primary_color = "#243e36"
+        self.secondary_color = "#36584b"
+        self.header_bg_color = "#243e36"
+        self.header_text_color = "#f4f3e8"
+        self.user_message_bg_color = "#e3f2e5"
+        self.user_message_text_color = "#243e36"
+        self.assistant_message_bg_color = "#e8eee7"
+        self.assistant_message_text_color = "#243e36"
+        self.chat_bg_color = "#f4f3e8"
         self.input_bg_color = "#ffffff"
-        self.input_text_color = "#18181b"
-        self.input_border_color = "#e4e4e7"
+        self.input_text_color = "#243e36"
+        self.input_border_color = "#78897e"
         self.border_radius = 16
-        self.font_family = "plus_jakarta_sans"
+        self.font_family = "space_grotesk"
         self.theme = "light"
         self.welcome_message = "Hi! Ask me a question and I will answer using our knowledge base."
         self.input_placeholder = "Ask a question…"
         self.starters_text = ""
         self.show_branding = True
-        self.branding_text = "Powered by RAG Studio"
+        self.branding_text = "Powered by Queriport"
         self.show_citations = True
         self.show_images = True
         self.show_message_actions = True
@@ -1463,47 +1537,184 @@ class WidgetState(rx.State):
         finally:
             self.toggling_enabled = False
 
+    def _clear_action_target(self) -> None:
+        self.action_from_list = False
+        self.action_target_id = ""
+        self.action_target_name = ""
+
+    @rx.event
+    async def copy_widget_embed(self, widget_id: str):
+        if not widget_id:
+            return
+        self.busy_card_widget_id = widget_id
+        self.error = ""
+        try:
+            res, _ = await self._call_authed(lambda c: c.get_widget(widget_id))
+            if res.status_code == 401:
+                app_state = await self.get_state(AppState)
+                app_state._clear_session_and_workspace()
+                yield rx.redirect("/login")
+                return
+            if not res.ok or not isinstance(res.data, dict):
+                self.error = res.error or "Could not fetch embed snippet."
+                yield rx.toast.error(self.error)
+                return
+            integ = res.data.get("integration") or {}
+            snippet = str(integ.get("script_snippet") or "")
+            if not snippet:
+                self.error = "No embed script available for this widget."
+                yield rx.toast.error(self.error)
+                return
+            yield rx.set_clipboard(snippet)
+            yield rx.toast.success("Copied embed code")
+        finally:
+            self.busy_card_widget_id = ""
+
+    @rx.event
+    async def toggle_card_publish(self, widget_id: str, status: str, is_enabled: bool, is_revoked: bool):
+        if not widget_id:
+            return
+        self.busy_card_widget_id = widget_id
+        self.error = ""
+        try:
+            if status == "published" and is_enabled and not is_revoked:
+                res, _ = await self._call_authed(lambda c: c.disable_widget(widget_id))
+                success_msg = "Widget unpublished"
+            elif status == "published" and not is_enabled and not is_revoked:
+                res, _ = await self._call_authed(lambda c: c.enable_widget(widget_id))
+                success_msg = "Widget published"
+            else:
+                res, _ = await self._call_authed(lambda c: c.publish_widget(widget_id))
+                success_msg = "Widget published"
+
+            if res.status_code == 401:
+                app_state = await self.get_state(AppState)
+                app_state._clear_session_and_workspace()
+                yield rx.redirect("/login")
+                return
+            if not res.ok or not isinstance(res.data, dict):
+                self.error = res.error or "Could not update widget status."
+                yield rx.toast.error(self.error)
+                return
+            _, refresh_status, _ = await self._fetch_widgets_list()
+            if refresh_status == 401:
+                app_state = await self.get_state(AppState)
+                app_state._clear_session_and_workspace()
+                yield rx.redirect("/login")
+                return
+            if self.selected_id == widget_id:
+                self._apply_widget_detail(res.data)
+            yield rx.toast.success(success_msg)
+        finally:
+            self.busy_card_widget_id = ""
+
+    @rx.event
+    def prompt_card_revoke(self, widget_id: str, widget_name: str):
+        self.action_target_id = widget_id
+        self.action_target_name = widget_name
+        self.action_from_list = True
+        self.revoke_open = True
+
+    @rx.event
+    def prompt_card_delete(self, widget_id: str, widget_name: str):
+        self.action_target_id = widget_id
+        self.action_target_name = widget_name
+        self.action_from_list = True
+        self.delete_open = True
+
+    @rx.event
+    def prompt_detail_revoke(self):
+        self._clear_action_target()
+        self.revoke_open = True
+
+    @rx.event
+    def prompt_detail_delete(self):
+        self._clear_action_target()
+        self.delete_open = True
+
     @rx.event
     def set_revoke_open(self, val: bool):
-        self.revoke_open = val
+        self.revoke_open = bool(val)
+        if not val:
+            self._clear_action_target()
 
     @rx.event
     async def revoke_current_widget(self):
-        if not self.selected_id:
+        from_list = self.action_from_list
+        target_id = self.action_target_id if from_list else self.selected_id
+        if not target_id:
             return
         self.revoking = True
         self.error = ""
         try:
-            res, _ = await self._call_authed(lambda c: c.revoke_widget(self.selected_id))
+            res, _ = await self._call_authed(lambda c: c.revoke_widget(target_id))
+            if res.status_code == 401:
+                app_state = await self.get_state(AppState)
+                app_state._clear_session_and_workspace()
+                yield rx.redirect("/login")
+                return
             if not res.ok or not isinstance(res.data, dict):
                 self.error = res.error or "Could not revoke widget."
+                yield rx.toast.error(self.error)
                 return
             self.revoke_open = False
-            self._apply_widget_detail(res.data)
+            self._clear_action_target()
+            if self.selected_id == target_id:
+                self._apply_widget_detail(res.data)
+            if from_list:
+                _, refresh_status, _ = await self._fetch_widgets_list()
+                if refresh_status == 401:
+                    app_state = await self.get_state(AppState)
+                    app_state._clear_session_and_workspace()
+                    yield rx.redirect("/login")
+                    return
             yield rx.toast.warning("Widget revoked — all active visitor sessions terminated.")
         finally:
             self.revoking = False
 
     @rx.event
     def set_delete_open(self, val: bool):
-        self.delete_open = val
+        self.delete_open = bool(val)
+        if not val:
+            self._clear_action_target()
 
     @rx.event
     async def confirm_delete_widget(self):
-        if not self.selected_id:
+        from_list = self.action_from_list
+        target_id = self.action_target_id if from_list else self.selected_id
+        if not target_id:
             return
         self.deleting = True
         self.error = ""
         try:
-            res, _ = await self._call_authed(lambda c: c.delete_widget(self.selected_id, permanent=True))
+            res, _ = await self._call_authed(lambda c: c.delete_widget(target_id, permanent=True))
+            if res.status_code == 401:
+                app_state = await self.get_state(AppState)
+                app_state._clear_session_and_workspace()
+                yield rx.redirect("/login")
+                return
             if not res.ok:
                 self.error = res.error or "Failed to delete widget."
+                yield rx.toast.error(self.error)
                 return
             self.delete_open = False
-            self.preview_panel_open = False
-            self.selected_id = ""
-            yield rx.toast.success("Widget deleted permanently")
-            yield rx.redirect("/widgets")
+            self._clear_action_target()
+            if self.selected_id == target_id:
+                self.preview_panel_open = False
+                self.selected_id = ""
+            if from_list:
+                _, refresh_status, _ = await self._fetch_widgets_list()
+                if refresh_status == 401:
+                    app_state = await self.get_state(AppState)
+                    app_state._clear_session_and_workspace()
+                    yield rx.redirect("/login")
+                    return
+                yield rx.toast.success("Widget deleted permanently")
+            else:
+                self.preview_panel_open = False
+                self.selected_id = ""
+                yield rx.toast.success("Widget deleted permanently")
+                yield rx.redirect("/widgets")
         finally:
             self.deleting = False
 

@@ -284,8 +284,8 @@ def build_widget_iframe_csp(
     return (
         "default-src 'self'; "
         "script-src 'self'; "
-        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-        "font-src 'self' https://fonts.gstatic.com; "
+        "style-src 'self' 'unsafe-inline'; "
+        "font-src 'self'; "
         "img-src 'self' https: data:; "
         f"connect-src {' '.join(connect_sources)}; "
         "base-uri 'none'; "

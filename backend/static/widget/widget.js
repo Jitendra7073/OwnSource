@@ -1,5 +1,5 @@
 /*!
- * RAG Studio Isolated Iframe Chat Runtime v1
+ * Queriport Isolated Iframe Chat Runtime v1
  * Powers BOTH the production embedded widget and the live dashboard preview.
  * Zero innerHTML with untrusted data; safe DOM Markdown renderer; strict origin checks.
  */
@@ -85,10 +85,10 @@
   // ---------------------------------------------------------------------------
   // SVG Icons (static trusted paths)
   // ---------------------------------------------------------------------------
-  function createSvg(paths, size) {
+  function createSvg(paths, size, viewBox) {
     var ns = "http://www.w3.org/2000/svg";
     var svg = document.createElementNS(ns, "svg");
-    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("viewBox", viewBox || "0 0 24 24");
     svg.setAttribute("fill", "none");
     svg.setAttribute("stroke", "currentColor");
     svg.setAttribute("stroke-width", "2");
@@ -112,7 +112,97 @@
     return svg;
   }
 
+  var TURN_MARK_PATH =
+    "M 12,26 Q 12,12 26,12 H 61 Q 88,12 88,39 V 44 H 66 V 39 Q 66,34 61,34 " +
+    "H 34 V 45 Q 34,50 39,50 H 57 Q 70,50 70,63 V 67 H 88 V 73 Q 88,88 73,88 " +
+    "H 39 Q 12,88 12,61 Z";
+  var turnGradSeq = 0;
+
+  function linearChannel(c) {
+    var s = c / 255;
+    return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  }
+
+  function relLuminance(hex) {
+    var clean = safeHex(hex, "#243e36");
+    var r = parseInt(clean.slice(1, 3), 16);
+    var g = parseInt(clean.slice(3, 5), 16);
+    var b = parseInt(clean.slice(5, 7), 16);
+    return 0.2126 * linearChannel(r) + 0.7152 * linearChannel(g) + 0.0722 * linearChannel(b);
+  }
+
+  function contrastRatio(lumA, lumB) {
+    var hi = Math.max(lumA, lumB);
+    var lo = Math.min(lumA, lumB);
+    return (hi + 0.05) / (lo + 0.05);
+  }
+
+  function pickOnColor(hex) {
+    var lum = relLuminance(hex);
+    var darkLum = relLuminance("#162921");
+    return contrastRatio(lum, darkLum) >= contrastRatio(lum, 1.0) ? "#162921" : "#ffffff";
+  }
+
+  function createTurnLoader(size) {
+    var ns = "http://www.w3.org/2000/svg";
+    var gid = "qp-wtl-grad-" + (++turnGradSeq);
+    var svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("class", "qp-turn-loader");
+    svg.setAttribute("width", String(size || 24));
+    svg.setAttribute("height", String(size || 24));
+    svg.setAttribute("viewBox", "0 0 100 100");
+    svg.setAttribute("aria-hidden", "true");
+
+    var defs = document.createElementNS(ns, "defs");
+    var lg = document.createElementNS(ns, "linearGradient");
+    lg.setAttribute("id", gid);
+    lg.setAttribute("x1", "0");
+    lg.setAttribute("y1", "0");
+    lg.setAttribute("x2", "100");
+    lg.setAttribute("y2", "100");
+    lg.setAttribute("gradientUnits", "userSpaceOnUse");
+    var stops = [["0", "#529780"], ["0.52", "#B8F2C2"], ["1", "#F4FFED"]];
+    for (var i = 0; i < stops.length; i++) {
+      var st = document.createElementNS(ns, "stop");
+      st.setAttribute("offset", stops[i][0]);
+      st.setAttribute("stop-color", stops[i][1]);
+      lg.appendChild(st);
+    }
+    defs.appendChild(lg);
+    svg.appendChild(defs);
+
+    var anim = document.createElementNS(ns, "g");
+    anim.setAttribute("class", "qp-tl-anim");
+    var base = document.createElementNS(ns, "path");
+    base.setAttribute("class", "qp-tl-base");
+    base.setAttribute("d", TURN_MARK_PATH);
+    var trLight = document.createElementNS(ns, "path");
+    trLight.setAttribute("class", "qp-tl-trace qp-tl-trace-light");
+    trLight.setAttribute("d", TURN_MARK_PATH);
+    trLight.setAttribute("pathLength", "100");
+    var trDark = document.createElementNS(ns, "path");
+    trDark.setAttribute("class", "qp-tl-trace qp-tl-trace-dark");
+    trDark.setAttribute("d", TURN_MARK_PATH);
+    trDark.setAttribute("pathLength", "100");
+    trDark.setAttribute("style", "stroke:url(#" + gid + ")");
+    anim.appendChild(base);
+    anim.appendChild(trLight);
+    anim.appendChild(trDark);
+
+    var stat = document.createElementNS(ns, "g");
+    stat.setAttribute("class", "qp-tl-static");
+    var sp = document.createElementNS(ns, "path");
+    sp.setAttribute("fill", "var(--qp-logo-fill)");
+    sp.setAttribute("d", TURN_MARK_PATH);
+    stat.appendChild(sp);
+
+    svg.appendChild(anim);
+    svg.appendChild(stat);
+    return svg;
+  }
+
   var ICONS = {
+    turn: [["path", { d: TURN_MARK_PATH, fill: "currentColor", stroke: "none" }]],
     message: [["path", { d: "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" }]],
     sparkles: [
       ["path", { d: "M12 3l1.9 5.8a2 2 0 0 0 1.3 1.3L21 12l-5.8 1.9a2 2 0 0 0-1.3 1.3L12 21l-1.9-5.8a2 2 0 0 0-1.3-1.3L3 12l5.8-1.9a2 2 0 0 0 1.3-1.3L12 3z" }],
@@ -267,17 +357,27 @@
       }
       if (line.includes("|") && /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(lines[i + 1] || "")) {
         var table = document.createElement("table");
+        var thead = document.createElement("thead");
+        var tbody = document.createElement("tbody");
         var first = i;
         while (i < lines.length && lines[i].includes("|")) {
           var tr = document.createElement("tr");
           lines[i].trim().replace(/^\||\|$/g, "").split("|").forEach(function (cell) {
-            var td = document.createElement(i === first ? "th" : "td");
-            appendInline(td, cell.trim());
-            tr.appendChild(td);
+            var cellEl = document.createElement(i === first ? "th" : "td");
+            if (i === first) cellEl.setAttribute("scope", "col");
+            appendInline(cellEl, cell.trim());
+            tr.appendChild(cellEl);
           });
-          table.appendChild(tr);
-          i += i === first ? 2 : 1;
+          if (i === first) {
+            thead.appendChild(tr);
+            i += 2;
+          } else {
+            tbody.appendChild(tr);
+            i += 1;
+          }
         }
+        table.appendChild(thead);
+        if (tbody.childNodes.length) table.appendChild(tbody);
         container.appendChild(table);
         continue;
       }
@@ -391,10 +491,19 @@
 
   var root = document.getElementById("rag-widget-root");
   var messagesEl = null;
+  var srStatusEl = null;
   var textareaEl = null;
   var sendBtnEl = null;
+  var panelEl = null;
   var stickToBottom = true;
   var autoOpenTimer = null;
+
+  function announceStatus(text) {
+    if (srStatusEl) {
+      srStatusEl.textContent = "";
+      if (text) srStatusEl.textContent = String(text);
+    }
+  }
 
   function cfgAppearance() {
     return (state.config && state.config.appearance) || {};
@@ -435,34 +544,56 @@
     var a = cfgAppearance();
     var l = cfgLayout();
     var s = document.documentElement.style;
-    var fontStack = a.font_stack || '"Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    var isDark = a.theme === "dark";
+    var fontStack = a.font_stack || '"Space Grotesk", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif';
+    var defaultPrimary = isDark ? "#b8f2c2" : "#243e36";
+    var defaultSecondary = isDark ? "#a2dfb0" : "#36584b";
+    var defaultLauncherBg = isDark ? "#b8f2c2" : "#243e36";
+    var defaultHeaderBg = isDark ? "#1d332a" : "#243e36";
+    var defaultUserBg = isDark ? "#2b493d" : "#e3f2e5";
+    var defaultUserFg = isDark ? "#f4f3e8" : "#243e36";
+    var defaultBotBg = isDark ? "#243e36" : "#e8eee7";
+    var defaultBotFg = isDark ? "#f4f3e8" : "#243e36";
+    var defaultChatBg = isDark ? "#162921" : "#f4f3e8";
+    var defaultInputBg = isDark ? "#1d332a" : "#ffffff";
+    var defaultInputFg = isDark ? "#f4f3e8" : "#243e36";
+    var defaultInputBorder = isDark ? "#78a18b" : "#78897e";
+
+    var primary = safeHex(a.primary_color, defaultPrimary);
+    var launcherBg = safeHex(a.launcher_bg_color, defaultLauncherBg);
+    var headerBg = safeHex(a.header_bg_color, defaultHeaderBg);
+    var userBg = safeHex(a.user_message_bg_color, defaultUserBg);
+
     s.setProperty("--wgt-font", fontStack);
-    s.setProperty("--wgt-primary", safeHex(a.primary_color, "#f97316"));
-    s.setProperty("--wgt-secondary", safeHex(a.secondary_color, "#ea580c"));
-    s.setProperty("--wgt-launcher-bg", safeHex(a.launcher_bg_color, "#f97316"));
-    s.setProperty("--wgt-launcher-fg", safeHex(a.launcher_icon_color, "#ffffff"));
+    s.setProperty("--wgt-primary", primary);
+    s.setProperty("--wgt-primary-fg", pickOnColor(primary));
+    s.setProperty("--wgt-secondary", safeHex(a.secondary_color, defaultSecondary));
+    s.setProperty("--wgt-launcher-bg", launcherBg);
+    s.setProperty("--wgt-launcher-fg", safeHex(a.launcher_icon_color, pickOnColor(launcherBg)));
     s.setProperty("--wgt-launcher-size", clamp(l.launcher_size, 44, 80, 58) + "px");
-    s.setProperty("--wgt-header-bg", safeHex(a.header_bg_color, "#f97316"));
-    s.setProperty("--wgt-header-fg", safeHex(a.header_text_color, "#ffffff"));
-    s.setProperty("--wgt-user-bg", safeHex(a.user_message_bg_color, "#f97316"));
-    s.setProperty("--wgt-user-fg", safeHex(a.user_message_text_color, "#ffffff"));
-    s.setProperty("--wgt-bot-bg", safeHex(a.assistant_message_bg_color, "#f4f4f5"));
-    s.setProperty("--wgt-bot-fg", safeHex(a.assistant_message_text_color, "#18181b"));
-    s.setProperty("--wgt-chat-bg", safeHex(a.chat_bg_color, "#ffffff"));
-    s.setProperty("--wgt-input-bg", safeHex(a.input_bg_color, "#ffffff"));
-    s.setProperty("--wgt-input-fg", safeHex(a.input_text_color, "#18181b"));
-    s.setProperty("--wgt-input-border", safeHex(a.input_border_color, "#e4e4e7"));
+    s.setProperty("--wgt-header-bg", headerBg);
+    s.setProperty("--wgt-header-fg", safeHex(a.header_text_color, pickOnColor(headerBg)));
+    s.setProperty("--wgt-user-bg", userBg);
+    s.setProperty("--wgt-user-fg", safeHex(a.user_message_text_color, a.user_message_bg_color ? pickOnColor(userBg) : defaultUserFg));
+    s.setProperty("--wgt-bot-bg", safeHex(a.assistant_message_bg_color, defaultBotBg));
+    s.setProperty("--wgt-bot-fg", safeHex(a.assistant_message_text_color, defaultBotFg));
+    s.setProperty("--wgt-chat-bg", safeHex(a.chat_bg_color, defaultChatBg));
+    s.setProperty("--wgt-input-bg", safeHex(a.input_bg_color, defaultInputBg));
+    s.setProperty("--wgt-input-fg", safeHex(a.input_text_color, defaultInputFg));
+    s.setProperty("--wgt-input-border", safeHex(a.input_border_color, defaultInputBorder));
     var radius = clamp(a.border_radius, 0, 28, 16);
     s.setProperty("--wgt-radius", radius + "px");
     s.setProperty("--wgt-radius-inner", Math.min(18, Math.round(radius * 0.75)) + "px");
     s.setProperty("--wgt-radius-btn", Math.min(12, Math.round(radius * 0.56)) + "px");
     s.setProperty("--wgt-radius-bubble", Math.min(20, Math.round(radius * 0.875)) + "px");
 
-    root.classList.toggle("theme-dark", a.theme === "dark");
+    document.documentElement.classList.toggle("theme-dark", isDark);
+    root.classList.toggle("theme-dark", isDark);
     root.classList.toggle("pos-left", l.position === "bottom-left");
     // Rely on host viewport width sent by loader.js; iframe innerWidth is always <= 640px on desktop.
     var isMobileFull = !isPreview && state.isOpen && l.mobile_fullscreen !== false && Boolean(state.isMobileFull);
     document.body.classList.toggle("is-mobile-full", isMobileFull);
+    if (panelEl) panelEl.setAttribute("aria-modal", isMobileFull ? "true" : "false");
   }
 
   function scheduleAutoOpen() {
@@ -735,6 +866,7 @@
     upBtn.className = "wgt-act-btn" + (fb === "up" ? " is-up" : "");
     upBtn.title = "Helpful";
     upBtn.setAttribute("aria-label", "Helpful");
+    upBtn.setAttribute("aria-pressed", fb === "up" ? "true" : "false");
     upBtn.appendChild(createSvg(ICONS.thumbsUp, 13));
     upBtn.addEventListener("click", function () {
       state.feedback[msg.id] = state.feedback[msg.id] === "up" ? "" : "up";
@@ -747,6 +879,7 @@
     downBtn.className = "wgt-act-btn" + (fb === "down" ? " is-down" : "");
     downBtn.title = "Needs improvement";
     downBtn.setAttribute("aria-label", "Needs improvement");
+    downBtn.setAttribute("aria-pressed", fb === "down" ? "true" : "false");
     downBtn.appendChild(createSvg(ICONS.thumbsDown, 13));
     downBtn.addEventListener("click", function () {
       state.feedback[msg.id] = state.feedback[msg.id] === "down" ? "" : "down";
@@ -894,12 +1027,14 @@
 
       var row = document.createElement("div");
       row.className = "wgt-msg " + (msg.role === "user" ? "wgt-msg-user" : "wgt-msg-assistant") + (msg.error ? " wgt-msg-error" : "");
+      if (msg.error) row.setAttribute("role", "alert");
 
       if (msg.role === "user" && state.editingId === msg.id) {
         var edBox = document.createElement("div");
         edBox.className = "wgt-edit-box";
         var edTa = document.createElement("textarea");
         edTa.className = "wgt-edit-ta";
+        edTa.setAttribute("aria-label", "Edit message");
         edTa.rows = 3;
         edTa.value = state.editingText;
         edTa.addEventListener("input", function (ev) { state.editingText = ev.target.value; });
@@ -946,13 +1081,16 @@
       bubble.className = "wgt-bubble";
 
       if (msg.pending && !msg.content) {
-        var typing = document.createElement("div");
-        typing.className = "wgt-typing";
-        typing.setAttribute("aria-label", "Assistant is typing");
-        typing.appendChild(document.createElement("span"));
-        typing.appendChild(document.createElement("span"));
-        typing.appendChild(document.createElement("span"));
-        bubble.appendChild(typing);
+        var thinking = document.createElement("div");
+        thinking.className = "wgt-thinking-row";
+        thinking.setAttribute("role", "status");
+        thinking.setAttribute("aria-live", "polite");
+        thinking.appendChild(createTurnLoader(24));
+        var lbl = document.createElement("span");
+        lbl.className = "wgt-thinking-label";
+        lbl.textContent = "Preparing your answer…";
+        thinking.appendChild(lbl);
+        bubble.appendChild(thinking);
       } else if (msg.error && !msg.content) {
         bubble.textContent = msg.error;
       } else if (msg.role === "user") {
@@ -1047,7 +1185,8 @@
       btn.type = "button";
       btn.className = "wgt-launcher";
       btn.setAttribute("aria-label", "Open " + (a.display_name || "chat assistant"));
-      btn.appendChild(createSvg(ICONS[a.launcher_icon] || ICONS.message));
+      var iconKey = a.launcher_icon || "turn";
+      btn.appendChild(createSvg(ICONS[iconKey] || ICONS.turn, null, iconKey === "turn" || !ICONS[iconKey] ? "0 0 100 100" : "0 0 24 24"));
       btn.addEventListener("click", function () {
         setOpen(true);
       });
@@ -1056,9 +1195,11 @@
     }
 
     var panel = document.createElement("div");
+    panelEl = panel;
     panel.className = "wgt-panel";
     panel.setAttribute("role", "dialog");
-    panel.setAttribute("aria-label", a.display_name || "Chat Assistant");
+    panel.setAttribute("aria-labelledby", "wgt-panel-title");
+    panel.setAttribute("aria-modal", document.body.classList.contains("is-mobile-full") ? "true" : "false");
 
     // Header
     var header = document.createElement("div");
@@ -1074,24 +1215,28 @@
       img.src = imgUrl;
       img.alt = "";
       img.addEventListener("error", function () {
-        avatar.textContent = (a.display_name || "A").slice(0, 1).toUpperCase();
+        avatar.textContent = "";
+        avatar.appendChild(createSvg(ICONS.turn, null, "0 0 100 100"));
       });
       avatar.appendChild(img);
     } else {
-      avatar.textContent = (a.display_name || "A").slice(0, 1).toUpperCase();
+      avatar.appendChild(createSvg(ICONS.turn, null, "0 0 100 100"));
     }
     brand.appendChild(avatar);
 
     var tw = document.createElement("div");
     tw.className = "wgt-title-wrap";
-    var titleEl = document.createElement("div");
+    var titleEl = document.createElement("h2");
+    titleEl.id = "wgt-panel-title";
     titleEl.className = "wgt-title";
     titleEl.textContent = a.display_name || "Assistant";
+    titleEl.title = titleEl.textContent;
     tw.appendChild(titleEl);
     if (a.subtitle) {
       var subEl = document.createElement("div");
       subEl.className = "wgt-subtitle";
       subEl.textContent = a.subtitle;
+      subEl.title = subEl.textContent;
       tw.appendChild(subEl);
     }
     brand.appendChild(tw);
@@ -1159,16 +1304,22 @@
       panel.appendChild(previewBar);
     }
 
-    // Messages
+    // Messages (announce completions via srStatusEl instead of spamming every 80ms streamed chunk)
     messagesEl = document.createElement("div");
     messagesEl.className = "wgt-messages";
     messagesEl.setAttribute("role", "log");
-    messagesEl.setAttribute("aria-live", "polite");
+    messagesEl.setAttribute("aria-label", "Conversation messages");
     messagesEl.addEventListener("scroll", function () {
       var gap = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight;
       stickToBottom = gap < 48;
     });
     panel.appendChild(messagesEl);
+
+    srStatusEl = document.createElement("div");
+    srStatusEl.className = "wgt-sr-only";
+    srStatusEl.setAttribute("aria-live", "polite");
+    srStatusEl.setAttribute("aria-atomic", "true");
+    panel.appendChild(srStatusEl);
 
     // Footer composer
     var footer = document.createElement("div");
@@ -1204,7 +1355,7 @@
     sendBtnEl.type = "button";
     sendBtnEl.className = "wgt-send-btn";
     sendBtnEl.setAttribute("aria-label", "Send message");
-    sendBtnEl.disabled = state.sending;
+    sendBtnEl.disabled = state.sending || !textareaEl.value.trim();
     sendBtnEl.appendChild(createSvg(ICONS.send, 15));
     sendBtnEl.addEventListener("click", function () {
       var val = (textareaEl.value || "").trim();
@@ -1409,6 +1560,8 @@
       state.sending = false;
       if (sendBtnEl) sendBtnEl.disabled = !textareaEl || !textareaEl.value.trim();
       renderMessages();
+      if (botMsg.error) announceStatus(botMsg.error);
+      else if (botMsg.content) announceStatus("Assistant replied.");
     });
   }
 
@@ -1426,7 +1579,7 @@
         var bubbles = messagesEl.querySelectorAll(".wgt-msg-assistant .wgt-bubble");
         var bubble = bubbles[bubbles.length - 1];
         if (bubble) bubble.textContent = botMsg.content;
-        if (stickToBottom) messagesEl.scrollTop = messagesEl.scrollHeight;
+        if (stickToBottom) messagesEl.scrollTo({ top: messagesEl.scrollHeight, behavior: "instant" });
       }, 80);
     }
 

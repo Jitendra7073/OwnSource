@@ -21,7 +21,7 @@ _TABLE_SEP_RE = re.compile(r"^\s*\|?[\s:\-|\+]+\|?\s*$")
 
 def _safe_filename(title: str, ext: str) -> str:
     slug = re.sub(r"[^A-Za-z0-9]+", "-", (title or "chat").strip()).strip("-").lower()
-    return f"{(slug[:48] or 'rag-chat')}.{ext}"
+    return f"{(slug[:48] or 'queriport-chat')}.{ext}"
 
 
 def _parse_blocks(markdown_text: str) -> list[dict]:
@@ -219,7 +219,7 @@ def _inline_to_reportlab(text: str) -> str:
         if part.startswith("**") and part.endswith("**") and len(part) > 4:
             out.append(f"<b>{xml_escape(part[2:-2])}</b>")
         elif part.startswith("`") and part.endswith("`") and len(part) > 2:
-            out.append(f"<font name='Courier' backColor='#F3F4F6'>{xml_escape(part[1:-1])}</font>")
+            out.append(f"<font name='Courier' backColor='#E8EEE7'>{xml_escape(part[1:-1])}</font>")
         elif part.startswith("*") and part.endswith("*") and len(part) > 2:
             out.append(f"<i>{xml_escape(part[1:-1])}</i>")
         else:
@@ -251,58 +251,58 @@ def export_pdf_bytes(title: str, messages: list) -> tuple[str, bytes]:
         rightMargin=18 * mm,
         topMargin=18 * mm,
         bottomMargin=18 * mm,
-        title=title or "RAG Studio Export",
+        title=title or "Queriport Export",
     )
     styles = getSampleStyleSheet()
     title_style = ParagraphStyle(
         "DocTitle", parent=styles["Title"], fontName="Helvetica-Bold", fontSize=18,
-        leading=23, textColor=colors.HexColor("#171717"), spaceAfter=10, alignment=0,
+        leading=23, textColor=colors.HexColor("#243E36"), spaceAfter=10, alignment=0,
     )
     role_user = ParagraphStyle(
         "RoleUser", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=9.5,
-        leading=13, textColor=colors.HexColor("#EA580C"), spaceBefore=10, spaceAfter=3,
+        leading=13, textColor=colors.HexColor("#2D6A52"), spaceBefore=10, spaceAfter=3,
     )
     role_asst = ParagraphStyle(
         "RoleAsst", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=9.5,
-        leading=13, textColor=colors.HexColor("#374151"), spaceBefore=10, spaceAfter=3,
+        leading=13, textColor=colors.HexColor("#243E36"), spaceBefore=10, spaceAfter=3,
     )
     body_style = ParagraphStyle(
         "BodyTextClean", parent=styles["Normal"], fontName="Helvetica", fontSize=10,
-        leading=15, textColor=colors.HexColor("#1F2937"), spaceAfter=6,
+        leading=15, textColor=colors.HexColor("#243E36"), spaceAfter=6,
     )
     list_style = ParagraphStyle("ListItem", parent=body_style, leftIndent=14, firstLineIndent=-9, spaceAfter=3)
     heading_style = ParagraphStyle(
         "SubHead", parent=styles["Heading3"], fontName="Helvetica-Bold", fontSize=11.5,
-        leading=16, textColor=colors.HexColor("#111827"), spaceBefore=8, spaceAfter=4,
+        leading=16, textColor=colors.HexColor("#162921"), spaceBefore=8, spaceAfter=4,
     )
     code_style = ParagraphStyle(
         "CodeBlock", parent=styles["Code"], fontName="Courier", fontSize=8.3,
-        leading=11.5, textColor=colors.HexColor("#1F2937"), backColor=colors.HexColor("#F4F4F5"),
+        leading=11.5, textColor=colors.HexColor("#243E36"), backColor=colors.HexColor("#E8EEE7"),
         leftIndent=6, rightIndent=6, spaceBefore=4, spaceAfter=8,
     )
     cell_style = ParagraphStyle(
         "Cell", parent=styles["Normal"], fontName="Helvetica", fontSize=8.8, leading=12.5,
-        textColor=colors.HexColor("#1F2937"),
+        textColor=colors.HexColor("#243E36"),
     )
     header_cell_style = ParagraphStyle(
-        "HeaderCell", parent=cell_style, fontName="Helvetica-Bold", textColor=colors.HexColor("#111827"),
+        "HeaderCell", parent=cell_style, fontName="Helvetica-Bold", textColor=colors.HexColor("#243E36"),
     )
     source_style = ParagraphStyle(
         "Sources", parent=styles["Normal"], fontName="Helvetica", fontSize=8.6, leading=12.5,
-        textColor=colors.HexColor("#6B7280"), spaceBefore=4, spaceAfter=8,
+        textColor=colors.HexColor("#5B6D63"), spaceBefore=4, spaceAfter=8,
     )
 
     content_width = A4[0] - 36 * mm
     story = [
-        Paragraph(xml_escape(title or "RAG Studio Conversation"), title_style),
-        HRFlowable(width="100%", thickness=1, color=colors.HexColor("#E5E7EB"), spaceAfter=10),
+        Paragraph(xml_escape(title or "Queriport Conversation"), title_style),
+        HRFlowable(width="100%", thickness=1, color=colors.HexColor("#C9D4CA"), spaceAfter=10),
     ]
 
     for m in messages:
         is_user = m.role == "user"
         story.append(
             Paragraph(
-                f"{'YOU' if is_user else 'RAG STUDIO'}  ·  {xml_escape(m.created_at or '')}",
+                f"{'YOU' if is_user else 'QUERIPORT'}  ·  {xml_escape(m.created_at or '')}",
                 role_user if is_user else role_asst,
             )
         )
@@ -322,8 +322,8 @@ def export_pdf_bytes(title: str, messages: list) -> tuple[str, bytes]:
                 pre = Preformatted(blk["text"], code_style, maxLineLength=88)
                 box = Table([[pre]], colWidths=[content_width])
                 box.setStyle(TableStyle([
-                    ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F4F4F5")),
-                    ("BOX", (0, 0), (-1, -1), 0.5, colors.HexColor("#E4E4E7")),
+                    ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#E8EEE7")),
+                    ("BOX", (0, 0), (-1, -1), 0.5, colors.HexColor("#C9D4CA")),
                     ("TOPPADDING", (0, 0), (-1, -1), 6),
                     ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
                     ("LEFTPADDING", (0, 0), (-1, -1), 8),
@@ -343,9 +343,9 @@ def export_pdf_bytes(title: str, messages: list) -> tuple[str, bytes]:
                     styled_rows.append([Paragraph(_inline_to_reportlab(c), st) for c in row])
                 tbl = Table(styled_rows, colWidths=[content_width * w / total for w in weights], repeatRows=1)
                 tbl.setStyle(TableStyle([
-                    ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#FFF7ED")),
-                    ("TEXTCOLOR", (0, 0), (-1, 0), colors.HexColor("#9A3412")),
-                    ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#E5E7EB")),
+                    ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#E3F2E5")),
+                    ("TEXTCOLOR", (0, 0), (-1, 0), colors.HexColor("#243E36")),
+                    ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#C9D4CA")),
                     ("VALIGN", (0, 0), (-1, -1), "TOP"),
                     ("TOPPADDING", (0, 0), (-1, -1), 5),
                     ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
@@ -375,13 +375,13 @@ def export_pdf_bytes(title: str, messages: list) -> tuple[str, bytes]:
         srcs = _unique_source_names(m.sources)
         if srcs:
             story.append(Paragraph("<b>Sources:</b> " + xml_escape("  ·  ".join(srcs)), source_style))
-        story.append(HRFlowable(width="100%", thickness=0.5, color=colors.HexColor("#F1F5F9"), spaceBefore=4, spaceAfter=4))
+        story.append(HRFlowable(width="100%", thickness=0.5, color=colors.HexColor("#C9D4CA"), spaceBefore=4, spaceAfter=4))
 
     def _footer(canvas, pdf_doc):
         canvas.saveState()
         canvas.setFont("Helvetica", 8)
-        canvas.setFillColor(colors.HexColor("#9CA3AF"))
-        canvas.drawString(18 * mm, 10 * mm, "Exported from RAG Studio")
+        canvas.setFillColor(colors.HexColor("#5B6D63"))
+        canvas.drawString(18 * mm, 10 * mm, "Exported from Queriport")
         canvas.drawRightString(A4[0] - 18 * mm, 10 * mm, f"Page {pdf_doc.page}")
         canvas.restoreState()
 
@@ -426,19 +426,19 @@ def export_docx_bytes(title: str, messages: list) -> tuple[str, bytes]:
         section.left_margin = Inches(0.8)
         section.right_margin = Inches(0.8)
 
-    heading = document.add_heading(title or "RAG Studio Conversation", level=1)
+    heading = document.add_heading(title or "Queriport Conversation", level=1)
     for r in heading.runs:
-        r.font.color.rgb = RGBColor(0x17, 0x17, 0x17)
+        r.font.color.rgb = RGBColor(0x24, 0x3E, 0x36)
 
     for m in messages:
         is_user = m.role == "user"
         role_p = document.add_paragraph()
         role_p.paragraph_format.space_before = Pt(10)
         role_p.paragraph_format.space_after = Pt(2)
-        role_run = role_p.add_run(f"{'YOU' if is_user else 'RAG STUDIO'}  ·  {m.created_at or ''}")
+        role_run = role_p.add_run(f"{'YOU' if is_user else 'QUERIPORT'}  ·  {m.created_at or ''}")
         role_run.bold = True
         role_run.font.size = Pt(9.5)
-        role_run.font.color.rgb = RGBColor(0xEA, 0x58, 0x0C) if is_user else RGBColor(0x37, 0x41, 0x51)
+        role_run.font.color.rgb = RGBColor(0x2D, 0x6A, 0x52) if is_user else RGBColor(0x24, 0x3E, 0x36)
 
         for blk in _parse_blocks(m.content or m.error or ""):
             btype = blk["type"]
@@ -459,7 +459,7 @@ def export_docx_bytes(title: str, messages: list) -> tuple[str, bytes]:
             elif btype == "code":
                 tbl = document.add_table(rows=1, cols=1)
                 cell = tbl.cell(0, 0)
-                shading = parse_xml(f'<w:shd {nsdecls("w")} w:fill="F4F4F5"/>')
+                shading = parse_xml(f'<w:shd {nsdecls("w")} w:fill="E8EEE7"/>')
                 cell._tc.get_or_add_tcPr().append(shading)
                 p = cell.paragraphs[0]
                 run = p.add_run(blk["text"])
@@ -477,7 +477,7 @@ def export_docx_bytes(title: str, messages: list) -> tuple[str, bytes]:
                         p.paragraph_format.space_after = Pt(2)
                         _add_inline_runs(p, val)
                         if r_idx == 0:
-                            shading = parse_xml(f'<w:shd {nsdecls("w")} w:fill="FFF7ED"/>')
+                            shading = parse_xml(f'<w:shd {nsdecls("w")} w:fill="E3F2E5"/>')
                             cell._tc.get_or_add_tcPr().append(shading)
                             for r in p.runs:
                                 r.bold = True
@@ -497,7 +497,7 @@ def export_docx_bytes(title: str, messages: list) -> tuple[str, bytes]:
             sp = document.add_paragraph()
             sr = sp.add_run("Sources: " + "  ·  ".join(srcs))
             sr.font.size = Pt(8.5)
-            sr.font.color.rgb = RGBColor(0x6B, 0x72, 0x80)
+            sr.font.color.rgb = RGBColor(0x5B, 0x6D, 0x63)
 
     out = BytesIO()
     document.save(out)

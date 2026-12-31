@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import reflex as rx
 
+from rag_studio.components.form_controls import qp_input
 from rag_studio.components.layout import app_shell
 from rag_studio.components.ui import api_key_notice, error_banner, page_header
 from rag_studio.pages.document_upload import _source_switcher
@@ -49,15 +50,16 @@ def document_youtube_page() -> rx.Component:
                         width="100%",
                         align="center",
                     ),
-                    rx.input(
-                        rx.input.slot(rx.icon("video", size=15, color=rx.color("red", 10))),
-                        placeholder="https://www.youtube.com/watch?v=...",
+                    qp_input(
                         value=AppState.youtube_input,
                         on_change=AppState.set_youtube_input,
+                        placeholder="https://www.youtube.com/watch?v=...",
+                        aria_label="YouTube link",
+                        leading_icon="video",
+                        leading_icon_color=rx.color("red", 10),
                         size="3",
-                        variant="surface",
                         width="100%",
-                        class_name="rag-search-input",
+                        extra_class="rag-search-input",
                     ),
                     rx.cond(
                         AppState.youtube_input != "",
@@ -69,6 +71,7 @@ def document_youtube_page() -> rx.Component:
                                 color_scheme="green",
                                 variant="soft",
                                 radius="full",
+                                custom_attrs={"role": "status"},
                             ),
                             rx.badge(
                                 rx.icon("circle-x", size=12),
@@ -76,6 +79,7 @@ def document_youtube_page() -> rx.Component:
                                 color_scheme="red",
                                 variant="soft",
                                 radius="full",
+                                custom_attrs={"role": "alert"},
                             ),
                         ),
                     ),
@@ -146,7 +150,7 @@ def document_youtube_page() -> rx.Component:
                                 rx.hstack(
                                     rx.text("Section length", size="1", weight="medium"),
                                     rx.spacer(),
-                                    rx.badge(f"{AppState.youtube_chunk_size}", variant="soft", color_scheme="orange"),
+                                    rx.badge(f"{AppState.youtube_chunk_size}", variant="soft", color_scheme="jade", class_name="qp-tabular"),
                                     width="100%",
                                 ),
                                 rx.slider(
@@ -156,8 +160,9 @@ def document_youtube_page() -> rx.Component:
                                     max=2000,
                                     step=50,
                                     on_change=AppState.set_youtube_chunk_size,
-                                    color_scheme="orange",
+                                    color_scheme="jade",
                                     width="100%",
+                                    custom_attrs={"aria-label": "Section length"},
                                 ),
                                 width="100%",
                                 spacing="2",
@@ -177,6 +182,7 @@ def document_youtube_page() -> rx.Component:
                                     step=25,
                                     on_change=AppState.set_youtube_chunk_overlap,
                                     width="100%",
+                                    custom_attrs={"aria-label": "Section overlap"},
                                 ),
                                 width="100%",
                                 spacing="2",
@@ -198,6 +204,7 @@ def document_youtube_page() -> rx.Component:
                             color_scheme="red",
                             size="1",
                             width="100%",
+                            role="alert",
                         ),
                     ),
                     spacing="2",
@@ -207,7 +214,8 @@ def document_youtube_page() -> rx.Component:
                 rx.button(
                     rx.icon("plus", size=15),
                     rx.cond(AppState.youtube_submitting, "Importing…", "Import video"),
-                    color_scheme="orange",
+                    color_scheme="jade",
+                    class_name="qp-primary-btn",
                     size="3",
                     width="100%",
                     loading=AppState.youtube_submitting,

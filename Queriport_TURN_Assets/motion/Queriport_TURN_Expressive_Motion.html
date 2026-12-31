@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Queriport — Expressive TURN motion studies</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.55 Manrope,system-ui,sans-serif;background:var(--bg);color:var(--ink);--bg:#F4F3E8;--surface:#fff;--ink:#243E36;--muted:#53695E;--line:#d9e2d6;--stage:#edf2e9;--mark:#243E36;--signal:#82a88a;--accent:#B8F2C2;--size:64px;--tempo:1}
+body.dark{--bg:#162921;--surface:#21382F;--ink:#F1F6ED;--muted:#AEC5B6;--line:#476153;--stage:#162921;--mark:#B8F2C2;--signal:#e5f9e8;--accent:#426757}
+main{max-width:1136px;margin:0 auto;padding:32px 24px 50px}
+header{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}.brand{display:flex;align-items:center;gap:8px;font-weight:700;letter-spacing:-.02em}.brand svg{width:30px;height:30px;fill:var(--mark)}.controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+button,select{font:inherit;background:var(--surface);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:7px 12px;cursor:pointer}
+button:focus-visible,select:focus-visible{outline:3px solid var(--signal);outline-offset:3px}button[aria-pressed=true]{background:var(--mark);color:var(--bg);border-color:var(--mark)}
+h1{font:700 clamp(30px,5vw,52px)/1.06 "Space Grotesk",system-ui,sans-serif;letter-spacing:-.045em;margin:28px 0 8px}p{margin:0;color:var(--muted)}h2{margin:0;font-size:19px;letter-spacing:-.025em;line-height:1.25}
+.hero{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin:26px 0 18px}
+.preview{background:var(--surface);border:1px solid var(--line);border-radius:18px;padding:22px;min-width:0}
+.hero-label{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:20px}.hero-label span{color:var(--muted);font-size:13px}
+.big-stage{height:150px;display:grid;place-items:center;background:var(--stage);border-radius:12px;overflow:hidden}.big-stage .motion{width:calc(var(--size)*1.45);height:calc(var(--size)*1.45)}
+.chat{display:flex;flex-direction:column;gap:16px}.query{background:var(--stage);border-radius:14px 14px 2px 14px;padding:10px 14px;max-width:90%;align-self:flex-end}
+.response{display:flex;gap:12px;align-items:center;min-height:50px}.response .motion{width:28px;height:28px;flex:none}.status{font-size:14px;color:var(--muted)}.demo-action{margin-top:auto}
+.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}.card{border:1px solid var(--line);background:var(--surface);border-radius:14px;padding:16px;min-width:0;display:flex;flex-direction:column}.card.selected{outline:2px solid var(--signal);outline-offset:1px}.card h2{margin-bottom:5px}.card p{font-size:13px;min-height:40px}.stage{height:142px;display:grid;place-items:center;background:var(--stage);border-radius:10px;margin:12px 0;overflow:hidden}.motion{width:var(--size);height:var(--size);overflow:visible;display:block}.base{fill:var(--mark)}.signal{fill:var(--signal)}.card-footer{display:flex;align-items:center;justify-content:space-between;gap:8px}.card-footer span{font-size:12px;color:var(--muted)}.card button{font-size:13px}.section-label{display:flex;justify-content:space-between;align-items:center;gap:8px;margin:24px 0 12px}.section-label p{font-size:13px}
+.motion *{animation-play-state:running!important}
+.paused .motion *{animation-play-state:paused!important}
+.motion .fold-upper{transform-origin:46px 32px;animation:upper calc(2.1s / var(--tempo)) cubic-bezier(.45,0,.2,1) infinite}
+.motion .fold-lower{transform-origin:49px 68px;animation:lower calc(2.1s / var(--tempo)) cubic-bezier(.45,0,.2,1) infinite}
+@keyframes upper{0%,15%,78%,100%{transform:translate(0,0) rotate(0)}44%{transform:translate(-5px,-5px) rotate(-10deg)}}
+@keyframes lower{0%,15%,78%,100%{transform:translate(0,0) rotate(0)}44%{transform:translate(6px,5px) rotate(10deg)}}
+.motion .echo-back{animation:echo calc(2.2s / var(--tempo)) cubic-bezier(.2,.7,.3,1) infinite;transform-origin:50% 50%;opacity:0}
+.motion .echo-main{animation:echoMain calc(2.2s / var(--tempo)) cubic-bezier(.2,.7,.3,1) infinite;transform-origin:50% 50%}
+@keyframes echo{0%,12%{transform:translate(0,0) scale(1);opacity:0}32%{opacity:.42}66%{transform:translate(9px,-9px) scale(1.04);opacity:0}100%{opacity:0}}
+@keyframes echoMain{0%,100%,78%{transform:translate(0,0)}35%{transform:translate(-3px,3px)}}
+.motion .trace{fill:none;stroke:var(--signal);stroke-width:3.4;stroke-linecap:round;stroke-linejoin:round;stroke-dasharray:26 74;animation:trace calc(2.45s / var(--tempo)) linear infinite}
+.motion .trace-fill{animation:traceFill calc(2.45s / var(--tempo)) ease-in-out infinite}
+@keyframes trace{0%{stroke-dashoffset:26;opacity:0}15%{opacity:1}72%{opacity:1}92%,100%{stroke-dashoffset:-100;opacity:0}}
+@keyframes traceFill{0%,100%,80%{opacity:1}36%{opacity:.63}}
+.motion .elastic{transform-origin:50% 50%;animation:elastic calc(2s / var(--tempo)) cubic-bezier(.34,.8,.3,1) infinite}
+@keyframes elastic{0%,12%,83%,100%{transform:scale(1) rotate(0)}32%{transform:scale(.87,1.12) rotate(-4deg)}52%{transform:scale(1.09,.91) rotate(3deg)}65%{transform:scale(.98,1.02) rotate(0)}}
+.motion .ribbon{animation:ribbon calc(1.95s / var(--tempo)) cubic-bezier(.45,0,.55,1) infinite;opacity:0}
+@keyframes ribbon{0%,9%{transform:translateX(-75px) skewX(-22deg);opacity:0}22%,70%{opacity:.85}90%,100%{transform:translateX(155px) skewX(-22deg);opacity:0}}
+.motion .aperture-top,.motion .aperture-bottom{animation-duration:calc(2.5s / var(--tempo));animation-timing-function:cubic-bezier(.4,0,.2,1);animation-iteration-count:infinite}
+.motion .aperture-top{animation-name:apertureTop;transform-origin:12px 12px}.motion .aperture-bottom{animation-name:apertureBottom;transform-origin:12px 88px}
+@keyframes apertureTop{0%,14%,76%,100%{transform:scale(1,1)}42%{transform:scale(1.02,.77)}}
+@keyframes apertureBottom{0%,14%,76%,100%{transform:scale(1,1)}42%{transform:scale(1.02,.78)}}
+.motion .aperture-core{animation:core calc(2.5s / var(--tempo)) ease-in-out infinite}
+@keyframes core{0%,14%,75%,100%{opacity:0;transform:translateX(-4px)}42%{opacity:.85;transform:translateX(0)}}
+.static .motion .anim-layer,.reduce .motion .anim-layer{display:none}.motion .static-layer{display:none}.static .motion .static-layer,.reduce .motion .static-layer{display:block}
+@media(prefers-reduced-motion:reduce){.motion .anim-layer{display:none}.motion .static-layer{display:block}}
+footer{border-top:1px solid var(--line);margin-top:20px;padding-top:15px;color:var(--muted);font-size:13px}
+@media(max-width:760px){main{padding:22px 14px}.hero{grid-template-columns:1fr}.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.card{padding:12px}.card-footer{flex-wrap:wrap}.stage{height:116px}}
+@media(max-width:410px){.grid{grid-template-columns:1fr}.card p{min-height:0}.stage{height:100px}}
+</style>
+</head><body>
+<main>
+<header><div class="brand"><svg viewBox="0 0 100 100" aria-hidden="true"><path d="M 12,26 Q 12,12 26,12 H 61 Q 88,12 88,39 V 44 H 66 V 39 Q 66,34 61,34 H 34 V 45 Q 34,50 39,50 H 57 Q 70,50 70,63 V 67 H 88 V 73 Q 88,88 73,88 H 39 Q 12,88 12,61 Z"/></svg>Queriport</div>
+<div class="controls"><button id="theme" aria-pressed="false">Dark theme</button><button id="pause" aria-pressed="false">Pause</button><button id="reduced" aria-pressed="false">Reduce motion</button><label>Size <select id="size"><option value="24">24px</option><option value="32">32px</option><option value="48">48px</option><option value="64" selected>64px</option></select></label><label>Speed <select id="speed"><option value="0.7">Slow</option><option value="1" selected>Normal</option><option value="1.3">Fast</option></select></label></div></header>
+<h1>Make TURN come alive.</h1><p>Six expressive signature motions, each returning to the exact Queriport symbol.</p>
+<div class="hero">
+<section class="preview"><div class="hero-label"><h2 id="chosen-title">Fold & Lock</h2><span id="chosen-time">2.1 s cycle</span></div><div class="big-stage" id="large"></div></section>
+<section class="preview chat"><div class="hero-label"><h2>In chat</h2><span>Simulated response</span></div><div class="query">Summarize the key findings in my document.</div><div class="response" id="chat-response"><div id="small" class="chat-mark"></div><div id="status" class="status" role="status" aria-live="polite">Preparing your answer…</div></div><div class="demo-action"><button id="toggle-request" aria-pressed="false">Finish simulated request</button></div></section>
+</div>
+<div class="section-label"><h2>Compare concepts</h2><p>Choose one to try in chat.</p></div>
+<div class="grid" id="grid"></div>
+<footer>Design exploration, not a measured progress indicator or a production loader. The mark returns to its exact approved geometry. Motion is disabled when requested by your system or the Reduce motion control.</footer>
+</main>
+<script>
+'use strict';
+const d='M 12,26 Q 12,12 26,12 H 61 Q 88,12 88,39 V 44 H 66 V 39 Q 66,34 61,34 H 34 V 45 Q 34,50 39,50 H 57 Q 70,50 70,63 V 67 H 88 V 73 Q 88,88 73,88 H 39 Q 12,88 12,61 Z';
+const options=[
+ {id:'fold',name:'Fold & Lock',time:'2.1 s',desc:'The two halves turn outward, then lock back into the approved symbol.'},
+ {id:'aperture',name:'Aperture Shift',time:'2.5 s',desc:'The internal passage opens, reveals a brief core signal, then closes.'},
+ {id:'echo',name:'Echo Relay',time:'2.2 s',desc:'An offset echo detaches and fades as the solid mark settles.'},
+ {id:'trace',name:'Contour to Core',time:'2.45 s',desc:'A fine moving contour traces the full shape while its fill resolves.'},
+ {id:'elastic',name:'Elastic Turn',time:'2.0 s',desc:'A soft directional stretch, counter-stretch and return to rest.'},
+ {id:'ribbon',name:'Ribbon Flow',time:'1.95 s',desc:'A slanted ribbon of light passes through the fixed silhouette.'}
+];
+let counter=0,selected='fold',done=false;
+const path=(cls='base')=>'<path class="'+cls+'" d="'+d+'"/>';
+function mark(kind){
+ const id='qp'+(++counter); let a='';
+ if(kind==='fold'||kind==='aperture'){
+   const top=kind==='fold'?'fold-upper':'aperture-top',bot=kind==='fold'?'fold-lower':'aperture-bottom';
+   a='<defs><clipPath id="'+id+'a"><rect width="100" height="50.2"/></clipPath><clipPath id="'+id+'b"><rect y="49.8" width="100" height="50.2"/></clipPath></defs>'+
+     '<g class="'+top+'"><g clip-path="url(#'+id+'a)">'+path()+'</g></g><g class="'+bot+'"><g clip-path="url(#'+id+'b)">'+path()+'</g></g>';
+   if(kind==='aperture')a+='<rect class="signal aperture-core" x="43" y="46" width="14" height="8" rx="4"/>';
+ }else if(kind==='echo'){a=path('signal echo-back')+path('base echo-main');}
+ else if(kind==='trace'){a=path('base trace-fill')+'<path class="trace" d="'+d+'" pathLength="100"/>';}
+ else if(kind==='elastic'){a='<g class="elastic">'+path()+'</g>';}
+ else if(kind==='ribbon'){a='<defs><clipPath id="'+id+'clip">'+path()+'</clipPath><linearGradient id="'+id+'grad"><stop offset="0" stop-color="var(--signal)" stop-opacity="0"/><stop offset=".48" stop-color="var(--signal)"/><stop offset="1" stop-color="var(--signal)" stop-opacity="0"/></linearGradient></defs>'+path()+'<g clip-path="url(#'+id+'clip)"><rect class="ribbon" x="-20" y="-25" width="45" height="150" fill="url(#'+id+'grad)"/></g>';}
+ return '<svg class="motion" viewBox="0 0 100 100" aria-hidden="true"><g class="anim-layer">'+a+'</g><g class="static-layer">'+path()+'</g></svg>';
+}
+const grid=document.getElementById('grid'),large=document.getElementById('large'),small=document.getElementById('small'),status=document.getElementById('status'),toggle=document.getElementById('toggle-request');
+grid.innerHTML=options.map(o=>'<article class="card" data-kind="'+o.id+'"><h2>'+o.name+'</h2><p>'+o.desc+'</p><div class="stage">'+mark(o.id)+'</div><div class="card-footer"><span>'+o.time+' cycle</span><button type="button" data-select="'+o.id+'" aria-pressed="false">Try in chat</button></div></article>').join('');
+function update(){
+ const o=options.find(x=>x.id===selected);document.getElementById('chosen-title').textContent=o.name;document.getElementById('chosen-time').textContent=o.time+' cycle';
+ large.innerHTML=mark(selected);small.innerHTML=mark(selected);
+ document.getElementById('chat-response').classList.toggle('static',done);
+ for(const card of grid.querySelectorAll('.card')){const active=card.dataset.kind===selected;card.classList.toggle('selected',active);card.querySelector('button').setAttribute('aria-pressed',String(active));}
+}
+grid.addEventListener('click',e=>{const button=e.target.closest('[data-select]');if(!button)return;selected=button.dataset.select;done=false;status.textContent='Preparing your answer…';toggle.textContent='Finish simulated request';toggle.setAttribute('aria-pressed','false');update();});
+toggle.addEventListener('click',()=>{done=!done;document.getElementById('chat-response').classList.toggle('static',done);status.textContent=done?'Your document’s main findings are ready.':'Preparing your answer…';toggle.textContent=done?'Start simulated request':'Finish simulated request';toggle.setAttribute('aria-pressed',String(done));});
+for(const [id,cls,on,off] of [['theme','dark','Light theme','Dark theme'],['pause','paused','Resume','Pause'],['reduced','reduce','Enable motion','Reduce motion']]){
+ const b=document.getElementById(id);b.addEventListener('click',()=>{const v=document.body.classList.toggle(cls);b.textContent=v?on:off;b.setAttribute('aria-pressed',String(v));});
+}
+document.getElementById('size').addEventListener('change',e=>document.body.style.setProperty('--size',e.target.value+'px'));
+document.getElementById('speed').addEventListener('change',e=>document.body.style.setProperty('--tempo',e.target.value));
+update();
+</script>
+</body></html>

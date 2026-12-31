@@ -9,14 +9,15 @@ from rag_studio.components.form_controls import (
     custom_dropdown,
     form_field,
     info_popover,
-    styled_input,
-    styled_textarea,
+    qp_input,
+    qp_textarea,
 )
 from rag_studio.components.layout import app_shell
 from rag_studio.components.ui import (
     empty_state,
     error_banner,
     page_header,
+    theme_menu,
     widget_card_skeleton_grid,
     widget_detail_skeleton,
 )
@@ -29,6 +30,7 @@ from rag_studio.widget_state import (
 )
 
 LAUNCHER_ICON_OPTIONS = [
+    ("turn", "Queriport TURN"),
     ("message", "Message Bubble"),
     ("sparkles", "Sparkles"),
     ("bot", "Bot"),
@@ -37,13 +39,14 @@ LAUNCHER_ICON_OPTIONS = [
 ]
 
 FONT_OPTIONS = [
-    ("plus_jakarta_sans", "Plus Jakarta Sans"),
-    ("inter", "Inter"),
-    ("dm_sans", "DM Sans"),
-    ("roboto", "Roboto"),
+    ("space_grotesk", "Space Grotesk"),
     ("system", "System Sans"),
     ("georgia", "Georgia Serif"),
     ("mono", "Monospace"),
+    ("plus_jakarta_sans", "Plus Jakarta Sans (system fallback)"),
+    ("inter", "Inter (system fallback)"),
+    ("dm_sans", "DM Sans (system fallback)"),
+    ("roboto", "Roboto (system fallback)"),
 ]
 
 PERSISTENCE_OPTIONS = [
@@ -105,8 +108,9 @@ def _switch_row(label: str, checked: rx.Var[bool], on_change, *, tip: str = "") 
         rx.switch(
             checked=checked,
             on_change=on_change,
-            color_scheme="orange",
+            color_scheme="jade",
             flex_shrink="0",
+            custom_attrs={"aria-label": label},
         ),
         width="100%",
         align="center",
@@ -138,109 +142,31 @@ def _color_control(label: str, field_name: str, value: rx.Var[str]) -> rx.Compon
 
 
 # ---------------------------------------------------------------------------
-# Widget selector & confirmation dialogs
+# Confirmation dialogs
 # ---------------------------------------------------------------------------
-
-def _widget_chip(w: WidgetSummary) -> rx.Component:
-    is_sel = WidgetState.selected_id == w.id
-    return rx.box(
-        rx.hstack(
-            rx.box(
-                width="9px",
-                height="9px",
-                border_radius="9999px",
-                background=rx.cond(~w.is_enabled, rx.color("red", 9), rx.cond(w.status == "published", rx.color("green", 9), w.primary_color)),
-                flex_shrink="0",
-            ),
-            rx.vstack(
-                rx.text(w.name, size="2", weight="medium", color=rx.color("gray", 12), truncate=True, max_width="160px"),
-                rx.hstack(
-                    rx.badge(
-                        rx.cond(w.is_enabled, w.status, "disabled"),
-                        size="1",
-                        color_scheme=rx.cond(~w.is_enabled, "red", rx.cond(w.status == "published", "green", "amber")),
-                        variant="soft",
-                        radius="full",
-                    ),
-                    rx.cond(w.published_version > 0, rx.text(f"v{w.published_version}", size="1", color=rx.color("gray", 9))),
-                    spacing="1",
-                    align="center",
-                ),
-                spacing="0",
-                align="start",
-                min_width="0",
-            ),
-            spacing="2",
-            align="center",
-        ),
-        padding="8px 12px",
-        border_radius="10px",
-        border=rx.cond(is_sel, f"1.5px solid {rx.color('orange', 8)}", f"1px solid {rx.color('gray', 5)}"),
-        background=rx.cond(is_sel, rx.color("orange", 2), rx.color("gray", 1)),
-        cursor="pointer",
-        on_click=WidgetState.select_widget(w.id),
-        _hover={"border_color": rx.color("orange", 7)},
-        transition="border-color 0.12s ease, background 0.12s ease",
-        flex_shrink="0",
-    )
-
-
-def _create_dialog() -> rx.Component:
-    return rx.dialog.root(
-        rx.dialog.content(
-            rx.vstack(
-                rx.dialog.title("Create Embeddable Widget", margin="0"),
-                rx.dialog.description("Connect your knowledge base and generate a unique embed script.", size="2", color=rx.color("gray", 10)),
-                form_field(
-                    "Widget Name",
-                    styled_input(
-                        placeholder="e.g. Support Assistant",
-                        value=WidgetState.new_widget_name,
-                        on_change=WidgetState.set_new_widget_name,
-                        max_length=120,
-                        disabled=WidgetState.creating,
-                    ),
-                ),
-                form_field(
-                    "Description (optional)",
-                    styled_input(
-                        placeholder="Internal note about where it is embedded",
-                        value=WidgetState.new_widget_desc,
-                        on_change=WidgetState.set_new_widget_desc,
-                        max_length=400,
-                        disabled=WidgetState.creating,
-                    ),
-                ),
-                rx.hstack(
-                    rx.button("Cancel", variant="soft", color_scheme="gray", disabled=WidgetState.creating, on_click=WidgetState.set_create_open(False)),
-                    rx.button("Create Widget", color_scheme="orange", loading=WidgetState.creating, disabled=WidgetState.creating, on_click=WidgetState.create_new_widget),
-                    spacing="2",
-                    justify="end",
-                    width="100%",
-                ),
-                spacing="4",
-                width="100%",
-            ),
-            max_width="440px",
-            width="92vw",
-        ),
-        open=WidgetState.create_open,
-        on_open_change=WidgetState.set_create_open,
-    )
 
 
 def _revoke_dialog() -> rx.Component:
+    target_name = rx.cond(
+        WidgetState.action_target_name != "",
+        WidgetState.action_target_name,
+        rx.cond(WidgetState.widget_name != "", WidgetState.widget_name, "this widget"),
+    )
     return rx.dialog.root(
         rx.dialog.content(
             rx.vstack(
-                rx.dialog.title("Revoke active visitor sessions?", margin="0"),
+                rx.dialog.title("Revoke active visitor sessions?", margin="0", class_name="qp-type-h3"),
                 rx.dialog.description(
-                    "Immediately disables the widget and terminates every active visitor session.",
-                    size="2",
-                    color=rx.color("gray", 10),
+                    rx.text(
+                        "Immediately disables ",
+                        rx.text.strong(target_name),
+                        " and terminates every active visitor session.",
+                    ),
+                    class_name="qp-type-body-sm",
+                    color="var(--qp-text-secondary)",
                 ),
                 rx.hstack(
-                    rx.button("Cancel", variant="soft", color_scheme="gray", disabled=WidgetState.revoking, on_click=WidgetState.set_revoke_open(False)),
+                    rx.button("Cancel", id="revoke-widget-cancel-btn", variant="soft", color_scheme="gray", disabled=WidgetState.revoking, on_click=WidgetState.set_revoke_open(False)),
                     rx.button("Revoke Sessions", color_scheme="red", loading=WidgetState.revoking, disabled=WidgetState.revoking, on_click=WidgetState.revoke_current_widget),
                     spacing="2",
                     justify="end",
@@ -251,6 +177,9 @@ def _revoke_dialog() -> rx.Component:
             ),
             max_width="440px",
             width="92vw",
+            on_open_auto_focus=rx.call_script(
+                "requestAnimationFrame(() => { const el = document.getElementById('revoke-widget-cancel-btn'); if (el) el.focus(); })"
+            ),
         ),
         open=WidgetState.revoke_open,
         on_open_change=WidgetState.set_revoke_open,
@@ -258,17 +187,26 @@ def _revoke_dialog() -> rx.Component:
 
 
 def _delete_dialog() -> rx.Component:
+    target_name = rx.cond(
+        WidgetState.action_target_name != "",
+        WidgetState.action_target_name,
+        rx.cond(WidgetState.widget_name != "", WidgetState.widget_name, "this widget"),
+    )
     return rx.dialog.root(
         rx.dialog.content(
             rx.vstack(
-                rx.dialog.title("Delete widget permanently?", margin="0"),
+                rx.dialog.title("Delete widget permanently?", margin="0", class_name="qp-type-h3"),
                 rx.dialog.description(
-                    "Removes this widget, its allowed origins, version history, and visitor conversations. Your Knowledge Base documents stay intact.",
-                    size="2",
-                    color=rx.color("gray", 10),
+                    rx.text(
+                        "Permanently removes ",
+                        rx.text.strong(target_name),
+                        ", its allowed origins, version history, and visitor conversations. Your Knowledge Base documents stay intact.",
+                    ),
+                    class_name="qp-type-body-sm",
+                    color="var(--qp-text-secondary)",
                 ),
                 rx.hstack(
-                    rx.button("Cancel", variant="soft", color_scheme="gray", disabled=WidgetState.deleting, on_click=WidgetState.set_delete_open(False)),
+                    rx.button("Cancel", id="delete-widget-cancel-btn", variant="soft", color_scheme="gray", disabled=WidgetState.deleting, on_click=WidgetState.set_delete_open(False)),
                     rx.button("Delete Permanently", color_scheme="red", loading=WidgetState.deleting, disabled=WidgetState.deleting, on_click=WidgetState.confirm_delete_widget),
                     spacing="2",
                     justify="end",
@@ -279,6 +217,9 @@ def _delete_dialog() -> rx.Component:
             ),
             max_width="440px",
             width="92vw",
+            on_open_auto_focus=rx.call_script(
+                "requestAnimationFrame(() => { const el = document.getElementById('delete-widget-cancel-btn'); if (el) el.focus(); })"
+            ),
         ),
         open=WidgetState.delete_open,
         on_open_change=WidgetState.set_delete_open,
@@ -296,7 +237,7 @@ def _appearance_tab() -> rx.Component:
             rx.grid(
                 form_field(
                     "Display Name",
-                    styled_input(
+                    qp_input(
                         value=WidgetState.display_name,
                         on_change=lambda v: WidgetState.set_field_and_preview("display_name", v),
                         max_length=60,
@@ -304,7 +245,7 @@ def _appearance_tab() -> rx.Component:
                 ),
                 form_field(
                     "Subtitle",
-                    styled_input(
+                    qp_input(
                         value=WidgetState.subtitle,
                         on_change=lambda v: WidgetState.set_field_and_preview("subtitle", v),
                         max_length=90,
@@ -349,7 +290,7 @@ def _appearance_tab() -> rx.Component:
             rx.grid(
                 form_field(
                     "Avatar / Logo URL (HTTPS)",
-                    styled_input(
+                    qp_input(
                         placeholder="https://example.com/logo.png",
                         value=WidgetState.avatar_url,
                         on_change=lambda v: WidgetState.set_field_and_preview("avatar_url", v),
@@ -357,7 +298,7 @@ def _appearance_tab() -> rx.Component:
                 ),
                 form_field(
                     "Corner Radius (px)",
-                    styled_input(
+                    qp_input(
                         input_type="number",
                         value=WidgetState.border_radius.to(str),
                         on_change=lambda v: WidgetState.set_int_field("border_radius", v),
@@ -385,7 +326,8 @@ def _appearance_tab() -> rx.Component:
             "Colors",
             rx.grid(
                 _color_control("Primary Accent", "primary_color", WidgetState.primary_color),
-                _color_control("Launcher", "launcher_bg_color", WidgetState.launcher_bg_color),
+                _color_control("Launcher BG", "launcher_bg_color", WidgetState.launcher_bg_color),
+                _color_control("Launcher Icon", "launcher_icon_color", WidgetState.launcher_icon_color),
                 _color_control("Header BG", "header_bg_color", WidgetState.header_bg_color),
                 _color_control("Header Text", "header_text_color", WidgetState.header_text_color),
                 _color_control("User Bubble", "user_message_bg_color", WidgetState.user_message_bg_color),
@@ -393,6 +335,8 @@ def _appearance_tab() -> rx.Component:
                 _color_control("Bot Bubble", "assistant_message_bg_color", WidgetState.assistant_message_bg_color),
                 _color_control("Bot Text", "assistant_message_text_color", WidgetState.assistant_message_text_color),
                 _color_control("Chat BG", "chat_bg_color", WidgetState.chat_bg_color),
+                _color_control("Input BG", "input_bg_color", WidgetState.input_bg_color),
+                _color_control("Input Text", "input_text_color", WidgetState.input_text_color),
                 _color_control("Input Border", "input_border_color", WidgetState.input_border_color),
                 columns=rx.breakpoints(initial="1", sm="2", md="3"),
                 spacing="2",
@@ -403,7 +347,7 @@ def _appearance_tab() -> rx.Component:
             "Greeting & Branding",
             form_field(
                 "Input Placeholder",
-                styled_input(
+                qp_input(
                     value=WidgetState.input_placeholder,
                     on_change=lambda v: WidgetState.set_field_and_preview("input_placeholder", v),
                     max_length=120,
@@ -411,7 +355,7 @@ def _appearance_tab() -> rx.Component:
             ),
             form_field(
                 "Welcome Message",
-                styled_textarea(
+                qp_textarea(
                     value=WidgetState.welcome_message,
                     on_change=lambda v: WidgetState.set_field_and_preview("welcome_message", v),
                     max_length=500,
@@ -420,7 +364,7 @@ def _appearance_tab() -> rx.Component:
             ),
             form_field(
                 "Conversation Starters (one per line)",
-                styled_textarea(
+                qp_textarea(
                     placeholder="How do I get started?\nWhat is your pricing?\nExplain API auth",
                     value=WidgetState.starters_text,
                     on_change=lambda v: WidgetState.set_field_and_preview("starters_text", v),
@@ -438,10 +382,10 @@ def _appearance_tab() -> rx.Component:
             ),
             rx.cond(
                 WidgetState.show_branding,
-                styled_input(
+                qp_input(
                     value=WidgetState.branding_text,
                     on_change=lambda v: WidgetState.set_field_and_preview("branding_text", v),
-                    placeholder="Powered by RAG Studio",
+                    placeholder="Powered by Queriport",
                     max_length=60,
                 ),
             ),
@@ -473,27 +417,27 @@ def _layout_tab() -> rx.Component:
             rx.grid(
                 form_field(
                     "Launcher Size (px)",
-                    styled_input(input_type="number", value=WidgetState.launcher_size.to(str), on_change=lambda v: WidgetState.set_int_field("launcher_size", v), min_val="44", max_val="80"),
+                    qp_input(input_type="number", value=WidgetState.launcher_size.to(str), on_change=lambda v: WidgetState.set_int_field("launcher_size", v), min_val="44", max_val="80"),
                 ),
                 form_field(
                     "Horizontal Offset (px)",
-                    styled_input(input_type="number", value=WidgetState.offset_x.to(str), on_change=lambda v: WidgetState.set_int_field("offset_x", v), min_val="0", max_val="200"),
+                    qp_input(input_type="number", value=WidgetState.offset_x.to(str), on_change=lambda v: WidgetState.set_int_field("offset_x", v), min_val="0", max_val="200"),
                 ),
                 form_field(
                     "Vertical Offset (px)",
-                    styled_input(input_type="number", value=WidgetState.offset_y.to(str), on_change=lambda v: WidgetState.set_int_field("offset_y", v), min_val="0", max_val="200"),
+                    qp_input(input_type="number", value=WidgetState.offset_y.to(str), on_change=lambda v: WidgetState.set_int_field("offset_y", v), min_val="0", max_val="200"),
                 ),
                 form_field(
                     "Window Width (px)",
-                    styled_input(input_type="number", value=WidgetState.window_width.to(str), on_change=lambda v: WidgetState.set_int_field("window_width", v), min_val="300", max_val="560"),
+                    qp_input(input_type="number", value=WidgetState.window_width.to(str), on_change=lambda v: WidgetState.set_int_field("window_width", v), min_val="300", max_val="560"),
                 ),
                 form_field(
                     "Window Height (px)",
-                    styled_input(input_type="number", value=WidgetState.window_height.to(str), on_change=lambda v: WidgetState.set_int_field("window_height", v), min_val="380", max_val="820"),
+                    qp_input(input_type="number", value=WidgetState.window_height.to(str), on_change=lambda v: WidgetState.set_int_field("window_height", v), min_val="380", max_val="820"),
                 ),
                 form_field(
                     "Z-Index",
-                    styled_input(input_type="number", value=WidgetState.z_index.to(str), on_change=lambda v: WidgetState.set_int_field("z_index", v), min_val="100", max_val="2147483600"),
+                    qp_input(input_type="number", value=WidgetState.z_index.to(str), on_change=lambda v: WidgetState.set_int_field("z_index", v), min_val="100", max_val="2147483600"),
                     tip="Stacking order relative to host website headers, modals, and banners.",
                 ),
                 columns=rx.breakpoints(initial="1", sm="2", md="3"),
@@ -549,7 +493,7 @@ def _behavior_tab() -> rx.Component:
                 ),
                 form_field(
                     "Auto-open Delay (sec)",
-                    styled_input(
+                    qp_input(
                         input_type="number",
                         value=WidgetState.auto_open_delay_sec.to(str),
                         on_change=lambda v: WidgetState.set_int_field("auto_open_delay_sec", v),
@@ -560,7 +504,7 @@ def _behavior_tab() -> rx.Component:
                 ),
                 form_field(
                     "Rate Limit (req / min)",
-                    styled_input(
+                    qp_input(
                         input_type="number",
                         value=WidgetState.rate_limit_rpm.to(str),
                         on_change=lambda v: WidgetState.set_int_field("rate_limit_rpm", v),
@@ -589,7 +533,8 @@ def _doc_classification_select(doc: WidgetDocOption) -> rx.Component:
     return rx.select.root(
         rx.select.trigger(
             size="1",
-            variant="soft",
+            variant="surface",
+            class_name="qp-select-trigger",
             color_scheme=rx.cond(
                 doc.public_approved,
                 "green",
@@ -618,7 +563,7 @@ def _bulk_doc_toolbar(*, is_new: bool = False) -> rx.Component:
                 f"{selected_count} / {total_count} selected",
                 size="1",
                 variant="soft",
-                color_scheme=rx.cond(selected_count > 0, "orange", "gray"),
+                color_scheme=rx.cond(selected_count > 0, "jade", "gray"),
             ),
             rx.button(
                 "Select all",
@@ -690,8 +635,9 @@ def _doc_row(doc: WidgetDocOption) -> rx.Component:
         rx.checkbox(
             checked=doc.selected,
             on_change=lambda val: WidgetState.toggle_doc_selected(doc.id, val),
-            color_scheme="orange",
+            color_scheme="jade",
             flex_shrink="0",
+            custom_attrs={"aria-label": doc.name},
         ),
         rx.vstack(
             rx.text(doc.name, size="2", weight="medium", color=rx.color("gray", 12), truncate=True, width="100%"),
@@ -717,9 +663,10 @@ def _doc_row(doc: WidgetDocOption) -> rx.Component:
         spacing="3",
         padding="10px 12px",
         border_radius="10px",
-        border=f"1px solid {rx.color('gray', 4)}",
-        background=rx.color("gray", 2),
+        border="1px solid var(--qp-border-control)",
+        background="var(--qp-surface)",
         min_width="0",
+        wrap="wrap",
     )
 
 
@@ -730,11 +677,11 @@ def _knowledge_tab() -> rx.Component:
             rx.grid(
                 form_field(
                     "Internal Widget Name",
-                    styled_input(value=WidgetState.widget_name, on_change=WidgetState.set_widget_name, max_length=120),
+                    qp_input(value=WidgetState.widget_name, on_change=WidgetState.set_widget_name, max_length=120),
                 ),
                 form_field(
                     "Chunks Retrieved (k)",
-                    styled_input(input_type="number", value=WidgetState.retrieval_k.to(str), on_change=lambda v: WidgetState.set_int_field("retrieval_k", v), min_val="1", max_val="12"),
+                    qp_input(input_type="number", value=WidgetState.retrieval_k.to(str), on_change=lambda v: WidgetState.set_int_field("retrieval_k", v), min_val="1", max_val="12"),
                     tip="Number of top matching passages sent to Gemini per question (1–12).",
                 ),
                 columns=rx.breakpoints(initial="1", sm="2"),
@@ -743,7 +690,7 @@ def _knowledge_tab() -> rx.Component:
             ),
             form_field(
                 "Tone & Scope Instructions",
-                styled_textarea(
+                qp_textarea(
                     placeholder="e.g. Keep answers concise, friendly, and focused on product setup.",
                     value=WidgetState.system_instructions,
                     on_change=WidgetState.set_system_instructions,
@@ -810,7 +757,7 @@ def _origin_row(o: WidgetOriginItem) -> rx.Component:
                     checked=o.is_enabled,
                     disabled=is_busy,
                     on_change=lambda val: WidgetState.toggle_origin(o.id, val),
-                    color_scheme="orange",
+                    color_scheme="jade",
                 ),
                 content=rx.cond(o.is_enabled, "Disable origin", "Enable origin"),
             ),
@@ -856,23 +803,25 @@ def _origins_tab() -> rx.Component:
         _section_card(
             "Authorized Website Origins",
             rx.grid(
-                styled_input(
+                qp_input(
                     placeholder="https://docs.example.com or https://*.example.com",
                     value=WidgetState.new_origin_input,
                     on_change=WidgetState.set_new_origin_input,
                     disabled=WidgetState.adding_origin,
+                    aria_label="Origin URL or wildcard",
                 ),
                 rx.hstack(
-                    styled_input(
+                    qp_input(
                         placeholder="Label (optional)",
                         value=WidgetState.new_origin_label,
                         on_change=WidgetState.set_new_origin_label,
                         disabled=WidgetState.adding_origin,
+                        aria_label="Origin label",
                     ),
                     rx.button(
                         rx.icon("plus", size=14),
                         "Add",
-                        color_scheme="orange",
+                        color_scheme="jade",
                         loading=WidgetState.adding_origin,
                         disabled=WidgetState.adding_origin,
                         on_click=WidgetState.add_origin,
@@ -934,10 +883,10 @@ def _vs_lang_tab(label: str, lang_key: str) -> rx.Component:
             "border": "none",
             "background": rx.cond(active, "#1e1e1e", "transparent"),
             "color": rx.cond(active, "#ffffff", "#9ca3af"),
-            "font_size": "12px",
+            "font_size": "var(--qp-type-label-size)",
             "font_weight": rx.cond(active, "600", "500"),
             "padding": "9px 14px",
-            "border_top": rx.cond(active, "2px solid #f97316", "2px solid transparent"),
+            "border_top": rx.cond(active, "2px solid var(--qp-brand-mint)", "2px solid transparent"),
             "cursor": "pointer",
             "white_space": "nowrap",
             "flex_shrink": "0",
@@ -979,7 +928,7 @@ def _embed_tab() -> rx.Component:
                     align="center",
                 ),
                 rx.hstack(
-                    rx.text(WidgetState.embed_active_filename, size="1", style={"color": "#858585"}, display=["none", "inline", "inline"]),
+                    rx.text(WidgetState.embed_active_filename, class_name="qp-type-caption", style={"color": "#9ca3af"}, display=["none", "inline", "inline"]),
                     rx.tooltip(
                         rx.icon_button(
                             rx.icon("copy", size=13),
@@ -1013,7 +962,7 @@ def _embed_tab() -> rx.Component:
 def _version_row(v: WidgetVersionItem) -> rx.Component:
     is_rolling = WidgetState.rolling_back_version == v.version
     return rx.hstack(
-        rx.badge(f"v{v.version}", color_scheme="orange", variant="soft", radius="full"),
+        rx.badge(f"v{v.version}", color_scheme="jade", variant="soft", radius="full"),
         rx.text(v.published_at, size="1", color=rx.color("gray", 10)),
         rx.spacer(),
         rx.tooltip(
@@ -1046,25 +995,25 @@ def _history_tab() -> rx.Component:
             "Usage Summary",
             rx.grid(
                 rx.box(
-                    rx.vstack(rx.text("Active Sessions", size="1", color=rx.color("gray", 10)), rx.heading(WidgetState.stat_active_sessions.to(str), size="5"), spacing="0"),
+                    rx.vstack(rx.text("Active Sessions", class_name="qp-type-label", color="var(--qp-text-secondary)"), rx.heading(WidgetState.stat_active_sessions.to(str), as_="p", class_name="qp-type-metric qp-tabular"), spacing="0"),
                     padding="12px",
                     border_radius="10px",
-                    background=rx.color("gray", 2),
-                    border=f"1px solid {rx.color('gray', 4)}",
+                    background="var(--qp-surface-subtle)",
+                    border="1px solid var(--qp-border)",
                 ),
                 rx.box(
-                    rx.vstack(rx.text("Conversations", size="1", color=rx.color("gray", 10)), rx.heading(WidgetState.stat_conversations.to(str), size="5"), spacing="0"),
+                    rx.vstack(rx.text("Conversations", class_name="qp-type-label", color="var(--qp-text-secondary)"), rx.heading(WidgetState.stat_conversations.to(str), as_="p", class_name="qp-type-metric qp-tabular"), spacing="0"),
                     padding="12px",
                     border_radius="10px",
-                    background=rx.color("gray", 2),
-                    border=f"1px solid {rx.color('gray', 4)}",
+                    background="var(--qp-surface-subtle)",
+                    border="1px solid var(--qp-border)",
                 ),
                 rx.box(
-                    rx.vstack(rx.text("Visitor Messages", size="1", color=rx.color("gray", 10)), rx.heading(WidgetState.stat_visitor_messages.to(str), size="5"), spacing="0"),
+                    rx.vstack(rx.text("Visitor Messages", class_name="qp-type-label", color="var(--qp-text-secondary)"), rx.heading(WidgetState.stat_visitor_messages.to(str), as_="p", class_name="qp-type-metric qp-tabular"), spacing="0"),
                     padding="12px",
                     border_radius="10px",
-                    background=rx.color("gray", 2),
-                    border=f"1px solid {rx.color('gray', 4)}",
+                    background="var(--qp-surface-subtle)",
+                    border="1px solid var(--qp-border)",
                 ),
                 columns=rx.breakpoints(initial="1", sm="3"),
                 spacing="3",
@@ -1098,7 +1047,7 @@ def _history_tab() -> rx.Component:
                     color_scheme="red",
                     loading=WidgetState.revoking,
                     disabled=WidgetState.revoking | WidgetState.deleting,
-                    on_click=WidgetState.set_revoke_open(True),
+                    on_click=WidgetState.prompt_detail_revoke,
                 ),
                 rx.spacer(),
                 rx.button(
@@ -1108,7 +1057,7 @@ def _history_tab() -> rx.Component:
                     color_scheme="red",
                     loading=WidgetState.deleting,
                     disabled=WidgetState.deleting,
-                    on_click=WidgetState.set_delete_open(True),
+                    on_click=WidgetState.prompt_detail_delete,
                 ),
                 width="100%",
                 wrap="wrap",
@@ -1147,10 +1096,46 @@ def _demo_website_backdrop() -> rx.Component:
         inset="0",
         pointer_events="none",
         z_index="1",
+        custom_attrs={"aria-hidden": "true"},
     )
 
 
-def _preview_panel() -> rx.Component:
+_PREVIEW_SIZE_OPTIONS = [
+    ("desktop", "Desktop", "monitor"),
+    ("laptop", "Laptop", "laptop"),
+    ("tablet", "Tablet", "tablet"),
+    ("mobile", "Mobile", "smartphone"),
+]
+
+
+def _widget_size_selector() -> rx.Component:
+    return rx.vstack(
+        rx.text("Widget Size", class_name="qp-type-label", color="var(--qp-text-secondary)"),
+        rx.box(
+            *[
+                rx.el.button(
+                    rx.icon(icon_name, size=18),
+                    rx.text(label, class_name="qp-type-caption"),
+                    type="button",
+                    on_click=WidgetState.set_preview_mode(mode_key),
+                    class_name=rx.cond(
+                        WidgetState.preview_mode == mode_key,
+                        "qp-widget-size-card qp-widget-size-card-active",
+                        "qp-widget-size-card",
+                    ),
+                    custom_attrs={"aria-pressed": rx.cond(WidgetState.preview_mode == mode_key, "true", "false")},
+                )
+                for mode_key, label, icon_name in _PREVIEW_SIZE_OPTIONS
+            ],
+            class_name="qp-widget-size-grid",
+        ),
+        spacing="2",
+        width="100%",
+        align="start",
+    )
+
+
+def _preview_device_stage(*, iframe_id: str) -> rx.Component:
     is_mobile = WidgetState.preview_mode == "mobile"
     is_tablet = WidgetState.preview_mode == "tablet"
     is_laptop = WidgetState.preview_mode == "laptop"
@@ -1165,9 +1150,9 @@ def _preview_panel() -> rx.Component:
     )
     frame_height = rx.match(
         WidgetState.preview_mode,
-        ("mobile", "520px"),
-        ("tablet", "470px"),
-        ("laptop", "430px"),
+        ("mobile", "500px"),
+        ("tablet", "450px"),
+        ("laptop", "420px"),
         "440px",
     )
     bezel_padding = rx.match(
@@ -1186,7 +1171,8 @@ def _preview_panel() -> rx.Component:
     )
 
     iframe_node = rx.el.iframe(
-        id="rag-widget-preview-frame",
+        id=iframe_id,
+        class_name="qp-widget-preview-frame",
         src=WidgetState.preview_iframe_url,
         title="Live Widget Preview",
         sandbox="allow-scripts allow-same-origin",
@@ -1203,149 +1189,165 @@ def _preview_panel() -> rx.Component:
         },
     )
 
-    return rx.cond(
-        WidgetState.preview_panel_open,
-        rx.fragment(
+    return rx.center(
+        rx.vstack(
             rx.box(
-                display=["block", "block", "block", "none"],
-                position="fixed",
-                inset="0",
-                background="rgba(0, 0, 0, 0.5)",
-                z_index="55",
-                on_click=WidgetState.close_preview_panel,
-            ),
-            rx.box(
-                rx.vstack(
-                    rx.hstack(
-                        rx.hstack(
-                            rx.icon("eye", size=15, color=rx.color("orange", 10)),
-                            rx.text("Device Preview", size="2", weight="bold"),
-                            rx.badge("Draft", size="1", color_scheme="orange", variant="soft", radius="full"),
-                            spacing="2",
-                            align="center",
-                        ),
-                        rx.spacer(),
-                        rx.tooltip(
-                            rx.icon_button(
-                                rx.icon("x", size=15),
-                                size="1",
-                                variant="ghost",
-                                color_scheme="gray",
-                                aria_label="Close preview",
-                                on_click=WidgetState.close_preview_panel,
-                            ),
-                            content="Close preview",
-                        ),
-                        width="100%",
-                        align="center",
-                    ),
-                    # 4 Device Switcher: Desktop | Laptop | Tablet | Mobile
-                    rx.segmented_control.root(
-                        rx.segmented_control.item(rx.tooltip(rx.icon("monitor", size=14), content="Desktop"), value="desktop"),
-                        rx.segmented_control.item(rx.tooltip(rx.icon("laptop", size=14), content="Laptop"), value="laptop"),
-                        rx.segmented_control.item(rx.tooltip(rx.icon("tablet", size=14), content="Tablet"), value="tablet"),
-                        rx.segmented_control.item(rx.tooltip(rx.icon("smartphone", size=14), content="Mobile"), value="mobile"),
-                        value=WidgetState.preview_mode,
-                        on_change=WidgetState.set_preview_mode,
-                        size="1",
-                        width="100%",
-                    ),
-                    rx.hstack(
-                        rx.button(
-                            rx.cond(WidgetState.preview_open, rx.icon("minimize-2", size=13), rx.icon("maximize-2", size=13)),
-                            rx.cond(WidgetState.preview_open, "Show Launcher", "Open Chat"),
-                            size="1",
-                            variant="soft",
-                            color_scheme="gray",
-                            on_click=WidgetState.toggle_preview_open,
-                        ),
-                        rx.spacer(),
-                        rx.tooltip(
-                            rx.icon_button(
-                                rx.icon("refresh-cw", size=13),
-                                size="1",
-                                variant="soft",
-                                color_scheme="gray",
-                                aria_label="Sync preview",
-                                on_click=WidgetState.sync_preview,
-                            ),
-                            content="Refresh preview",
-                        ),
-                        width="100%",
-                        align="center",
-                    ),
-                    # Realistic Device Frame over Demo Website
-                    rx.center(
-                        rx.vstack(
-                            rx.box(
-                                # Phone notch / tablet camera dot
-                                rx.cond(
-                                    is_mobile,
-                                    rx.box(width="74px", height="6px", border_radius="999px", background="#3f3f46", margin="0 auto 6px"),
-                                ),
-                                rx.cond(
-                                    is_tablet,
-                                    rx.box(width="6px", height="6px", border_radius="999px", background="#52525b", margin="0 auto 6px"),
-                                ),
-                                rx.box(
-                                    _demo_website_backdrop(),
-                                    iframe_node,
-                                    class_name="rag-device-stage",
-                                    height=frame_height,
-                                    border_radius=rx.cond(is_mobile, "18px", "6px"),
-                                ),
-                                padding=bezel_padding,
-                                border_radius=bezel_radius,
-                                background="#18181b",
-                                border="1px solid #3f3f46",
-                                box_shadow="0 16px 36px -14px rgba(0, 0, 0, 0.55)",
-                                width="100%",
-                                box_sizing="border-box",
-                            ),
-                            # Laptop keyboard base
-                            rx.cond(
-                                is_laptop,
-                                rx.box(rx.box(class_name="rag-laptop-notch"), class_name="rag-laptop-base"),
-                            ),
-                            # Desktop monitor stand
-                            rx.cond(
-                                is_desktop,
-                                rx.vstack(
-                                    rx.box(class_name="rag-monitor-stand"),
-                                    rx.box(class_name="rag-monitor-foot"),
-                                    spacing="0",
-                                    width="100%",
-                                    align="center",
-                                ),
-                            ),
-                            spacing="0",
-                            width=frame_width,
-                            max_width="100%",
-                            transition="width 0.2s ease",
-                        ),
-                        width="100%",
-                        padding_y="6px",
-                    ),
-                    spacing="3",
-                    width="100%",
+                rx.cond(
+                    is_mobile,
+                    rx.box(width="74px", height="6px", border_radius="999px", background="#3f3f46", margin="0 auto 6px"),
                 ),
-                padding="16px",
-                background=rx.color("gray", 1),
-                border=f"1px solid {rx.color('gray', 5)}",
-                border_radius=["0", "0", "0", "14px"],
-                box_shadow="0 18px 44px -14px rgba(15, 23, 42, 0.28)",
-                overflow_y="auto",
-                position=["fixed", "fixed", "fixed", "sticky"],
-                top=["0", "0", "0", "18px"],
-                right=["0", "0", "0", "auto"],
-                bottom=["0", "0", "0", "auto"],
-                width=["100vw", "min(100vw, 430px)", "430px", "430px"],
-                max_height=["var(--studio-height, 100vh)", "var(--studio-height, 100vh)", "var(--studio-height, 100vh)", "calc(var(--studio-height, 100vh) - 36px)"],
-                z_index=["60", "60", "60", "10"],
-                flex_shrink="0",
+                rx.cond(
+                    is_tablet,
+                    rx.box(width="6px", height="6px", border_radius="999px", background="#52525b", margin="0 auto 6px"),
+                ),
+                rx.box(
+                    _demo_website_backdrop(),
+                    iframe_node,
+                    class_name="rag-device-stage",
+                    height=frame_height,
+                    border_radius=rx.cond(is_mobile, "18px", "6px"),
+                ),
+                padding=bezel_padding,
+                border_radius=bezel_radius,
+                background="#18181b",
+                border="1px solid #3f3f46",
+                box_shadow="0 16px 36px -14px rgba(0, 0, 0, 0.55)",
+                width="100%",
                 box_sizing="border-box",
             ),
+            rx.cond(
+                is_laptop,
+                rx.box(rx.box(class_name="rag-laptop-notch"), class_name="rag-laptop-base"),
+            ),
+            rx.cond(
+                is_desktop,
+                rx.vstack(
+                    rx.box(class_name="rag-monitor-stand"),
+                    rx.box(class_name="rag-monitor-foot"),
+                    spacing="0",
+                    width="100%",
+                    align="center",
+                ),
+            ),
+            spacing="0",
+            width=frame_width,
+            max_width="100%",
+            transition="width 0.2s ease",
         ),
+        width="100%",
+        max_width="100%",
+        padding_y="4px",
+        overflow_x="hidden",
+    )
+
+
+def _desktop_preview_panel() -> rx.Component:
+    return rx.box(
+        rx.hstack(
+            rx.hstack(
+                rx.icon("eye", size=16, color="var(--qp-link)"),
+                rx.heading("Live Preview", as_="h2", class_name="qp-type-h4", color="var(--qp-text)"),
+                rx.badge("Draft", size="1", color_scheme="jade", variant="soft", radius="full"),
+                spacing="2",
+                align="center",
+                min_width="0",
+            ),
+            rx.spacer(),
+            rx.hstack(
+                rx.button(
+                    rx.cond(WidgetState.preview_open, rx.icon("minimize-2", size=13), rx.icon("maximize-2", size=13)),
+                    rx.cond(WidgetState.preview_open, "Show Launcher", "Open Chat"),
+                    size="1",
+                    variant="soft",
+                    color_scheme="gray",
+                    on_click=WidgetState.toggle_preview_open,
+                ),
+                rx.tooltip(
+                    rx.icon_button(
+                        rx.icon("refresh-cw", size=13),
+                        size="1",
+                        variant="soft",
+                        color_scheme="gray",
+                        aria_label="Sync preview",
+                        on_click=WidgetState.sync_preview,
+                    ),
+                    content="Refresh preview",
+                ),
+                spacing="2",
+                align="center",
+                flex_shrink="0",
+            ),
+            width="100%",
+            align="center",
+            wrap="wrap",
+            spacing="2",
+        ),
+        _preview_device_stage(iframe_id="rag-widget-preview-frame"),
+        _widget_size_selector(),
+        class_name="qp-widget-preview-stage",
+    )
+
+
+def _mobile_preview_modal() -> rx.Component:
+    return rx.dialog.root(
+        rx.dialog.content(
+            rx.vstack(
+                rx.hstack(
+                    rx.hstack(
+                        rx.icon("eye", size=16, color="var(--qp-link)"),
+                        rx.dialog.title("Live Preview", class_name="qp-type-h4", margin="0", color="var(--qp-text)"),
+                        rx.badge("Draft", size="1", color_scheme="jade", variant="soft", radius="full"),
+                        spacing="2",
+                        align="center",
+                    ),
+                    rx.spacer(),
+                    rx.icon_button(
+                        rx.icon("x", size=16),
+                        size="2",
+                        variant="ghost",
+                        color_scheme="gray",
+                        aria_label="Close preview",
+                        on_click=WidgetState.close_preview_panel,
+                    ),
+                    width="100%",
+                    align="center",
+                ),
+                rx.hstack(
+                    rx.button(
+                        rx.cond(WidgetState.preview_open, rx.icon("minimize-2", size=13), rx.icon("maximize-2", size=13)),
+                        rx.cond(WidgetState.preview_open, "Show Launcher", "Open Chat"),
+                        size="1",
+                        variant="soft",
+                        color_scheme="gray",
+                        on_click=WidgetState.toggle_preview_open,
+                    ),
+                    rx.spacer(),
+                    rx.icon_button(
+                        rx.icon("refresh-cw", size=13),
+                        size="1",
+                        variant="soft",
+                        color_scheme="gray",
+                        aria_label="Sync preview",
+                        on_click=WidgetState.sync_preview,
+                    ),
+                    width="100%",
+                    align="center",
+                ),
+                _preview_device_stage(iframe_id="rag-widget-preview-frame-mobile"),
+                _widget_size_selector(),
+                spacing="3",
+                width="100%",
+                min_width="0",
+            ),
+            class_name="qp-widget-preview-modal",
+            width="95vw",
+            max_width="560px",
+            max_height="90dvh",
+            padding="16px",
+            overflow_y="auto",
+        ),
+        open=WidgetState.preview_panel_open,
+        on_open_change=WidgetState.set_preview_panel_open,
     )
 
 
@@ -1354,6 +1356,8 @@ def _preview_panel() -> rx.Component:
 # ---------------------------------------------------------------------------
 
 def _widget_list_card(w: WidgetSummary) -> rx.Component:
+    is_published_live = (w.status == "published") & w.is_enabled & ~w.is_revoked
+    is_card_busy = WidgetState.busy_card_widget_id == w.id
     return rx.card(
         rx.vstack(
             rx.hstack(
@@ -1362,21 +1366,114 @@ def _widget_list_card(w: WidgetSummary) -> rx.Component:
                         width="11px",
                         height="11px",
                         border_radius="9999px",
-                        background=rx.cond(~w.is_enabled, rx.color("red", 9), rx.cond(w.status == "published", rx.color("green", 9), w.primary_color)),
+                        background=rx.cond(w.is_revoked | ~w.is_enabled, rx.color("red", 9), rx.cond(w.status == "published", rx.color("green", 9), w.primary_color)),
                         flex_shrink="0",
                     ),
-                    rx.heading(w.name, size="3", weight="bold", truncate=True),
+                    rx.heading(w.name, as_="h2", class_name="qp-type-h4", truncate=True),
                     spacing="2",
                     align="center",
                     min_width="0",
                     flex="1",
                 ),
-                rx.badge(
-                    rx.cond(w.is_enabled, w.status, "disabled"),
-                    size="1",
-                    color_scheme=rx.cond(~w.is_enabled, "red", rx.cond(w.status == "published", "green", "amber")),
-                    variant="soft",
-                    radius="full",
+                rx.hstack(
+                    rx.badge(
+                        rx.cond(w.is_revoked, "revoked", rx.cond(w.is_enabled, w.status, "disabled")),
+                        size="1",
+                        color_scheme=rx.cond(w.is_revoked | ~w.is_enabled, "red", rx.cond(w.status == "published", "green", "amber")),
+                        variant="soft",
+                        radius="full",
+                        flex_shrink="0",
+                    ),
+                    rx.dropdown_menu.root(
+                        rx.dropdown_menu.trigger(
+                            rx.icon_button(
+                                rx.cond(
+                                    is_card_busy,
+                                    rx.spinner(size="1"),
+                                    rx.icon("ellipsis-vertical", size=16),
+                                ),
+                                size="2",
+                                variant="ghost",
+                                color_scheme="gray",
+                                cursor="pointer",
+                                disabled=is_card_busy,
+                                aria_label=f"Actions for {w.name}",
+                            )
+                        ),
+                        rx.dropdown_menu.content(
+                            rx.dropdown_menu.item(
+                                rx.link(
+                                    rx.hstack(
+                                        rx.icon("pencil", size=14),
+                                        rx.text("Edit"),
+                                        spacing="2",
+                                        align="center",
+                                    ),
+                                    href=f"/widgets/{w.id}?tab=appearance",
+                                    underline="none",
+                                    color="var(--qp-text)",
+                                    width="100%",
+                                )
+                            ),
+                            rx.dropdown_menu.item(
+                                rx.hstack(
+                                    rx.icon("code", size=14),
+                                    rx.text("Copy Embed Code"),
+                                    spacing="2",
+                                    align="center",
+                                ),
+                                on_click=WidgetState.copy_widget_embed(w.id),
+                            ),
+                            rx.dropdown_menu.item(
+                                rx.hstack(
+                                    rx.icon("copy", size=14),
+                                    rx.text("Copy Widget ID"),
+                                    spacing="2",
+                                    align="center",
+                                ),
+                                on_click=WidgetState.copy_text(w.public_id, "widget ID"),
+                            ),
+                            rx.dropdown_menu.separator(),
+                            rx.dropdown_menu.item(
+                                rx.hstack(
+                                    rx.cond(
+                                        is_published_live,
+                                        rx.icon("eye-off", size=14),
+                                        rx.icon("rocket", size=14),
+                                    ),
+                                    rx.text(rx.cond(is_published_live, "Unpublish", "Publish")),
+                                    spacing="2",
+                                    align="center",
+                                ),
+                                on_click=WidgetState.toggle_card_publish(w.id, w.status, w.is_enabled, w.is_revoked),
+                            ),
+                            rx.dropdown_menu.separator(),
+                            rx.dropdown_menu.item(
+                                rx.hstack(
+                                    rx.icon("shield-off", size=14),
+                                    rx.text("Revoke Sessions"),
+                                    spacing="2",
+                                    align="center",
+                                ),
+                                color_scheme="red",
+                                on_click=WidgetState.prompt_card_revoke(w.id, w.name),
+                            ),
+                            rx.dropdown_menu.item(
+                                rx.hstack(
+                                    rx.icon("trash-2", size=14),
+                                    rx.text("Delete"),
+                                    spacing="2",
+                                    align="center",
+                                ),
+                                color_scheme="red",
+                                on_click=WidgetState.prompt_card_delete(w.id, w.name),
+                            ),
+                            align="end",
+                            side_offset=6,
+                        ),
+                    ),
+                    spacing="1",
+                    align="center",
                     flex_shrink="0",
                 ),
                 width="100%",
@@ -1393,7 +1490,7 @@ def _widget_list_card(w: WidgetSummary) -> rx.Component:
                 rx.badge(f"{w.document_count} docs", size="1", variant="surface", color_scheme="gray", radius="full"),
                 rx.badge(f"{w.origin_count} origins", size="1", variant="surface", color_scheme="gray", radius="full"),
                 rx.badge(f"{w.active_session_count} active", size="1", variant="surface", color_scheme="gray", radius="full"),
-                rx.cond(w.published_version > 0, rx.badge(f"v{w.published_version}", size="1", variant="soft", color_scheme="orange", radius="full")),
+                rx.cond(w.published_version > 0, rx.badge(f"v{w.published_version}", size="1", variant="soft", color_scheme="jade", radius="full")),
                 wrap="wrap",
                 spacing="2",
                 width="100%",
@@ -1408,7 +1505,7 @@ def _widget_list_card(w: WidgetSummary) -> rx.Component:
                         "Manage",
                         size="2",
                         variant="soft",
-                        color_scheme="orange",
+                        color_scheme="jade",
                     ),
                     href=f"/widgets/{w.id}?tab=appearance",
                     underline="none",
@@ -1448,7 +1545,7 @@ def widgets_list_page() -> rx.Component:
                     content="Refresh widgets",
                 ),
                 rx.link(
-                    rx.button(rx.icon("plus", size=15), "New Widget", color_scheme="orange"),
+                    rx.button(rx.icon("plus", size=15), "New Widget", color_scheme="jade"),
                     href="/widgets/new",
                     underline="none",
                 ),
@@ -1473,7 +1570,7 @@ def widgets_list_page() -> rx.Component:
                         "No embeddable widgets yet",
                         "Create your first chatbot widget to customize its look, authorize domains, and embed it on any website.",
                         action=rx.link(
-                            rx.button(rx.icon("plus", size=15), "Create Your First Widget", color_scheme="orange"),
+                            rx.button(rx.icon("plus", size=15), "Create Your First Widget", color_scheme="jade"),
                             href="/widgets/new",
                             underline="none",
                         ),
@@ -1483,6 +1580,8 @@ def widgets_list_page() -> rx.Component:
                 ),
             ),
         ),
+        _revoke_dialog(),
+        _delete_dialog(),
         spacing="4",
         class_name="rag-page-safe",
     )
@@ -1494,8 +1593,9 @@ def _new_doc_row(doc: WidgetDocOption) -> rx.Component:
         rx.checkbox(
             checked=doc.selected,
             on_change=lambda val: WidgetState.toggle_new_doc_selected(doc.id, val),
-            color_scheme="orange",
+            color_scheme="jade",
             flex_shrink="0",
+            custom_attrs={"aria-label": doc.name},
         ),
         rx.vstack(
             rx.text(doc.name, size="2", weight="medium", color=rx.color("gray", 12), truncate=True, width="100%"),
@@ -1521,9 +1621,10 @@ def _new_doc_row(doc: WidgetDocOption) -> rx.Component:
         spacing="3",
         padding="10px 12px",
         border_radius="10px",
-        border=f"1px solid {rx.color('gray', 4)}",
-        background=rx.color("gray", 2),
+        border="1px solid var(--qp-border-control)",
+        background="var(--qp-surface)",
         min_width="0",
+        wrap="wrap",
     )
 
 
@@ -1552,7 +1653,7 @@ def widget_new_page() -> rx.Component:
             rx.grid(
                 form_field(
                     "Widget Name",
-                    styled_input(
+                    qp_input(
                         placeholder="e.g. Support Assistant",
                         value=WidgetState.new_widget_name,
                         on_change=WidgetState.set_new_widget_name,
@@ -1562,7 +1663,7 @@ def widget_new_page() -> rx.Component:
                 ),
                 form_field(
                     "Description (optional)",
-                    styled_input(
+                    qp_input(
                         placeholder="Where will this widget be embedded?",
                         value=WidgetState.new_widget_desc,
                         on_change=WidgetState.set_new_widget_desc,
@@ -1613,7 +1714,7 @@ def widget_new_page() -> rx.Component:
             rx.button(
                 rx.icon("plus", size=15),
                 "Create Widget",
-                color_scheme="orange",
+                color_scheme="jade",
                 loading=WidgetState.creating,
                 disabled=WidgetState.creating,
                 on_click=WidgetState.create_new_widget,
@@ -1629,164 +1730,184 @@ def widget_new_page() -> rx.Component:
 
 
 def widget_detail_page() -> rx.Component:
-    """/widgets/[widget_id] — manage a single widget with ?tab= synced settings & device preview."""
-    breadcrumb = rx.link(
-        rx.hstack(
-            rx.icon("arrow-left", size=14),
-            rx.text("Embed Widgets", size="2"),
-            spacing="1",
-            align="center",
-            color=rx.color("gray", 10),
+    """/widgets/[widget_id] — full-bleed two-column Widget Studio driven by nested sidebar sections."""
+    breadcrumb = rx.hstack(
+        rx.link(
+            "Embed Widgets",
+            href="/widgets",
+            class_name="qp-type-body-sm",
+            color="var(--qp-text-secondary)",
+            underline="hover",
         ),
-        href="/widgets",
-        underline="none",
-    )
-    tabs_card = rx.card(
-        rx.tabs.root(
-            rx.box(
-                rx.tabs.list(
-                    rx.tabs.trigger("Appearance", value="appearance", style={"white_space": "nowrap"}),
-                    rx.tabs.trigger("Layout", value="layout", style={"white_space": "nowrap"}),
-                    rx.tabs.trigger("Behavior", value="behavior", style={"white_space": "nowrap"}),
-                    rx.tabs.trigger("Knowledge", value="knowledge", style={"white_space": "nowrap"}),
-                    rx.tabs.trigger("Origins", value="origins", style={"white_space": "nowrap"}),
-                    rx.tabs.trigger("Embed", value="embed", style={"white_space": "nowrap"}),
-                    rx.tabs.trigger("History", value="history", style={"white_space": "nowrap"}),
-                    justify="start",
-                    style={"flex_wrap": "nowrap", "width": "max-content", "min_width": "100%"},
-                ),
-                class_name="rag-tabs-scroll",
-            ),
-            rx.tabs.content(_appearance_tab(), value="appearance", padding_top="14px"),
-            rx.tabs.content(_layout_tab(), value="layout", padding_top="14px"),
-            rx.tabs.content(_behavior_tab(), value="behavior", padding_top="14px"),
-            rx.tabs.content(_knowledge_tab(), value="knowledge", padding_top="14px"),
-            rx.tabs.content(_origins_tab(), value="origins", padding_top="14px"),
-            rx.tabs.content(_embed_tab(), value="embed", padding_top="14px"),
-            rx.tabs.content(_history_tab(), value="history", padding_top="14px"),
-            value=WidgetState.active_tab,
-            on_change=WidgetState.set_active_tab,
-            width="100%",
+        rx.text("/", class_name="qp-type-body-sm", color="var(--qp-text-muted)"),
+        rx.text(
+            rx.cond(WidgetState.widget_name != "", WidgetState.widget_name, "Widget"),
+            class_name="qp-type-body-sm",
+            weight="medium",
+            color="var(--qp-text)",
+            truncate=True,
         ),
-        variant="surface",
-        width="100%",
+        spacing="2",
+        align="center",
         min_width="0",
-        flex="1",
-        padding=["12px", "16px", "18px"],
-        box_sizing="border-box",
     )
 
-    body = rx.vstack(
-        page_header(
-            "Manage Widget",
-            "Customize appearance, origins, knowledge base, embed code, and publish history.",
-            breadcrumb=breadcrumb,
-            actions=rx.tooltip(
-                rx.icon_button(
-                    rx.icon("refresh-cw", size=15),
-                    variant="soft",
-                    color_scheme="gray",
-                    loading=WidgetState.refreshing,
-                    disabled=WidgetState.refreshing,
-                    aria_label="Reload widget",
-                    on_click=WidgetState.refresh_detail,
-                ),
-                content="Reload widget",
-            ),
-        ),
-        error_banner(WidgetState.error),
-        # Status & primary action bar (wraps cleanly on mobile)
-        rx.cond(
-            WidgetState.loading & (WidgetState.widget_name == ""),
-            widget_detail_skeleton(),
-            rx.fragment(
-                rx.card(
-            rx.hstack(
-                rx.vstack(
-                    rx.hstack(
-                        rx.heading(rx.cond(WidgetState.widget_name != "", WidgetState.widget_name, "Widget"), size="4", weight="bold"),
-                        rx.badge(
-                            rx.cond(WidgetState.is_revoked, "revoked", rx.cond(~WidgetState.is_enabled, "disabled", WidgetState.status)),
-                            color_scheme=rx.cond(WidgetState.is_revoked | ~WidgetState.is_enabled, "red", rx.cond(WidgetState.status == "published", "green", "amber")),
-                            variant="soft",
-                            radius="full",
-                        ),
-                        rx.cond(WidgetState.has_unpublished_changes, rx.badge("Draft modified", color_scheme="orange", variant="outline", radius="full")),
-                        spacing="2",
-                        align="center",
-                        wrap="wrap",
+    studio_header = rx.box(
+        rx.hstack(
+            rx.vstack(
+                breadcrumb,
+                rx.hstack(
+                    rx.heading(
+                        WidgetState.active_section_title,
+                        as_="h1",
+                        class_name="qp-type-h1",
+                        color="var(--qp-text)",
                     ),
+                    rx.badge(
+                        rx.cond(WidgetState.is_revoked, "revoked", rx.cond(~WidgetState.is_enabled, "disabled", WidgetState.status)),
+                        color_scheme=rx.cond(WidgetState.is_revoked | ~WidgetState.is_enabled, "red", rx.cond(WidgetState.status == "published", "green", "amber")),
+                        variant="soft",
+                        radius="full",
+                    ),
+                    rx.cond(
+                        WidgetState.has_unpublished_changes,
+                        rx.badge("Draft modified", color_scheme="jade", variant="outline", radius="full"),
+                    ),
+                    spacing="2",
+                    align="center",
+                    wrap="wrap",
+                ),
+                rx.hstack(
+                    rx.text(
+                        WidgetState.active_section_subtitle,
+                        class_name="qp-type-body-sm",
+                        color="var(--qp-text-secondary)",
+                    ),
+                    rx.text("·", class_name="qp-type-caption", color="var(--qp-text-muted)", display=["none", "inline", "inline"]),
                     rx.text(
                         rx.cond(
                             WidgetState.published_version > 0,
                             f"Live v{WidgetState.published_version} · {WidgetState.published_at}",
                             "Not yet published to live sites",
                         ),
-                        size="1",
-                        color=rx.color("gray", 10),
+                        class_name="qp-type-caption",
+                        color="var(--qp-text-muted)",
                     ),
-                    spacing="1",
-                    align="start",
-                    min_width="0",
-                    flex="1",
+                    spacing="2",
+                    align="center",
+                    wrap="wrap",
                 ),
-                rx.flex(
-                    rx.button(
-                        rx.cond(WidgetState.preview_panel_open, rx.icon("eye-off", size=14), rx.icon("eye", size=14)),
-                        rx.cond(WidgetState.preview_panel_open, "Hide Preview", "Preview Widget"),
-                        variant=rx.cond(WidgetState.preview_panel_open, "soft", "outline"),
-                        color_scheme="orange",
-                        size="2",
-                        on_click=WidgetState.toggle_preview_panel,
-                    ),
-                    rx.button(
-                        rx.icon("save", size=14),
-                        "Save Draft",
+                spacing="1",
+                align="start",
+                min_width="0",
+                flex="1",
+            ),
+            rx.flex(
+                rx.button(
+                    rx.icon("eye", size=14),
+                    "Preview",
+                    variant="outline",
+                    color_scheme="jade",
+                    size="2",
+                    class_name="qp-widget-preview-mobile-btn",
+                    on_click=WidgetState.open_preview_panel,
+                ),
+                rx.tooltip(
+                    rx.icon_button(
+                        rx.icon("refresh-cw", size=15),
                         variant="soft",
                         color_scheme="gray",
                         size="2",
-                        loading=WidgetState.saving,
-                        disabled=WidgetState.saving | WidgetState.publishing | WidgetState.deleting,
-                        on_click=WidgetState.save_draft,
+                        loading=WidgetState.refreshing,
+                        disabled=WidgetState.refreshing,
+                        aria_label="Reload widget",
+                        on_click=WidgetState.refresh_detail,
                     ),
-                    rx.button(
-                        rx.icon("rocket", size=14),
-                        "Publish",
-                        color_scheme="orange",
-                        size="2",
-                        loading=WidgetState.publishing,
-                        disabled=WidgetState.publishing | WidgetState.saving | WidgetState.deleting,
-                        on_click=WidgetState.publish_current,
-                    ),
-                    wrap="wrap",
-                    gap="8px",
-                    width=rx.breakpoints(initial="100%", sm="auto"),
+                    content="Reload widget",
                 ),
-                width="100%",
-                align="center",
-                justify="between",
+                rx.button(
+                    rx.icon("save", size=14),
+                    "Save Draft",
+                    variant="outline",
+                    color_scheme="gray",
+                    size="2",
+                    loading=WidgetState.saving,
+                    disabled=WidgetState.saving | WidgetState.publishing | WidgetState.deleting,
+                    on_click=WidgetState.save_draft,
+                    style={"border": "1.5px solid var(--qp-border-control)"},
+                ),
+                rx.button(
+                    rx.icon("rocket", size=14),
+                    "Publish",
+                    color_scheme="jade",
+                    size="2",
+                    class_name="qp-primary-btn",
+                    loading=WidgetState.publishing,
+                    disabled=WidgetState.publishing | WidgetState.saving | WidgetState.deleting,
+                    on_click=WidgetState.publish_current,
+                ),
+                rx.box(theme_menu(), display=["none", "none", "block"]),
                 wrap="wrap",
-                spacing="3",
+                align="center",
+                gap="8px",
+                flex_shrink="0",
             ),
-            variant="surface",
             width="100%",
-            min_width="0",
-            box_sizing="border-box",
+            align="center",
+            justify="between",
+            wrap="wrap",
+            spacing="3",
         ),
-        rx.flex(
-            tabs_card,
-            _preview_panel(),
-            direction="row",
-            align="start",
-            gap="18px",
-            width="100%",
-            min_width="0",
-        ),
+        class_name="qp-widget-studio-header",
+    )
+
+    active_section_body = rx.match(
+        WidgetState.active_tab,
+        ("layout", _layout_tab()),
+        ("behavior", _behavior_tab()),
+        ("knowledge", _knowledge_tab()),
+        ("origins", _origins_tab()),
+        ("embed", _embed_tab()),
+        ("history", _history_tab()),
+        _appearance_tab(),
+    )
+
+    body = rx.box(
+        rx.cond(
+            WidgetState.loading & (WidgetState.widget_name == ""),
+            rx.vstack(
+                rx.cond(
+                    WidgetState.error != "",
+                    rx.box(error_banner(WidgetState.error), padding_x=["16px", "16px", "24px"], padding_top="14px", width="100%"),
+                ),
+                widget_detail_skeleton(),
+                width="100%",
+                height="100%",
+                min_height="0",
+                spacing="0",
+            ),
+            rx.fragment(
+                studio_header,
+                rx.cond(
+                    WidgetState.error != "",
+                    rx.box(error_banner(WidgetState.error), padding_x=["16px", "16px", "24px"], padding_top="12px", width="100%", flex_shrink="0"),
+                ),
+                rx.box(
+                    rx.box(
+                        active_section_body,
+                        class_name="qp-widget-studio-settings rag-scroll",
+                    ),
+                    rx.box(
+                        _desktop_preview_panel(),
+                        class_name="qp-widget-studio-preview rag-scroll",
+                    ),
+                    class_name="qp-widget-studio-grid",
+                ),
+                _mobile_preview_modal(),
             ),
         ),
         _revoke_dialog(),
         _delete_dialog(),
-        spacing="4",
-        class_name="rag-page-safe",
+        class_name="qp-widget-studio-shell",
     )
-    return app_shell(body, active_nav="widgets")
+    return app_shell(body, active_nav="widget_detail", full_bleed=True)

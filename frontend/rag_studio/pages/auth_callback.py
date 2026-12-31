@@ -1,10 +1,10 @@
-"""OAuth PKCE callback page (/auth/callback)."""
+"""OAuth PKCE callback page (/auth/callback) with Queriport Contour to Core loading state."""
 
 from __future__ import annotations
 
 import reflex as rx
 
-from rag_studio.components.ui import brand_mark
+from rag_studio.components.ui import turn_loader
 from rag_studio.state import AppState
 
 
@@ -16,29 +16,30 @@ def auth_callback_page() -> rx.Component:
                     AppState.auth_error != "",
                     rx.vstack(
                         rx.box(
-                            rx.icon("circle-alert", size=26, color=rx.color("red", 10)),
+                            rx.icon("circle-alert", size=26, color="var(--qp-error-fg)"),
                             display="flex",
                             align_items="center",
                             justify_content="center",
                             width="52px",
                             height="52px",
                             border_radius="16px",
-                            background=rx.color("red", 3),
+                            background="var(--qp-error-bg)",
                         ),
                         rx.vstack(
                             rx.heading(
                                 "Couldn’t sign you in",
-                                size="5",
-                                weight="bold",
-                                letter_spacing="-0.02em",
+                                as_="h1",
+                                class_name="qp-type-h3",
                                 align="center",
+                                color="var(--qp-text)",
                             ),
                             rx.text(
                                 AppState.auth_error,
-                                size="2",
-                                color=rx.color("gray", 10),
+                                class_name="qp-type-body-sm",
+                                color="var(--qp-text-secondary)",
                                 align="center",
                                 max_width="300px",
+                                role="alert",
                             ),
                             spacing="2",
                             align="center",
@@ -47,7 +48,8 @@ def auth_callback_page() -> rx.Component:
                         rx.link(
                             rx.button(
                                 "Back to sign in",
-                                color_scheme="orange",
+                                color_scheme="jade",
+                                class_name="qp-primary-btn",
                                 size="3",
                                 cursor="pointer",
                             ),
@@ -59,34 +61,35 @@ def auth_callback_page() -> rx.Component:
                     ),
                     rx.vstack(
                         rx.box(
-                            brand_mark(44),
+                            turn_loader(44, uid="auth-callback"),
                             display="flex",
                             align_items="center",
                             justify_content="center",
-                            width="68px",
-                            height="68px",
+                            width="72px",
+                            height="72px",
                             border_radius="20px",
-                            background=rx.color("orange", 3),
+                            background="var(--qp-surface-selected)",
                         ),
                         rx.vstack(
                             rx.heading(
                                 "You’re almost in",
-                                size="5",
-                                weight="bold",
-                                letter_spacing="-0.02em",
+                                as_="h1",
+                                class_name="qp-type-h3",
                                 align="center",
+                                color="var(--qp-text)",
                             ),
                             rx.text(
-                                "Preparing your workspace…",
-                                size="2",
-                                color=rx.color("gray", 10),
+                                "Preparing your Queriport workspace…",
+                                class_name="qp-type-body-sm",
+                                color="var(--qp-text-secondary)",
                                 align="center",
+                                role="status",
+                                custom_attrs={"aria-live": "polite"},
                             ),
                             spacing="1",
                             align="center",
                             width="100%",
                         ),
-                        rx.spinner(size="2", style={"color": rx.color("orange", 10)}),
                         spacing="4",
                         align="center",
                         width="100%",
@@ -105,5 +108,5 @@ def auth_callback_page() -> rx.Component:
         width="100%",
         padding_x="20px",
         padding_top="12vh",
-        background=rx.color("gray", 2),
+        background="var(--qp-canvas)",
     )

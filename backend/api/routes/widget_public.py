@@ -87,6 +87,18 @@ def _load_static_file(filename: str) -> tuple[bytes, str]:
     return content, etag
 
 
+@lru_cache(maxsize=4)
+def _load_font_file(filename: str) -> tuple[bytes, str]:
+    if filename not in _ALLOWED_WIDGET_FONTS:
+        raise HTTPException(404, "Font asset not found")
+    path = STATIC_WIDGET_DIR / "fonts" / filename
+    if not path.is_file():
+        raise HTTPException(404, "Font asset not found")
+    content = path.read_bytes()
+    etag = f'"{hashlib.sha256(content).hexdigest()[:16]}"'
+    return content, etag
+
+
 def _get_cached_public_widget(public_id: str) -> dict | None:
     if not is_valid_public_widget_id(public_id):
         return None
@@ -270,30 +282,38 @@ def _safe_json_attr(payload: dict) -> str:
     return html.escape(json.dumps(payload, separators=(",", ":")), quote=True)
 
 
+_ALLOWED_WIDGET_FONTS = {
+    "SpaceGrotesk-VariableFont_wght.ttf": "font/ttf",
+    "OFL.txt": "text/plain; charset=utf-8",
+}
+
+
 def _render_frame_html(*, mode: str, bootstrap_payload: dict, widget_base: str) -> str:
-    title = html.escape(
-        str(
-            (bootstrap_payload.get("config") or {})
-            .get("appearance", {})
-            .get("display_name", "Chat Assistant")
-        )
-    )
+    appearance = (bootstrap_payload.get("config") or {}).get("appearance", {})
+    title = html.escape(str(appearance.get("display_name", "Chat Assistant")))
+    font_family = str(appearance.get("font_family") or "space_grotesk")
     data_attr = _safe_json_attr(bootstrap_payload)
     _, css_etag = _load_static_file("widget.css")
     _, js_etag = _load_static_file("widget.js")
     css_ver = css_etag.strip('"')
     js_ver = js_etag.strip('"')
-    # Zero inline scripts — CSP `script-src 'self'` strictly enforced!
+    # Only preload Space Grotesk when the widget is configured to use it.
+    # URL matches widget.css relative `url("fonts/SpaceGrotesk-VariableFont_wght.ttf")` to prevent duplicate downloads.
+    preload_tag = (
+        f'  <link rel="preload" href="{widget_base}/widget/v1/fonts/SpaceGrotesk-VariableFont_wght.ttf" '
+        'as="font" type="font/ttf" crossorigin="anonymous" />\n'
+        if font_family == "space_grotesk"
+        else ""
+    )
+    # Zero inline scripts & zero external font CDNs — strict CSP `script-src 'self'; font-src 'self'`.
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="color-scheme" content="light dark" />
   <title>{title}</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Roboto:wght@400;500;700&display=swap" />
-  <link rel="stylesheet" href="{widget_base}/widget/v1/widget.css?v={css_ver}" />
+{preload_tag}  <link rel="stylesheet" href="{widget_base}/widget/v1/widget.css?v={css_ver}" />
 </head>
 <body data-rag-mode="{html.escape(mode, quote=True)}" data-rag-bootstrap="{data_attr}">
   <div id="rag-widget-root"></div>
@@ -310,10 +330,16 @@ def _render_unavailable_html(message: str) -> str:
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
   <title>Widget Unavailable</title>
   <style>
-    body {{ margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh; background: transparent; color: #52525b; }}
-    .msg {{ background: #ffffff; border: 1px solid #e4e4e7; border-radius: 12px; padding: 14px 18px; font-size: 13px; box-shadow: 0 8px 24px rgba(0,0,0,0.08); text-align: center; max-width: 280px; }}
+    :root {{ color-scheme: light dark; }}
+    body {{ margin: 0; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh; background: transparent; color: #243E36; }}
+    .msg {{ background: #FFFFFF; border: 1px solid #78897E; border-radius: 12px; padding: 14px 18px; font-size: 14px; line-height: 1.5; text-align: center; max-width: 280px; }}
+    @media (prefers-color-scheme: dark) {{
+      body {{ color: #F4F3E8; }}
+      .msg {{ background: #1D332A; border-color: #78A18B; }}
+    }}
   </style>
 </head>
 <body>
@@ -327,16 +353,21 @@ def _render_unavailable_html(message: str) -> str:
 # Public Static Assets (`/widget/v1/*`)
 # ---------------------------------------------------------------------------
 
+def _static_cache_control(request: Request) -> str:
+    return "public, max-age=31536000, immutable" if request.query_params.get("v") else "public, max-age=300"
+
+
 @router.get("/widget/v1/loader.js")
 def serve_loader_js(request: Request):
     content, etag = _load_static_file("loader.js")
+    cache_control = _static_cache_control(request)
     if request.headers.get("if-none-match") == etag:
-        return Response(status_code=304, headers={"ETag": etag})
+        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": cache_control})
     return Response(
         content=content,
         media_type="application/javascript; charset=utf-8",
         headers={
-            "Cache-Control": "public, max-age=300",
+            "Cache-Control": cache_control,
             "ETag": etag,
             "X-Content-Type-Options": "nosniff",
         },
@@ -346,13 +377,14 @@ def serve_loader_js(request: Request):
 @router.get("/widget/v1/widget.js")
 def serve_widget_js(request: Request):
     content, etag = _load_static_file("widget.js")
+    cache_control = _static_cache_control(request)
     if request.headers.get("if-none-match") == etag:
-        return Response(status_code=304, headers={"ETag": etag})
+        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": cache_control})
     return Response(
         content=content,
         media_type="application/javascript; charset=utf-8",
         headers={
-            "Cache-Control": "public, max-age=300",
+            "Cache-Control": cache_control,
             "ETag": etag,
             "X-Content-Type-Options": "nosniff",
         },
@@ -362,13 +394,34 @@ def serve_widget_js(request: Request):
 @router.get("/widget/v1/widget.css")
 def serve_widget_css(request: Request):
     content, etag = _load_static_file("widget.css")
+    cache_control = _static_cache_control(request)
     if request.headers.get("if-none-match") == etag:
-        return Response(status_code=304, headers={"ETag": etag})
+        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": cache_control})
     return Response(
         content=content,
         media_type="text/css; charset=utf-8",
         headers={
-            "Cache-Control": "public, max-age=300",
+            "Cache-Control": cache_control,
+            "ETag": etag,
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.get("/widget/v1/fonts/{filename}")
+def serve_widget_font(filename: str, request: Request):
+    media_type = _ALLOWED_WIDGET_FONTS.get(filename)
+    if not media_type:
+        raise HTTPException(404, "Font asset not found")
+    content, etag = _load_font_file(filename)
+    cache_control = "public, max-age=31536000, immutable"
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": cache_control})
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={
+            "Cache-Control": cache_control,
             "ETag": etag,
             "X-Content-Type-Options": "nosniff",
         },

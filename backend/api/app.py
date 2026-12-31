@@ -5,6 +5,7 @@ import logging
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 
 from api.routes import auth, chats, documents, health, jobs, query, widget_public, widgets
 from core.config import clear_settings_cache, get_settings
@@ -75,7 +76,9 @@ def _configure_logging() -> None:
 
 def create_app() -> FastAPI:
     _configure_logging()
-    application = FastAPI(title="RAG Studio API", version="2.0.0", lifespan=lifespan)
+    application = FastAPI(title="Queriport API", version="2.0.0", lifespan=lifespan)
+    # Register GZip inside rate limiter & CORS so large text/font responses compress cleanly.
+    application.add_middleware(GZipMiddleware, minimum_size=500)
     # Register rate limiter FIRST so CORSMiddleware wraps OUTSIDE it (429s keep CORS headers).
     application.add_middleware(TokenBucketRateLimitMiddleware)
     application.add_middleware(

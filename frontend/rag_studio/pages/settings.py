@@ -12,8 +12,8 @@ from rag_studio.state import AppState
 def _setting_row(title: str, description: str, control: rx.Component) -> rx.Component:
     return rx.hstack(
         rx.vstack(
-            rx.text(title, size="2", weight="medium", color=rx.color("gray", 12)),
-            rx.text(description, size="1", color=rx.color("gray", 10), line_height="1.45"),
+            rx.text(title, class_name="qp-type-body-sm", weight="medium", color="var(--qp-text)"),
+            rx.text(description, class_name="qp-type-caption", color="var(--qp-text-secondary)"),
             spacing="0",
             align="start",
             flex="1",
@@ -31,7 +31,7 @@ def _setting_row(title: str, description: str, control: rx.Component) -> rx.Comp
 def _profile_card() -> rx.Component:
     return rx.card(
         rx.vstack(
-            rx.text("Account", size="3", weight="bold"),
+            rx.heading("Account", as_="h2", class_name="qp-type-h3", color="var(--qp-text)"),
             rx.separator(),
             rx.hstack(
                 rx.hstack(
@@ -40,17 +40,17 @@ def _profile_card() -> rx.Component:
                         fallback=AppState.user_initials,
                         size="4",
                         radius="full",
-                        color_scheme="orange",
+                        color_scheme="jade",
                     ),
                     rx.vstack(
-                        rx.text(AppState.user_name, size="3", weight="bold", color=rx.color("gray", 12)),
-                        rx.text(AppState.user_email, size="2", color=rx.color("gray", 10)),
+                        rx.text(AppState.user_name, class_name="qp-type-body-sm", weight="medium", color="var(--qp-text)"),
+                        rx.text(AppState.user_email, class_name="qp-type-caption", color="var(--qp-text-secondary)"),
                         rx.badge(
                             f"Signed in with {AppState.user_provider}",
                             size="1",
-                            color_scheme="orange",
                             variant="soft",
                             radius="full",
+                            class_name="qp-badge-mint",
                         ),
                         spacing="1",
                         align="start",
@@ -82,7 +82,7 @@ def _profile_card() -> rx.Component:
 def _preferences_card() -> rx.Component:
     return rx.card(
         rx.vstack(
-            rx.text("Chat & Reading Preferences", size="3", weight="bold"),
+            rx.heading("Chat & Reading Preferences", as_="h2", class_name="qp-type-h3", color="var(--qp-text)"),
             rx.separator(),
             _setting_row(
                 "Default response mode",
@@ -104,21 +104,21 @@ def _preferences_card() -> rx.Component:
                         "Focused",
                         size="1",
                         variant=rx.cond(AppState.default_k <= 3, "solid", "soft"),
-                        color_scheme=rx.cond(AppState.default_k <= 3, "orange", "gray"),
+                        color_scheme=rx.cond(AppState.default_k <= 3, "jade", "gray"),
                         on_click=AppState.set_default_k([3]),
                     ),
                     rx.button(
                         "Balanced",
                         size="1",
                         variant=rx.cond((AppState.default_k > 3) & (AppState.default_k <= 6), "solid", "soft"),
-                        color_scheme=rx.cond((AppState.default_k > 3) & (AppState.default_k <= 6), "orange", "gray"),
+                        color_scheme=rx.cond((AppState.default_k > 3) & (AppState.default_k <= 6), "jade", "gray"),
                         on_click=AppState.set_default_k([5]),
                     ),
                     rx.button(
                         "Thorough",
                         size="1",
                         variant=rx.cond(AppState.default_k > 6, "solid", "soft"),
-                        color_scheme=rx.cond(AppState.default_k > 6, "orange", "gray"),
+                        color_scheme=rx.cond(AppState.default_k > 6, "jade", "gray"),
                         on_click=AppState.set_default_k([8]),
                     ),
                     spacing="2",
@@ -131,7 +131,8 @@ def _preferences_card() -> rx.Component:
                 rx.switch(
                     checked=AppState.auto_select_ready_docs,
                     on_change=AppState.set_auto_select_ready_docs,
-                    color_scheme="orange",
+                    color_scheme="jade",
+                    custom_attrs={"aria-label": "Auto-select ready sources"},
                 ),
             ),
             rx.separator(),
@@ -141,7 +142,8 @@ def _preferences_card() -> rx.Component:
                 rx.switch(
                     checked=AppState.default_process_images,
                     on_change=AppState.set_default_process_images,
-                    color_scheme="orange",
+                    color_scheme="jade",
+                    custom_attrs={"aria-label": "Scan images and charts on upload"},
                 ),
             ),
             spacing="4",

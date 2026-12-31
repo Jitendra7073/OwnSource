@@ -6,12 +6,13 @@ import json
 
 import reflex as rx
 
-APP_NAME = "RAG Studio"
+APP_NAME = "Queriport"
 FAVICON_URL = "/favicon.svg"
+SOCIAL_IMAGE_URL = "/social/social-avatar-512.png"
 
 DEFAULT_META_DESCRIPTION = (
-    "Private multi-user RAG workspace for grounded Q&A, document & visual asset search, "
-    "and embeddable AI chatbot widgets."
+    "Queriport is a private RAG-based AI platform for uploading documents, chatting with your "
+    "knowledge base, generating cited answers, and creating embeddable AI chat widgets."
 )
 
 
@@ -23,10 +24,11 @@ def page_meta(title: str, description: str) -> list[dict[str, str]]:
         {"property": "og:type", "content": "website"},
         {"property": "og:title", "content": title},
         {"property": "og:description", "content": description},
-        {"property": "og:image", "content": FAVICON_URL},
+        {"property": "og:image", "content": SOCIAL_IMAGE_URL},
         {"name": "twitter:card", "content": "summary"},
         {"name": "twitter:title", "content": title},
         {"name": "twitter:description", "content": description},
+        {"name": "twitter:image", "content": SOCIAL_IMAGE_URL},
     ]
 
 
@@ -81,7 +83,7 @@ def chat_meta(thread_title: str = "", first_user_message: str = "") -> tuple[str
         topic = topic[:137].rstrip() + "…"
     return (
         f"{short_title} · Chat · {APP_NAME}",
-        f"Active RAG conversation on: {topic}",
+        f"Active Queriport conversation on: {topic}",
     )
 
 

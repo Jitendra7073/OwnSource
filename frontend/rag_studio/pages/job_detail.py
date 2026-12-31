@@ -5,7 +5,7 @@ from __future__ import annotations
 import reflex as rx
 
 from rag_studio.components.layout import app_shell
-from rag_studio.components.ui import error_banner, page_header, state_badge
+from rag_studio.components.ui import error_banner, page_header, state_badge, turn_loader
 from rag_studio.state import AppState
 
 
@@ -16,8 +16,8 @@ def _stage_pill(label: str, percent: str, idx: int) -> rx.Component:
         rx.box(
             rx.cond(
                 done,
-                rx.icon("check", size=14, color="white"),
-                rx.text(str(idx + 1), size="1", weight="bold", color=rx.color("gray", 10)),
+                rx.icon("check", size=14, color="var(--qp-on-primary)"),
+                rx.text(str(idx + 1), class_name="qp-type-caption qp-tabular", weight="bold", color=rx.cond(current, "var(--qp-text)", "var(--qp-text-secondary)")),
             ),
             width="28px",
             height="28px",
@@ -25,7 +25,8 @@ def _stage_pill(label: str, percent: str, idx: int) -> rx.Component:
             display="flex",
             align_items="center",
             justify_content="center",
-            background=rx.cond(done, rx.color("orange", 9), rx.color("gray", 4)),
+            background=rx.cond(done, "var(--qp-primary)", rx.cond(current, "var(--qp-surface-selected)", "var(--qp-surface-subtle)")),
+            border=rx.cond(current & ~done, "1.5px solid var(--qp-focus)", "1px solid transparent"),
             class_name=rx.cond(current & AppState.polling_active, "rag-live-dot", ""),
         ),
         rx.text(label, size="1", weight="medium", align="center"),
@@ -86,7 +87,7 @@ def job_detail_page() -> rx.Component:
                 rx.cond(
                     job.document_id != "",
                     rx.link(
-                        rx.button(rx.icon("file-text", size=14), "Preview & document", variant="soft", color_scheme="orange"),
+                        rx.button(rx.icon("file-text", size=14), "Preview & document", variant="soft", color_scheme="jade"),
                         href=f"/documents/{job.document_id}",
                     ),
                 ),
@@ -132,8 +133,12 @@ def job_detail_page() -> rx.Component:
             rx.vstack(
                 rx.hstack(
                     rx.hstack(
+                        rx.cond(
+                            (job.state == "running") | (job.state == "queued") | (job.state == "pending"),
+                            turn_loader(22, uid="job-status"),
+                        ),
                         state_badge(job.state),
-                        rx.badge(f"Stage: {job.stage}", variant="surface", color_scheme="orange"),
+                        rx.badge(f"Stage: {job.stage}", variant="soft", color_scheme="blue"),
                         rx.cond(
                             AppState.polling_active,
                             rx.badge(rx.icon("radio", size=12), "Auto-refreshing", color_scheme="green", variant="soft"),
@@ -143,11 +148,11 @@ def job_detail_page() -> rx.Component:
                         wrap="wrap",
                     ),
                     rx.spacer(),
-                    rx.heading(f"{job.progress}%", size="6", weight="bold"),
+                    rx.heading(f"{job.progress}%", as_="p", class_name="qp-type-metric qp-tabular"),
                     width="100%",
                     align="center",
                 ),
-                rx.progress(value=job.progress, max=100, size="3", color_scheme="orange", width="100%"),
+                rx.progress(value=job.progress, max=100, size="3", color_scheme="jade", width="100%"),
                 rx.vstack(
                     rx.hstack(
                         rx.text(job.activity, size="3", weight="bold"),
@@ -219,7 +224,8 @@ def job_detail_page() -> rx.Component:
                             rx.button(
                                 rx.icon("message-square-text", size=14),
                                 "Start chatting with this document",
-                                color_scheme="orange",
+                                color_scheme="jade",
+                                class_name="qp-primary-btn",
                             ),
                             href=f"/chat?doc={job.document_id}",
                         ),

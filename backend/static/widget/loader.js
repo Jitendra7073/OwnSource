@@ -1,5 +1,5 @@
 /*!
- * RAG Studio Embeddable Widget Loader v1
+ * Queriport Embeddable Widget Loader v1
  * Lightweight, dependency-free, async, SPA-safe cross-origin iframe bootstrapper.
  * Never exposes secrets; failures are isolated so the host page always stays intact.
  */
@@ -104,6 +104,7 @@
         try {
           window.removeEventListener("message", inst.onMessage);
           window.removeEventListener("resize", inst.onResize);
+          if (inst.resizeRaf) cancelAnimationFrame(inst.resizeRaf);
           if (inst.autoOpenTimer) clearTimeout(inst.autoOpenTimer);
           if (inst.iframe && inst.iframe.parentNode) {
             inst.iframe.parentNode.removeChild(inst.iframe);
@@ -144,7 +145,6 @@
       s.setProperty("max-height", "100vh", "important");
       s.setProperty("box-shadow", "none", "important");
       s.setProperty("overflow", "hidden", "important");
-      s.setProperty("transition", "width 0.16s ease, height 0.16s ease", "important");
 
       if (inst.isOpen) {
         s.setProperty("display", "block", "important");
@@ -237,12 +237,17 @@
         persistence: "memory",
         layout: {},
         autoOpenTimer: null,
+        resizeRaf: 0,
         ready: false,
         lastMobileFull: null,
       };
 
       inst.onResize = function () {
-        applyGeometry(inst);
+        if (inst.resizeRaf) return;
+        inst.resizeRaf = requestAnimationFrame(function () {
+          inst.resizeRaf = 0;
+          applyGeometry(inst);
+        });
       };
 
       inst.onMessage = function (event) {

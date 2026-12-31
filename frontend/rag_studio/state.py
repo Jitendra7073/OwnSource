@@ -2065,7 +2065,7 @@ class AppState(rx.State):
             return
         self._apply_session(res.data)
         self._record_last_auth_method("email")
-        yield rx.toast.success("Account created — welcome to RAG Studio!", duration=2200)
+        yield rx.toast.success("Account created — welcome to Queriport!", duration=2200)
         yield rx.redirect("/chat")
 
     @rx.event
@@ -2183,7 +2183,7 @@ class AppState(rx.State):
             yield rx.redirect("/login")
             return
         yield sync_browser_meta(
-            "Settings & Account · RAG Studio",
+            "Settings & Account · Queriport",
             "Manage workspace preferences, defaults, API connectivity, rate limits, and account details.",
         )
         self._sync_prefs_from_storage()
@@ -2302,7 +2302,7 @@ class AppState(rx.State):
             yield rx.redirect("/login")
             return
         yield sync_browser_meta(
-            "Knowledge Base · RAG Studio",
+            "Knowledge Base · Queriport",
             "Browse, search, manage, and organize documents, videos, and extracted visuals powering your RAG workspace.",
         )
         self.docs_loading = True
@@ -3290,7 +3290,7 @@ class AppState(rx.State):
             return
         self.upload_error = ""
         yield sync_browser_meta(
-            "Upload Document · RAG Studio",
+            "Upload Document · Queriport",
             "Upload PDFs, Office files, Markdown, HTML, emails, or images with automatic text and visual extraction.",
         )
         self.oversize_dialog_open = False
@@ -3319,7 +3319,7 @@ class AppState(rx.State):
             return
         self.youtube_error = ""
         yield sync_browser_meta(
-            "Import YouTube Video · RAG Studio",
+            "Import YouTube Video · Queriport",
             "Index YouTube video transcripts with timestamps for searchable Q&A and grounded citations.",
         )
         self._sync_prefs_from_storage()
@@ -3869,10 +3869,10 @@ class AppState(rx.State):
                                 status=str(r.get("status") or "draft"),
                                 is_enabled=bool(r.get("is_enabled", True)),
                                 published_version=int(r.get("published_version") or 0),
-                                primary_color=str(r.get("primary_color") or "#f97316"),
-                                launcher_icon=str(r.get("launcher_icon") or "message"),
-                                launcher_bg_color=str(r.get("launcher_bg_color") or r.get("primary_color") or "#f97316"),
-                                launcher_icon_color=str(r.get("launcher_icon_color") or "#ffffff"),
+                                primary_color=str(r.get("primary_color") or "#243e36"),
+                                launcher_icon=str(r.get("launcher_icon") or "turn"),
+                                launcher_bg_color=str(r.get("launcher_bg_color") or r.get("primary_color") or "#243e36"),
+                                launcher_icon_color=str(r.get("launcher_icon_color") or "#f4f3e8"),
                                 updated_at=str(r.get("updated_at") or ""),
                             )
                             for r in res.data[:12]

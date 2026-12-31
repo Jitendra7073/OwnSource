@@ -16,7 +16,7 @@ def _source_switcher(active: str) -> rx.Component:
                 rx.icon("upload", size=14),
                 "Upload file",
                 variant="solid" if active == "upload" else "soft",
-                color_scheme="orange" if active == "upload" else "gray",
+                color_scheme="jade" if active == "upload" else "gray",
                 size="2",
             ),
             href="/documents/upload",
@@ -27,7 +27,7 @@ def _source_switcher(active: str) -> rx.Component:
                 rx.icon("video", size=14),
                 "YouTube video",
                 variant="solid" if active == "youtube" else "soft",
-                color_scheme="orange" if active == "youtube" else "gray",
+                color_scheme="jade" if active == "youtube" else "gray",
                 size="2",
             ),
             href="/documents/youtube",
@@ -85,14 +85,14 @@ def _file_tile_visual(item: StagedUploadFile, icon_size: int = 30) -> rx.Compone
         (
             "text",
             rx.box(
-                rx.icon("file-code", size=icon_size, color=rx.color("orange", 10)),
+                rx.icon("file-code", size=icon_size, color="var(--qp-link)"),
                 display="flex",
                 align_items="center",
                 justify_content="center",
                 width="100%",
                 height="100%",
                 border_radius="10px",
-                background=rx.color("orange", 3),
+                background="var(--qp-surface-selected)",
             ),
         ),
         rx.box(
@@ -119,17 +119,20 @@ def _staged_file_tile(item: StagedUploadFile, *, full_width: bool = False) -> rx
                 border_radius="10px",
             ),
             rx.vstack(
-                rx.text(
-                    item.name,
-                    size="1",
-                    weight="medium",
-                    width="100%",
-                    text_align="center",
-                    style={
-                        "overflow": "hidden",
-                        "textOverflow": "ellipsis",
-                        "whiteSpace": "nowrap",
-                    },
+                rx.tooltip(
+                    rx.text(
+                        item.name,
+                        class_name="qp-type-caption",
+                        weight="medium",
+                        width="100%",
+                        text_align="center",
+                        style={
+                            "overflow": "hidden",
+                            "textOverflow": "ellipsis",
+                            "whiteSpace": "nowrap",
+                        },
+                    ),
+                    content=item.name,
                 ),
                 rx.text(
                     item.size_label,
@@ -170,10 +173,10 @@ def _staged_file_tile(item: StagedUploadFile, *, full_width: bool = False) -> rx
         flex_shrink="0" if not full_width else "1",
         padding="8px",
         border_radius="14px",
-        background=rx.color("gray", 2),
-        border=f"1px solid {rx.color('gray', 5)}",
+        background="var(--qp-surface)",
+        border="1px solid var(--qp-border-control)",
         cursor="pointer",
-        _hover={"border_color": rx.color("orange", 8), "background": rx.color("gray", 3)},
+        _hover={"border_color": "var(--qp-focus)", "background": "var(--qp-surface-hover)"},
         transition="border-color 0.14s ease, background 0.14s ease",
         on_click=AppState.open_upload_preview(item.id),
     )
@@ -187,7 +190,7 @@ def _overflow_count_tile() -> rx.Component:
                     f"+{AppState.overflow_staged_count}",
                     size="5",
                     weight="bold",
-                    color=rx.color("orange", 11),
+                    color="var(--qp-link)",
                 ),
                 display="flex",
                 align_items="center",
@@ -195,7 +198,7 @@ def _overflow_count_tile() -> rx.Component:
                 width="100%",
                 height="76px",
                 border_radius="10px",
-                background=rx.color("orange", 3),
+                background="var(--qp-surface-selected)",
             ),
             rx.vstack(
                 rx.text(
@@ -224,9 +227,9 @@ def _overflow_count_tile() -> rx.Component:
         padding="8px",
         border_radius="14px",
         background=rx.color("gray", 2),
-        border=f"1px dashed {rx.color('orange', 7)}",
+        border=f"1px dashed var(--qp-border-control)",
         cursor="pointer",
-        _hover={"border_color": rx.color("orange", 9), "background": rx.color("orange", 2)},
+        _hover={"border_color": "var(--qp-link)", "background": "var(--qp-surface-selected)"},
         transition="border-color 0.14s ease, background 0.14s ease",
         on_click=AppState.open_upload_grid_preview,
     )
@@ -253,7 +256,7 @@ def _selected_files_tray() -> rx.Component:
                     rx.button(
                         "View all",
                         variant="ghost",
-                        color_scheme="orange",
+                        color_scheme="jade",
                         size="1",
                         on_click=AppState.open_upload_grid_preview,
                     ),
@@ -337,7 +340,7 @@ def _upload_preview_modal() -> rx.Component:
                         rx.vstack(
                             rx.dialog.title(item.name, margin="0", style={"wordBreak": "break-word"}),
                             rx.hstack(
-                                rx.badge(item.suffix, size="1", variant="soft", color_scheme="orange", radius="full"),
+                                rx.badge(item.suffix, size="1", variant="soft", color_scheme="jade", radius="full"),
                                 rx.text(item.size_label, size="1", color=rx.color("gray", 10)),
                                 spacing="2",
                                 align="center",
@@ -491,7 +494,7 @@ def document_upload_page() -> rx.Component:
     body = rx.vstack(
         page_header(
             "Add to Knowledge Base",
-            "Upload documents so RAG Studio can read them and answer your questions.",
+            "Upload documents so Queriport can read them and answer your questions.",
             breadcrumb=breadcrumb,
             actions=rx.link(
                 rx.button(rx.icon("arrow-left", size=14), "Back", variant="soft", color_scheme="gray"),
@@ -506,10 +509,10 @@ def document_upload_page() -> rx.Component:
                 rx.upload(
                     rx.vstack(
                         rx.box(
-                            rx.icon("cloud-upload", size=32, color=rx.color("orange", 10)),
+                            rx.icon("cloud-upload", size=32, color="var(--qp-link)"),
                             padding="16px",
                             border_radius="9999px",
-                            background=rx.color("orange", 3),
+                            background="var(--qp-surface-selected)",
                         ),
                         rx.text("Drop your files here, or click to browse", size="3", weight="bold", align="center"),
                         rx.text(
@@ -540,18 +543,18 @@ def document_upload_page() -> rx.Component:
                     id="doc_upload",
                     multiple=True,
                     on_drop=AppState.stage_upload_files(rx.upload_files(upload_id="doc_upload")),
-                    border=f"1.5px dashed {rx.color('gray', 7)}",
+                    border="1.5px dashed var(--qp-border-control)",
                     border_radius="16px",
-                    background=rx.color("gray", 2),
+                    background="var(--qp-surface-subtle)",
                     width="100%",
                     cursor="pointer",
-                    _hover={"border_color": rx.color("orange", 8), "background": rx.color("orange", 1)},
-                    transition="border-color 0.15s ease, background 0.15s ease",
+                    class_name="qp-dropzone",
+                    transition="border-color 0.15s ease, background-color 0.15s ease",
                 ),
                 rx.cond(
                     AppState.staging_files,
                     rx.hstack(
-                        rx.spinner(size="1", style={"color": rx.color("orange", 10)}),
+                        rx.spinner(size="1", style={"color": "var(--qp-link)"}),
                         rx.text("Preparing previews…", size="1", color=rx.color("gray", 10)),
                         spacing="2",
                         align="center",
@@ -575,7 +578,8 @@ def document_upload_page() -> rx.Component:
                         rx.switch(
                             checked=AppState.upload_process_images,
                             on_change=AppState.set_upload_process_images,
-                            color_scheme="orange",
+                            color_scheme="jade",
+                            custom_attrs={"aria-label": "Extract and index images, diagrams, charts, logos, and scans"},
                         ),
                         width="100%",
                         align="center",
@@ -606,7 +610,7 @@ def document_upload_page() -> rx.Component:
                                 rx.hstack(
                                     rx.text("Section length", size="1", weight="medium"),
                                     rx.spacer(),
-                                    rx.badge(f"{AppState.upload_chunk_size}", variant="soft", color_scheme="orange"),
+                                    rx.badge(f"{AppState.upload_chunk_size}", variant="soft", color_scheme="jade"),
                                     width="100%",
                                 ),
                                 rx.slider(
@@ -616,8 +620,9 @@ def document_upload_page() -> rx.Component:
                                     max=2000,
                                     step=50,
                                     on_change=AppState.set_upload_chunk_size,
-                                    color_scheme="orange",
+                                    color_scheme="jade",
                                     width="100%",
+                                    custom_attrs={"aria-label": "Section length"},
                                 ),
                                 width="100%",
                                 spacing="2",
@@ -637,6 +642,7 @@ def document_upload_page() -> rx.Component:
                                     step=25,
                                     on_change=AppState.set_upload_chunk_overlap,
                                     width="100%",
+                                    custom_attrs={"aria-label": "Section overlap"},
                                 ),
                                 width="100%",
                                 spacing="2",
@@ -658,6 +664,7 @@ def document_upload_page() -> rx.Component:
                             color_scheme="red",
                             size="1",
                             width="100%",
+                            role="alert",
                         ),
                     ),
                     spacing="2",
@@ -675,7 +682,7 @@ def document_upload_page() -> rx.Component:
                             "Upload file",
                         ),
                     ),
-                    color_scheme="orange",
+                    color_scheme="jade",
                     size="3",
                     width="100%",
                     loading=AppState.uploading,
@@ -719,7 +726,7 @@ def document_upload_page() -> rx.Component:
                         rx.callout(
                             f"Recommended: Split this PDF along page boundaries into ~{AppState.oversize_est_parts} smaller parts (≤ 9 MB each). It stays grouped as one single document in your Knowledge Base, Chat, and Trash.",
                             icon="layers",
-                            color_scheme="orange",
+                            color_scheme="jade",
                             variant="soft",
                             size="1",
                             width="100%",
@@ -754,7 +761,7 @@ def document_upload_page() -> rx.Component:
                             rx.button(
                                 rx.icon("layers", size=14),
                                 "Split & Upload",
-                                color_scheme="orange",
+                                color_scheme="jade",
                                 loading=AppState.uploading,
                                 on_click=AppState.confirm_oversize_upload("split"),
                             ),

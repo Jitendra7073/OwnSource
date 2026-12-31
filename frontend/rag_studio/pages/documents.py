@@ -7,6 +7,7 @@ from reflex.components.radix.themes.components.checkbox import Checkbox as Radix
 from reflex.event import EventHandler, passthrough_event_spec
 from reflex.vars import Var
 
+from rag_studio.components.form_controls import qp_input
 from rag_studio.components.layout import app_shell
 from rag_studio.components.ui import (
     api_key_notice,
@@ -117,7 +118,7 @@ def _shared_bulk_confirm_dialog() -> rx.Component:
                     rx.cond(
                         is_perm,
                         rx.icon("flame", size=18, color=rx.color("red", 10)),
-                        rx.icon("trash-2", size=18, color=rx.color("orange", 10)),
+                        rx.icon("trash-2", size=18, color="var(--qp-link)"),
                     ),
                     rx.text(AppState.bulk_confirm_title),
                     spacing="2",
@@ -151,6 +152,7 @@ def _shared_bulk_confirm_dialog() -> rx.Component:
                     size="1",
                     width="100%",
                     margin_top="12px",
+                    role="alert",
                 ),
             ),
             rx.flex(
@@ -252,7 +254,7 @@ def _bulk_failures_dialog() -> rx.Component:
                     rx.button(
                         rx.icon("rotate-ccw", size=14),
                         "Retry failed items",
-                        color_scheme="orange",
+                        color_scheme="jade",
                         loading=AppState.bulk_retrying_op_id == AppState.bulk_failures_op_id,
                         on_click=AppState.retry_bulk_operation_failures(AppState.bulk_failures_op_id),
                     ),
@@ -272,7 +274,7 @@ def _bulk_state_badge(state: rx.Var[str]) -> rx.Component:
     return rx.match(
         state,
         ("queued", rx.badge(rx.icon("clock", size=12), "Queued", color_scheme="amber", variant="soft", radius="full")),
-        ("processing", rx.badge(rx.icon("loader", size=12), "Processing", color_scheme="orange", variant="soft", radius="full")),
+        ("processing", rx.badge(rx.icon("loader", size=12), "Processing", color_scheme="blue", variant="soft", radius="full")),
         ("pending_cleanup", rx.badge(rx.icon("clock", size=12), "Pending cleanup", color_scheme="amber", variant="soft", radius="full")),
         ("completed", rx.badge(rx.icon("circle-check", size=12), "Completed", color_scheme="green", variant="soft", radius="full")),
         ("completed_with_errors", rx.badge(rx.icon("triangle-alert", size=12), "Completed with errors", color_scheme="amber", variant="soft", radius="full")),
@@ -320,7 +322,7 @@ def _bulk_progress_card(op: BulkOperationItem) -> rx.Component:
                     ("failed", "red"),
                     ("completed_with_errors", "amber"),
                     ("pending_cleanup", "amber"),
-                    "orange",
+                    "jade",
                 ),
                 width="100%",
             ),
@@ -362,7 +364,7 @@ def _bulk_progress_card(op: BulkOperationItem) -> rx.Component:
                             "Retry failed items",
                             size="1",
                             variant="soft",
-                            color_scheme="orange",
+                            color_scheme="jade",
                             loading=AppState.bulk_retrying_op_id == op.operation_id,
                             on_click=AppState.retry_bulk_operation_failures(op.operation_id),
                         ),
@@ -394,7 +396,7 @@ def _bulk_toolbar() -> rx.Component:
                         f"{AppState.bulk_selected_count:,} selected (all matching)",
                         f"{AppState.bulk_selected_count:,} selected",
                     ),
-                    color_scheme="orange",
+                    color_scheme="jade",
                     variant="soft",
                     size="2",
                     radius="full",
@@ -459,7 +461,7 @@ def _select_all_banner() -> rx.Component:
                         "Clear selection",
                         size="1",
                         variant="ghost",
-                        color_scheme="orange",
+                        color_scheme="jade",
                         on_click=AppState.clear_bulk_selection,
                     ),
                     align="center",
@@ -478,7 +480,7 @@ def _select_all_banner() -> rx.Component:
                         f"Select all {AppState.docs_total_matching:,} matching documents",
                         size="1",
                         variant="soft",
-                        color_scheme="orange",
+                        color_scheme="jade",
                         loading=AppState.bulk_selecting_all,
                         disabled=AppState.bulk_selecting_all,
                         on_click=AppState.select_all_matching_documents,
@@ -548,7 +550,7 @@ def _row_actions_menu(doc: DocumentItem) -> rx.Component:
                             (doc.state == "ready") & doc.retrieval_enabled,
                             rx.dropdown_menu.item(
                                 rx.link(
-                                    rx.hstack(rx.icon("message-square-text", size=14, color=rx.color("orange", 10)), rx.text("Chat with source"), spacing="2", align="center"),
+                                    rx.hstack(rx.icon("message-square-text", size=14, color="var(--qp-link)"), rx.text("Chat with source"), spacing="2", align="center"),
                                     href=f"/chat?doc={doc.id}",
                                     underline="none",
                                     color=rx.color("gray", 12),
@@ -583,7 +585,7 @@ def _doc_row(doc: DocumentItem) -> rx.Component:
                 _tri_checkbox(
                     checked=doc.is_selected,
                     disabled=doc.bulk_busy,
-                    color_scheme="orange",
+                    color_scheme="jade",
                     size="2",
                     class_name="rag-bulk-checkbox",
                     custom_attrs={"aria-label": f"Select {doc.name}"},
@@ -604,16 +606,19 @@ def _doc_row(doc: DocumentItem) -> rx.Component:
                         rx.cond(
                             doc.source_type == "youtube",
                             rx.icon("video", size=15, color=rx.color("red", 10)),
-                            rx.icon("file-text", size=15, color=rx.color("orange", 10)),
+                            rx.icon("file-text", size=15, color="var(--qp-link)"),
                         ),
                         padding="8px",
                         border_radius="9px",
-                        background=rx.cond(doc.source_type == "youtube", rx.color("red", 3), rx.color("orange", 3)),
+                        background=rx.cond(doc.source_type == "youtube", rx.color("red", 3), "var(--qp-surface-selected)"),
                         flex_shrink="0",
                     ),
                     rx.vstack(
                         rx.hstack(
-                            rx.text(doc.name, size="2", weight="medium", color=rx.color("gray", 12), max_width="320px", truncate=True),
+                            rx.tooltip(
+                            rx.text(doc.name, class_name="qp-type-body-sm", weight="medium", color="var(--qp-text)", max_width="320px", truncate=True),
+                            content=doc.name,
+                        ),
                             rx.cond(
                                 doc.bulk_busy,
                                 rx.badge("Processing", color_scheme="amber", variant="soft", size="1", radius="full"),
@@ -643,12 +648,12 @@ def _doc_row(doc: DocumentItem) -> rx.Component:
                 rx.link(
                     rx.vstack(
                         rx.hstack(
-                            rx.text(doc.job_stage_label, size="1", weight="medium", color=rx.color("orange", 11), truncate=True),
+                            rx.text(doc.job_stage_label, size="1", weight="medium", color="var(--qp-link)", truncate=True),
                             rx.spacer(),
                             rx.cond(
                                 doc.has_determinate_progress,
                                 rx.text(f"{doc.job_progress}%", size="1", weight="bold", color=rx.color("gray", 11)),
-                                rx.spinner(size="1", style={"color": rx.color("orange", 10)}),
+                                rx.spinner(size="1", style={"color": "var(--qp-link)"}),
                             ),
                             width="100%",
                             align="center",
@@ -656,7 +661,7 @@ def _doc_row(doc: DocumentItem) -> rx.Component:
                         ),
                         rx.cond(
                             doc.has_determinate_progress,
-                            rx.progress(value=doc.job_progress, color_scheme="orange", size="1", width="100%"),
+                            rx.progress(value=doc.job_progress, color_scheme="jade", size="1", width="100%"),
                             rx.box(
                                 height="4px",
                                 width="100%",
@@ -691,13 +696,14 @@ def _doc_row(doc: DocumentItem) -> rx.Component:
                     disabled=(doc.state != "ready") | doc.bulk_busy,
                     on_change=lambda checked: AppState.toggle_document_retrieval(doc.id, checked),
                     size="1",
-                    color_scheme="orange",
+                    color_scheme="jade",
+                    custom_attrs={"aria-label": f"Use {doc.name} in chat answers"},
                 ),
             )
         ),
-        rx.table.cell(rx.text(doc.chunk_count, size="2", color=rx.color("gray", 11))),
+        rx.table.cell(rx.text(doc.chunk_count, class_name="qp-type-body-sm qp-tabular", color="var(--qp-text-secondary)")),
         rx.table.cell(
-            rx.text(rx.cond(is_trash, doc.deleted_at, doc.created_at), size="1", color=rx.color("gray", 10), white_space="nowrap")
+            rx.text(rx.cond(is_trash, doc.deleted_at, doc.created_at), class_name="qp-type-caption qp-tabular", color="var(--qp-text-muted)", white_space="nowrap")
         ),
         rx.table.cell(
             rx.flex(_row_actions_menu(doc), justify="end", width="100%"),
@@ -726,7 +732,7 @@ def documents_page() -> rx.Component:
                     href="/documents/youtube",
                 ),
                 rx.link(
-                    rx.button(rx.icon("upload", size=14), "Upload file", color_scheme="orange"),
+                    rx.button(rx.icon("upload", size=14), "Upload file", color_scheme="jade"),
                     href="/documents/upload",
                 ),
                 spacing="2",
@@ -762,15 +768,15 @@ def documents_page() -> rx.Component:
                         on_change=AppState.set_docs_view_mode,
                         size="2",
                     ),
-                    rx.input(
-                        rx.input.slot(rx.icon("search", size=14, color=rx.color("gray", 9))),
-                        placeholder="Search your knowledge base…",
+                    qp_input(
                         value=AppState.docs_search,
                         on_change=AppState.set_docs_search,
+                        placeholder="Search your knowledge base…",
+                        aria_label="Search your knowledge base",
+                        leading_icon="search",
                         size="2",
-                        variant="surface",
                         width=["100%", "100%", "300px"],
-                        class_name="rag-search-input",
+                        extra_class="rag-search-input",
                     ),
                     rx.spacer(),
                     rx.cond(
@@ -804,7 +810,7 @@ def documents_page() -> rx.Component:
                                             _tri_checkbox(
                                                 checked=AppState.bulk_header_checked,
                                                 disabled=AppState.bulk_page_eligible_count == 0,
-                                                color_scheme="orange",
+                                                color_scheme="jade",
                                                 size="2",
                                                 class_name="rag-bulk-checkbox",
                                                 custom_attrs={"aria-label": "Select all documents on this page"},
@@ -845,7 +851,7 @@ def documents_page() -> rx.Component:
                         action=rx.cond(
                             AppState.docs_view_mode == "active",
                             rx.link(
-                                rx.button(rx.icon("upload", size=14), "Upload your first file", color_scheme="orange"),
+                                rx.button(rx.icon("upload", size=14), "Upload your first file", color_scheme="jade"),
                                 href="/documents/upload",
                             ),
                         ),
@@ -854,8 +860,8 @@ def documents_page() -> rx.Component:
                 rx.hstack(
                     rx.text(
                         f"Page {AppState.docs_page_number} of {AppState.docs_total_pages} · {AppState.filtered_documents.length()} of {AppState.docs_total_matching:,} matching",
-                        size="1",
-                        color=rx.color("gray", 10),
+                        class_name="qp-type-caption qp-tabular",
+                        color="var(--qp-text-muted)",
                     ),
                     rx.spacer(),
                     rx.hstack(
@@ -881,6 +887,8 @@ def documents_page() -> rx.Component:
                     ),
                     width="100%",
                     align="center",
+                    wrap="wrap",
+                    spacing="2",
                     padding_top="4px",
                 ),
                 spacing="4",

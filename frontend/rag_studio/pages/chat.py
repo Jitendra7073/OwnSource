@@ -1,10 +1,11 @@
-"""Cognivo-inspired Chat Studio: welcome hero, compact auto-grow active composer, source-grouped citations, thinking accordion, and rich exports."""
+"""Queriport Chat Studio: welcome hero, compact auto-grow active composer, source-grouped citations, thinking accordion, and rich exports."""
 
 from __future__ import annotations
 
 import reflex as rx
 from reflex_components_radix.themes.components.checkbox import Checkbox
 
+from rag_studio.components.form_controls import qp_input, qp_textarea
 from rag_studio.components.layout import app_shell
 from rag_studio.components.ui import (
     api_key_notice,
@@ -30,14 +31,14 @@ _ENTER_SEND_SCRIPT = """
     var btn = document.getElementById('rag-send-btn');
     if (btn && !btn.disabled) {
       btn.click();
-      if (el.classList.contains('rag-compact-textarea')) el.style.height = '32px';
+      if (el.classList.contains('rag-compact-textarea')) el.style.height = '36px';
     }
   }, true);
   document.addEventListener('input', function(e) {
     var el = e.target;
     if (!el || el.tagName !== 'TEXTAREA') return;
     if (!el.classList.contains('rag-compact-textarea')) return;
-    el.style.height = '32px';
+    el.style.height = '36px';
     el.style.height = Math.min(el.scrollHeight, 142) + 'px';
   }, true);
 
@@ -118,32 +119,35 @@ _ENTER_SEND_SCRIPT = """
 
 
 def _source_group_pill(group: SourceGroup) -> rx.Component:
-    return rx.box(
+    return rx.el.button(
         rx.hstack(
             rx.box(
                 rx.cond(
                     group.source_type == "youtube",
                     rx.icon("video", size=14, color=rx.color("red", 10)),
-                    rx.icon("file-text", size=14, color=rx.color("orange", 10)),
+                    rx.icon("file-text", size=14, color="var(--qp-link)"),
                 ),
                 padding="6px",
                 border_radius="7px",
-                background=rx.cond(group.source_type == "youtube", rx.color("red", 3), rx.color("orange", 3)),
+                background=rx.cond(group.source_type == "youtube", rx.color("red", 3), "var(--qp-surface-selected)"),
                 flex_shrink="0",
                 display="flex",
                 align_items="center",
                 justify_content="center",
             ),
             rx.vstack(
-                rx.text(
-                    group.source_name,
-                    size="2",
-                    weight="medium",
-                    color=rx.color("gray", 12),
-                    white_space="nowrap",
-                    overflow="hidden",
-                    text_overflow="ellipsis",
-                    max_width="240px",
+                rx.tooltip(
+                    rx.text(
+                        group.source_name,
+                        size="2",
+                        weight="medium",
+                        color="var(--qp-text)",
+                        white_space="nowrap",
+                        overflow="hidden",
+                        text_overflow="ellipsis",
+                        max_width="240px",
+                    ),
+                    content=group.source_name,
                 ),
                 rx.text(
                     rx.cond(
@@ -152,28 +156,33 @@ def _source_group_pill(group: SourceGroup) -> rx.Component:
                         f"{group.excerpt_count} passages used",
                     ),
                     size="1",
-                    color=rx.color("gray", 9),
+                    color="var(--qp-text-muted)",
                     line_height="1.2",
+                    class_name="qp-tabular",
                 ),
                 spacing="0",
                 align="start",
                 min_width="0",
             ),
-            rx.icon("chevron-right", size=14, color=rx.color("gray", 8), flex_shrink="0"),
+            rx.icon("chevron-right", size=14, color="var(--qp-text-muted)", flex_shrink="0"),
             spacing="3",
             align="center",
         ),
+        type="button",
         padding="10px 14px",
         border_radius="12px",
-        border=f"1px solid {rx.color('gray', 5)}",
-        background=rx.color("gray", 2),
+        border="1px solid var(--qp-border-control)",
+        background="var(--qp-surface)",
+        color="inherit",
+        font_family="inherit",
+        text_align="left",
         display="inline-flex",
         align_items="center",
         width="fit-content",
         max_width="100%",
         cursor="pointer",
         on_click=AppState.open_source_group_modal(group),
-        _hover={"background": rx.color("gray", 3), "border_color": rx.color("gray", 7)},
+        _hover={"background": "var(--qp-surface-hover)", "border_color": "var(--qp-focus)"},
         transition="background 0.12s ease, border-color 0.12s ease",
     )
 
@@ -182,7 +191,7 @@ def _excerpt_card(cit: SourceCitation) -> rx.Component:
     return rx.box(
         rx.vstack(
             rx.hstack(
-                rx.badge(f"Passage {cit.index}", size="1", variant="soft", color_scheme="orange", radius="full"),
+                rx.badge(f"Passage {cit.index}", size="1", variant="soft", color_scheme="jade", radius="full"),
                 rx.cond(cit.page_label != "", rx.badge(cit.page_label, size="1", variant="surface", color_scheme="gray", radius="full")),
                 rx.spacer(),
                 rx.tooltip(
@@ -206,7 +215,7 @@ def _excerpt_card(cit: SourceCitation) -> rx.Component:
         ),
         padding="14px 16px",
         border_radius="10px",
-        border_left=f"3px solid {rx.color('orange', 8)}",
+        border_left="3px solid var(--qp-border-control)",
         background=rx.color("gray", 2),
         border_top=f"1px solid {rx.color('gray', 4)}",
         border_right=f"1px solid {rx.color('gray', 4)}",
@@ -226,11 +235,11 @@ def _citation_modal() -> rx.Component:
                             rx.cond(
                                 grp.source_type == "youtube",
                                 rx.icon("video", size=18, color=rx.color("red", 10)),
-                                rx.icon("file-text", size=18, color=rx.color("orange", 10)),
+                                rx.icon("file-text", size=18, color="var(--qp-link)"),
                             ),
                             padding="9px",
                             border_radius="10px",
-                            background=rx.cond(grp.source_type == "youtube", rx.color("red", 3), rx.color("orange", 3)),
+                            background=rx.cond(grp.source_type == "youtube", rx.color("red", 3), "var(--qp-surface-selected)"),
                             flex_shrink="0",
                         ),
                         rx.vstack(
@@ -251,7 +260,7 @@ def _citation_modal() -> rx.Component:
                         spacing="3",
                     ),
                     rx.spacer(),
-                    rx.dialog.close(rx.icon_button(rx.icon("x", size=16), variant="ghost", size="1", color_scheme="gray")),
+                    rx.dialog.close(rx.icon_button(rx.icon("x", size=16), variant="ghost", size="1", color_scheme="gray", aria_label="Close")),
                     width="100%",
                     align="start",
                 ),
@@ -279,7 +288,7 @@ def _citation_modal() -> rx.Component:
                         on_click=AppState.close_citation_modal(False),
                     ),
                     rx.spacer(),
-                    rx.button("Done", size="2", color_scheme="orange", on_click=AppState.close_citation_modal(False)),
+                    rx.button("Done", size="2", color_scheme="jade", on_click=AppState.close_citation_modal(False)),
                     width="100%",
                     align="center",
                     padding_top="4px",
@@ -300,12 +309,12 @@ def _source_picker_row(doc: DocumentItem) -> rx.Component:
         Checkbox.create(
             checked=selected,
             on_change=lambda _v: AppState.toggle_doc_selection(doc.id),
-            color_scheme="orange",
+            color_scheme="jade",
         ),
         rx.cond(
             doc.source_type == "youtube",
             rx.icon("video", size=15, color=rx.color("red", 10), flex_shrink="0"),
-            rx.icon("file-text", size=15, color=rx.color("orange", 10), flex_shrink="0"),
+            rx.icon("file-text", size=15, color="var(--qp-link)", flex_shrink="0"),
         ),
         rx.vstack(
             rx.text(doc.name, size="2", weight="medium", color=rx.color("gray", 12), truncate=True),
@@ -323,14 +332,14 @@ def _source_picker_row(doc: DocumentItem) -> rx.Component:
         padding_x="12px",
         padding_y="9px",
         border_radius="10px",
-        background=rx.cond(selected, rx.color("orange", 2), "transparent"),
-        border=rx.cond(selected, f"1px solid {rx.color('orange', 6)}", f"1px solid {rx.color('gray', 4)}"),
+        background=rx.cond(selected, "var(--qp-surface-selected)", "transparent"),
+        border=rx.cond(selected, "1px solid var(--qp-focus)", "1px solid var(--qp-border-control)"),
         display="flex",
         align_items="center",
         gap="12px",
         cursor="pointer",
         key=doc.id,
-        _hover={"background": rx.cond(selected, rx.color("orange", 3), rx.color("gray", 3))},
+        _hover={"background": rx.cond(selected, "var(--qp-surface-selected)", rx.color("gray", 3))},
         transition="background 0.12s ease",
     )
 
@@ -342,25 +351,26 @@ def _source_picker_modal() -> rx.Component:
                 rx.hstack(
                     rx.vstack(
                         rx.dialog.title("Select sources", margin="0"),
-                        rx.text("Choose which documents or videos RAG Studio should answer from.", size="1", color=rx.color("gray", 10)),
+                        rx.text("Choose which documents or videos Queriport should answer from.", class_name="qp-type-caption", color="var(--qp-text-secondary)"),
                         spacing="1",
                         align="start",
                     ),
                     rx.spacer(),
-                    rx.dialog.close(rx.icon_button(rx.icon("x", size=16), variant="ghost", size="1", color_scheme="gray")),
+                    rx.dialog.close(rx.icon_button(rx.icon("x", size=16), variant="ghost", size="1", color_scheme="gray", aria_label="Close")),
                     width="100%",
                     align="start",
                 ),
                 rx.hstack(
-                    rx.input(
-                        rx.input.slot(rx.icon("search", size=14)),
-                        placeholder="Search your sources…",
+                    qp_input(
                         value=AppState.source_search,
                         on_change=AppState.set_source_search,
+                        placeholder="Search your sources…",
+                        aria_label="Search your sources",
+                        leading_icon="search",
                         size="2",
                         flex="1",
                     ),
-                    rx.button("Select all", size="2", variant="soft", color_scheme="orange", on_click=AppState.select_all_ready_docs),
+                    rx.button("Select all", size="2", variant="soft", color_scheme="jade", on_click=AppState.select_all_ready_docs),
                     rx.button("Clear", size="2", variant="soft", color_scheme="gray", on_click=AppState.clear_doc_selection),
                     width="100%",
                     align="center",
@@ -380,7 +390,7 @@ def _source_picker_modal() -> rx.Component:
                                 rx.icon("folder-open", size=22, color=rx.color("gray", 9)),
                                 rx.text("No matching ready sources found.", size="2", color=rx.color("gray", 10)),
                                 rx.link(
-                                    rx.button(rx.icon("upload", size=13), "Upload a document", size="1", variant="soft", color_scheme="orange"),
+                                    rx.button(rx.icon("upload", size=13), "Upload a document", size="1", variant="soft", color_scheme="jade"),
                                     href="/documents/upload",
                                     on_click=AppState.close_source_modal(False),
                                 ),
@@ -404,10 +414,10 @@ def _source_picker_modal() -> rx.Component:
                             f"{AppState.selected_doc_count} sources selected",
                         ),
                         variant="soft",
-                        color_scheme="orange",
+                        color_scheme="jade",
                     ),
                     rx.spacer(),
-                    rx.button("Done", color_scheme="orange", size="2", on_click=AppState.close_source_modal(False)),
+                    rx.button("Done", color_scheme="jade", size="2", on_click=AppState.close_source_modal(False)),
                     width="100%",
                     align="center",
                 ),
@@ -436,7 +446,7 @@ def _composer_options_menu() -> rx.Component:
         ),
         rx.dropdown_menu.content(
             rx.dropdown_menu.item(
-                rx.hstack(rx.icon("layers", size=14, color=rx.color("orange", 10)), rx.text("Sources"), spacing="2", align="center"),
+                rx.hstack(rx.icon("layers", size=14, color="var(--qp-link)"), rx.text("Sources"), spacing="2", align="center"),
                 on_click=AppState.open_source_modal,
             ),
             rx.dropdown_menu.separator(),
@@ -485,16 +495,18 @@ def _source_count_caption() -> rx.Component:
         spacing="2",
         align="center",
         justify="center",
+        wrap="wrap",
     )
 
 
 def _hero_composer_card() -> rx.Component:
-    """Cognivo welcome composer card (used only before the first message)."""
+    """Queriport welcome composer card (used only before the first message)."""
     return rx.box(
         rx.vstack(
             rx.vstack(
                 rx.el.textarea(
                     placeholder="Ask me anything…",
+                    custom_attrs={"aria-label": "Ask Queriport"},
                     value=AppState.chat_input,
                     on_change=AppState.set_chat_input,
                     rows="2",
@@ -509,7 +521,7 @@ def _hero_composer_card() -> rx.Component:
                         id="rag-send-btn",
                         size="2",
                         radius="full",
-                        color_scheme="orange",
+                        color_scheme="jade",
                         class_name="rag-new-chat-btn",
                         disabled=AppState.is_thinking | AppState.is_typing | (AppState.chat_input.strip() == ""),
                         on_click=AppState.send_chat_message,
@@ -524,7 +536,7 @@ def _hero_composer_card() -> rx.Component:
             ),
             rx.hstack(
                 rx.hstack(
-                    rx.icon("layers", size=13, color=rx.color("orange", 10)),
+                    rx.icon("layers", size=13, color="var(--qp-link)"),
                     rx.text(
                         rx.cond(
                             AppState.selected_doc_count > 0,
@@ -548,7 +560,7 @@ def _hero_composer_card() -> rx.Component:
                     rx.icon("chevron-right", size=13),
                     size="1",
                     variant="ghost",
-                    color_scheme="orange",
+                    color_scheme="jade",
                     on_click=AppState.open_source_modal,
                 ),
                 width="100%",
@@ -580,6 +592,7 @@ def _compact_composer_bar() -> rx.Component:
             rx.box(
                 rx.el.textarea(
                     placeholder="Ask a follow-up…",
+                    custom_attrs={"aria-label": "Ask a follow-up"},
                     value=AppState.chat_input,
                     on_change=AppState.set_chat_input,
                     rows="1",
@@ -594,7 +607,7 @@ def _compact_composer_bar() -> rx.Component:
                 id="rag-send-btn",
                 size="2",
                 radius="full",
-                color_scheme="orange",
+                color_scheme="jade",
                 class_name="rag-new-chat-btn",
                 disabled=AppState.is_thinking | AppState.is_typing | (AppState.chat_input.strip() == ""),
                 on_click=AppState.send_chat_message,
@@ -617,18 +630,22 @@ def _compact_composer_bar() -> rx.Component:
 
 
 def _starter_card(icon_name: str, title: str, description: str, prompt: str) -> rx.Component:
-    return rx.box(
+    return rx.el.button(
         rx.vstack(
-            rx.icon(icon_name, size=18, color=rx.color("gray", 11)),
-            rx.text(title, size="2", weight="bold", color=rx.color("gray", 12)),
-            rx.text(description, size="1", color=rx.color("gray", 10), line_height="1.5"),
+            rx.icon(icon_name, size=18, color="var(--qp-text-secondary)"),
+            rx.text(title, size="2", weight="bold", color="var(--qp-text)"),
+            rx.text(description, size="1", color="var(--qp-text-secondary)", line_height="1.5"),
             spacing="2",
             align="start",
         ),
+        type="button",
         padding="18px",
         border_radius="16px",
-        border=f"1px solid {rx.color('gray', 5)}",
-        background=rx.color("gray", 2),
+        border="1px solid var(--qp-border-control)",
+        background="var(--qp-surface)",
+        color="inherit",
+        font_family="inherit",
+        text_align="left",
         width="100%",
         cursor="pointer",
         class_name="rag-starter-card",
@@ -710,7 +727,7 @@ def _scroll_controls() -> rx.Component:
                 aria_label="Scroll to top",
                 cursor="pointer",
                 on_click=rx.call_script(
-                    "document.getElementById('rag-chat-scroll')?.scrollTo({top: 0, behavior: 'smooth'})"
+                    "document.getElementById('rag-chat-scroll')?.scrollTo({top: 0, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'})"
                 ),
             ),
             content="Scroll to top",
@@ -727,7 +744,7 @@ def _scroll_controls() -> rx.Component:
                 aria_label="Scroll to bottom",
                 cursor="pointer",
                 on_click=rx.call_script(
-                    "(function(){var el=document.getElementById('rag-chat-scroll');if(el)el.scrollTo({top:el.scrollHeight,behavior:'smooth'});})()"
+                    "(function(){var el=document.getElementById('rag-chat-scroll');if(el)el.scrollTo({top:el.scrollHeight,behavior:window.matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth'});})()"
                 ),
             ),
             content="Scroll to bottom",
@@ -750,14 +767,20 @@ def _user_message_bubble(msg: ChatMessage) -> rx.Component:
                 is_editing,
                 rx.box(
                     rx.vstack(
-                        rx.text_area(value=AppState.editing_content, on_change=AppState.set_editing_content, rows="3", width="100%"),
+                        qp_textarea(
+                            value=AppState.editing_content,
+                            on_change=AppState.set_editing_content,
+                            rows="3",
+                            width="100%",
+                            aria_label="Edit message",
+                        ),
                         rx.hstack(
                             rx.button("Cancel", size="1", variant="soft", color_scheme="gray", on_click=AppState.cancel_edit),
                             rx.button(
                                 rx.icon("send", size=12),
                                 "Save & re-run",
                                 size="1",
-                                color_scheme="orange",
+                                color_scheme="jade",
                                 loading=AppState.rewinding_message_id == msg.id,
                                 disabled=AppState.is_thinking | AppState.is_typing | (AppState.rewinding_message_id == msg.id),
                                 on_click=AppState.save_edit_and_resend,
@@ -771,16 +794,16 @@ def _user_message_bubble(msg: ChatMessage) -> rx.Component:
                     ),
                     padding="12px",
                     border_radius="16px",
-                    background=rx.color("orange", 2),
-                    border=f"1px solid {rx.color('orange', 6)}",
+                    background="var(--qp-surface-selected)",
+                    border=f"1px solid var(--qp-border-control)",
                     width=["100%", "460px", "540px"],
                 ),
                 rx.box(
-                    rx.text(msg.content, size="2", white_space="pre-wrap", color="white", line_height="1.58"),
+                    rx.text(msg.content, class_name="qp-type-chat", white_space="pre-wrap", color="var(--qp-text)"),
                     padding_x="16px",
                     padding_y="11px",
                     border_radius="18px 18px 4px 18px",
-                    background="linear-gradient(135deg, #f97316, #fb923c)",
+                    class_name="qp-user-bubble",
                     max_width="600px",
                 ),
             ),
@@ -863,7 +886,7 @@ def _asset_card(asset: AssetItem) -> rx.Component:
             ),
             rx.vstack(
                 rx.hstack(
-                    rx.badge(asset.asset_type, size="1", variant="soft", color_scheme="orange", radius="full"),
+                    rx.badge(asset.asset_type, size="1", variant="soft", color_scheme="jade", radius="full"),
                     rx.cond(
                         asset.page_label != "",
                         rx.badge(asset.page_label, size="1", variant="surface", color_scheme="gray", radius="full"),
@@ -890,7 +913,7 @@ def _asset_card(asset: AssetItem) -> rx.Component:
                     ),
                     rx.spacer(),
                     rx.link(
-                        rx.button(rx.icon("download", size=12), "Download", size="1", variant="soft", color_scheme="orange"),
+                        rx.button(rx.icon("download", size=12), "Download", size="1", variant="soft", color_scheme="jade"),
                         href=asset.download_url,
                         is_external=True,
                     ),
@@ -903,8 +926,8 @@ def _asset_card(asset: AssetItem) -> rx.Component:
         ),
         padding="10px",
         border_radius="12px",
-        border=f"1px solid {rx.color('gray', 5)}",
-        background=rx.color("gray", 2),
+        border="1px solid var(--qp-border-control)",
+        background="var(--qp-surface)",
         class_name="rag-asset-card",
     )
 
@@ -918,7 +941,7 @@ def _asset_lightbox_modal() -> rx.Component:
                     rx.vstack(
                         rx.dialog.title(a.title, margin="0", size="4"),
                         rx.hstack(
-                            rx.badge(a.asset_type, size="1", variant="soft", color_scheme="orange"),
+                            rx.badge(a.asset_type, size="1", variant="soft", color_scheme="jade"),
                             rx.cond(a.page_label != "", rx.badge(a.page_label, size="1", variant="surface", color_scheme="gray")),
                             rx.text(a.document_name, size="1", color=rx.color("gray", 10)),
                             spacing="2",
@@ -929,7 +952,7 @@ def _asset_lightbox_modal() -> rx.Component:
                         align="start",
                     ),
                     rx.spacer(),
-                    rx.dialog.close(rx.icon_button(rx.icon("x", size=16), variant="ghost", size="1", color_scheme="gray")),
+                    rx.dialog.close(rx.icon_button(rx.icon("x", size=16), variant="ghost", size="1", color_scheme="gray", aria_label="Close")),
                     width="100%",
                     align="start",
                 ),
@@ -969,7 +992,7 @@ def _asset_lightbox_modal() -> rx.Component:
                     rx.cond(
                         ~a.unavailable & (a.download_url != ""),
                         rx.link(
-                            rx.button(rx.icon("download", size=14), "Download image", size="2", color_scheme="orange"),
+                            rx.button(rx.icon("download", size=14), "Download image", size="2", color_scheme="jade"),
                             href=a.download_url,
                             is_external=True,
                         ),
@@ -1023,6 +1046,7 @@ def _assistant_message_bubble(msg: ChatMessage) -> rx.Component:
                 color_scheme="red",
                 variant="soft",
                 width="100%",
+                role="alert",
             ),
             rx.box(
                 rx.markdown(msg.content, class_name="rag-markdown"),
@@ -1038,7 +1062,7 @@ def _assistant_message_bubble(msg: ChatMessage) -> rx.Component:
             (msg.assets.length() > 0) & (~msg.is_typing) & (msg.error == ""),
             rx.vstack(
                 rx.hstack(
-                    rx.icon("images", size=13, color=rx.color("orange", 10)),
+                    rx.icon("images", size=13, color="var(--qp-link)"),
                     rx.text("Matched visuals from your documents:", size="1", weight="medium", color=rx.color("gray", 10)),
                     spacing="1",
                     align="center",
@@ -1084,9 +1108,10 @@ def _assistant_message_bubble(msg: ChatMessage) -> rx.Component:
                     rx.icon_button(
                         rx.icon("thumbs-up", size=13),
                         size="1",
-                        variant="ghost",
+                        variant=rx.cond(msg.feedback == "up", "soft", "ghost"),
                         color_scheme=rx.cond(msg.feedback == "up", "green", "gray"),
                         aria_label="Helpful",
+                        custom_attrs={"aria-pressed": rx.cond(msg.feedback == "up", "true", "false")},
                         on_click=AppState.set_message_feedback(msg.id, "up"),
                     ),
                     content="Helpful",
@@ -1095,9 +1120,10 @@ def _assistant_message_bubble(msg: ChatMessage) -> rx.Component:
                     rx.icon_button(
                         rx.icon("thumbs-down", size=13),
                         size="1",
-                        variant="ghost",
+                        variant=rx.cond(msg.feedback == "down", "soft", "ghost"),
                         color_scheme=rx.cond(msg.feedback == "down", "red", "gray"),
                         aria_label="Needs improvement",
+                        custom_attrs={"aria-pressed": rx.cond(msg.feedback == "down", "true", "false")},
                         on_click=AppState.set_message_feedback(msg.id, "down"),
                     ),
                     content="Needs improvement",
@@ -1127,7 +1153,7 @@ def _assistant_message_bubble(msg: ChatMessage) -> rx.Component:
                                     rx.cond(msg.mode == "retrieve", "Source Search", "Smart Answer"),
                                     size="1",
                                     variant="soft",
-                                    color_scheme="orange",
+                                    color_scheme="jade",
                                 ),
                                 spacing="3",
                                 width="100%",
@@ -1262,7 +1288,7 @@ def chat_page() -> rx.Component:
             rx.dropdown_menu.content(
                 rx.dropdown_menu.item(
                     rx.hstack(
-                        rx.icon("sparkles", size=15, color=rx.color("orange", 10), flex_shrink="0"),
+                        rx.icon("sparkles", size=15, color="var(--qp-link)", flex_shrink="0"),
                         rx.vstack(
                             rx.text("Smart Answer", size="2", weight="medium", line_height="1.25"),
                             rx.text("Written answer from your sources", size="1", color=rx.color("gray", 10), line_height="1.3"),
@@ -1315,7 +1341,7 @@ def chat_page() -> rx.Component:
                     )
                 ),
                 rx.dropdown_menu.content(
-                    rx.text("EXPORT", size="1", weight="bold", color=rx.color("gray", 9), padding_x="10px", padding_y="4px"),
+                    rx.text("Export", class_name="qp-type-label", color="var(--qp-text-muted)", padding_x="10px", padding_y="4px"),
                     rx.dropdown_menu.item(
                         rx.hstack(rx.icon("file-text", size=14, color=rx.color("red", 10)), rx.text("PDF"), spacing="2", align="center"),
                         on_click=AppState.export_chat_pdf,
@@ -1325,7 +1351,7 @@ def chat_page() -> rx.Component:
                         on_click=AppState.export_chat_docx,
                     ),
                     rx.dropdown_menu.item(
-                        rx.hstack(rx.icon("file-code", size=14, color=rx.color("orange", 10)), rx.text("Markdown"), spacing="2", align="center"),
+                        rx.hstack(rx.icon("file-code", size=14, color="var(--qp-link)"), rx.text("Markdown"), spacing="2", align="center"),
                         on_click=AppState.export_chat_markdown_file,
                     ),
                     rx.dropdown_menu.separator(),
@@ -1353,35 +1379,18 @@ def chat_page() -> rx.Component:
         align="center",
     )
 
-    # Pixel-faithful centered Cognivo welcome hero WITH integrated composer & 3 starter cards!
+    # Centered Queriport welcome hero with integrated composer and 3 starter cards
     hero_welcome = rx.center(
         rx.vstack(
             rx.cond(~AppState.auth_checking, api_key_notice(AppState.is_authenticated)),
             error_banner(AppState.chat_error),
-            # rx.badge(
-            #     rx.hstack(
-            #         rx.icon("sparkles", size=12, color=rx.color("orange", 10)),
-            #         rx.text("Grounded", weight="bold", color=rx.color("orange", 11)),
-            #         rx.text("private multi-user RAG workspace", color=rx.color("gray", 11)),
-            #         spacing="1",
-            #         align="center",
-            #     ),
-            #     size="2",
-            #     variant="surface",
-            #     color_scheme="gray",
-            #     radius="full",
-            #     padding_x="12px",
-            #     padding_y="6px",
-            # ),
             rx.box(brand_mark(52), padding_top="4px"),
             rx.heading(
                 "Let’s start a smart conversation",
-                size=rx.breakpoints(initial="6", sm="7", md="8"),
-                weight="bold",
+                as_="h1",
+                class_name="qp-type-hero",
                 align="center",
-                letter_spacing="-0.03em",
-                line_height="1.15",
-                color=rx.color("gray", 12),
+                color="var(--qp-text)",
                 padding_bottom="8px",
             ),
             _hero_composer_card(),
@@ -1486,7 +1495,7 @@ def chat_page() -> rx.Component:
         AppState.active_messages.length() == 0,
         rx.center(
             rx.text(
-                "RAG Studio grounds answers in your indexed sources. Check important info against citations.",
+                "Queriport grounds answers in your indexed sources. Check important info against citations.",
                 size="1",
                 color=rx.color("gray", 9),
                 align="center",
