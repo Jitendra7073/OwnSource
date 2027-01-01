@@ -35,7 +35,7 @@ All imports inside `backend/` are relative to `backend/` (with `PYTHONPATH=/app`
 
 ## Services (`compose.yaml`)
 
-The Docker stack runs on a shared non-root image (`python:3.12-slim`, CPU-only `torch`/`torchvision`, user `rag` UID `10001`):
+One Dockerfile builds two shared non-root images (`python:3.12-slim`, user `rag` UID `10001`). `queriport-control:local` runs migration/dispatch without ML or OCR dependencies; `queriport-runtime:local` runs API/ingestion/enrichment/prewarm with CPU-only Torch and the existing parsers/models. Compose builds these targets and reuses each image across its roles.
 
 | Service | Command | Port | Notes |
 | --- | --- | --- | --- |
@@ -43,10 +43,35 @@ The Docker stack runs on a shared non-root image (`python:3.12-slim`, CPU-only `
 | `redis-broker` | `redis-server --appendonly yes` | Internal `6379` | `redis:7-alpine`, healthcheck `redis-cli ping` |
 | `migrate` | `python -m db.migrate` | — | One-shot (`restart: "no"`); applies SQL migrations before app services start |
 | `api` | `uvicorn api.app:app --host 0.0.0.0 --port 8000` | `127.0.0.1:8000` | FastAPI HTTP server |
-| `dispatcher` | `python -m workers.dispatcher` | — | Polls PostgreSQL every 5s, reclaims stale jobs, enqueues `rag.ingest` |
+| `dispatcher` | `python -m workers.dispatcher` | — | Delivers/reclaims jobs and performs durable cleanup; does not wait for model prewarm |
 | `worker` | `celery -A workers.celery_app:celery_app worker --loglevel=INFO --concurrency=1` | — | Runs document/YouTube parsing, chunking, and CPU embedding |
+| `enricher` | `celery ... worker -Q enrich` | — | Trusted Gemini asset enrichment, isolated from ingestion credentials |
+| `prewarm` | `python scripts/prewarm_models.py --with-fallback` | — | One-shot model-volume preparation; exits successfully before ML consumers start |
 
 Shared volumes: `uploads:/storage`, `models:/models` (`HF_HOME=/models`), `redis:/data`.
+
+### Image size and dependency checks
+
+`constraints-linux.txt` records the tested Linux package versions from the previous deployment. Runtime requirements use explicit Unstructured document/image extras instead of `all-docs`, preserving its parser dependencies while excluding unused Whisper/Triton. Numba and both OpenCV distributions remain required by the current parser releases. The constraints file is a version snapshot, not a hashed artifact lock; regenerate and test it deliberately when upgrading dependencies.
+
+Build candidates without restarting the deployed stack, then verify them:
+
+```powershell
+docker build --target control -t queriport-control:local .
+docker build --target runtime -t queriport-runtime:local .
+docker image inspect queriport-control:local queriport-runtime:local --format '{{.RepoTags}} {{.Size}}'
+docker run --rm --network none -e HF_HUB_OFFLINE=1 queriport-control:local python scripts/check_image.py control
+docker run --rm --network none -e HF_HUB_OFFLINE=1 queriport-runtime:local python scripts/check_image.py runtime
+docker run --rm --network none -e HF_HUB_OFFLINE=1 -v backend_models:/models:ro queriport-runtime:local python scripts/check_image.py runtime --models
+```
+
+The control image has a hard CI budget of less than 500,000,000 bytes. CI also reports the **original 500 MB target for the full runtime**, warns while it is unmet, and rejects regression to the previous 6,263,614,030-byte runtime. A successful control budget check does not mean the complete system fits in 500 MB. Models and uploads are additional volume storage.
+
+`check_image.py` checks the installed package contract, role imports, representative formats and application asset OCR. `--models` additionally requires cached embedding/reranking models, successful primary Docling table/scanned-PDF processing and the real repair/fallback path; a silent reranker/parser fallback does not satisfy the primary check. Missing cached artifacts fail readiness explicitly. It does not certify all real-world PDF/OCR/table quality or optional VLM inference. No user documents are sent to an external service during these checks.
+
+The existing model volume failed the stronger offline PDF check in both the original and optimized images: pinned prewarm snapshots do not currently satisfy every revision/artifact requested by the runtime (including the Unstructured YOLOX `main` lookup). Embeddings and reranking passed offline. Resolve and recheck model readiness before relying on offline scanned/table PDF ingestion; a successful prewarm exit alone is insufficient. See [measured results](../docker_optimization_results.md).
+
+Only after reviewing candidate results, `docker compose up -d --build` recreates services with the new image references. Retain the old `backend-*` images for rollback. To roll back, restore the previous Dockerfile/Compose/dependency configuration and recreate services; do not delete named volumes.
 
 ---
 

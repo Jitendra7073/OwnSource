@@ -1,5 +1,8 @@
 x-app: &app
-  build: .
+  image: queriport-runtime:local
+  build:
+    context: .
+    target: runtime
   read_only: true
   tmpfs: ["/tmp:rw,nosuid,size=512m", "/home/rag:rw,uid=10001,gid=10001"]
   logging:
@@ -82,6 +85,10 @@ services:
     restart: "no"
   migrate:
     <<: *app
+    image: queriport-control:local
+    build:
+      context: .
+      target: control
     volumes: []
     environment:
       DATABASE_URL: ${MIGRATION_DATABASE_URL:?required}
@@ -186,6 +193,10 @@ services:
       redis-cache: {condition: service_healthy}
   dispatcher:
     <<: *app
+    image: queriport-control:local
+    build:
+      context: .
+      target: control
     networks: [default, internal]
     command: [python, -m, workers.dispatcher]
     mem_limit: 512m
@@ -207,7 +218,6 @@ services:
       CLOUDINARY_URL: ${DISPATCHER_CLOUDINARY_URL:-}
     depends_on:
       migrate: {condition: service_completed_successfully}
-      prewarm: {condition: service_completed_successfully}
       redis-broker: {condition: service_healthy}
       redis-cache: {condition: service_healthy}
   worker:
